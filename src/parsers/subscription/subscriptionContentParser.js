@@ -17,10 +17,9 @@ const SINGBOX_GROUP_TYPES = new Set(['selector', 'urltest']);
 
 // Only native JSON gives top-level network its TCP/UDP allowlist meaning.
 // Track provenance without exposing a synthetic field to any client.
-const nativeSingboxOutbounds = new WeakSet();
-const nativeSingboxDirectTags = new WeakMap();
-export const getNativeSingboxDirectTags = config => nativeSingboxDirectTags.get(config);
-export const isNativeSingboxOutbound = proxy => nativeSingboxOutbounds.has(proxy);
+const nativeSingboxSources = new WeakMap();
+export const getNativeSingboxSource = value => nativeSingboxSources.get(value);
+export const isNativeSingboxOutbound = proxy => nativeSingboxSources.has(proxy);
 
 // sing-box spells SS plugins the SIP003 way ("obfs-local", "obfs=http;..."),
 // while the IR and every builder expect Clash's name and plugin-opts map.
@@ -44,13 +43,17 @@ export function parseSingboxJson(content) {
                 o.server && o.type &&
                 !SINGBOX_NON_PROXY_TYPES.has(o.type)
             ).map(normalizeSingboxOutbound);
-            proxies.forEach(proxy => nativeSingboxOutbounds.add(proxy));
             if (proxies.length > 0) {
                 const configOverrides = deepCopy(parsed);
                 delete configOverrides.outbounds;
-                nativeSingboxDirectTags.set(configOverrides, new Set(parsed.outbounds
-                    .filter(outbound => outbound?.type === 'direct' && typeof outbound.tag === 'string')
-                    .map(outbound => outbound.tag)));
+                const source = {
+                    directTags: new Set(parsed.outbounds
+                        .filter(outbound => outbound?.type === 'direct' && typeof outbound.tag === 'string')
+                        .map(outbound => outbound.tag)),
+                    proxyTags: new Map(proxies.map(proxy => [proxy.tag, undefined]))
+                };
+                nativeSingboxSources.set(configOverrides, source);
+                proxies.forEach(proxy => nativeSingboxSources.set(proxy, source));
 
                 // Extract selector/urltest outbounds and convert to Clash proxy-groups format
                 const proxyGroups = parsed.outbounds

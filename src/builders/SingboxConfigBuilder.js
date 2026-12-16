@@ -1,6 +1,6 @@
 
 import { SING_BOX_CONFIG, generateRuleSets, generateRules, getOutbounds, PREDEFINED_RULE_SETS, DIRECT_DEFAULT_RULES, REJECT_ACTION_RULES } from '../config/index.js';
-import { getNativeSingboxDirectTags, isNativeSingboxOutbound } from '../parsers/subscription/subscriptionContentParser.js';
+import { getNativeSingboxSource, isNativeSingboxOutbound } from '../parsers/subscription/subscriptionContentParser.js';
 import { BaseConfigBuilder } from './BaseConfigBuilder.js';
 import { deepCopy, groupProxiesByCountry } from '../utils.js';
 import { addProxyWithDedup } from './helpers/proxyHelpers.js';
@@ -8,6 +8,7 @@ import { buildSelectorMembers as buildSelectorMemberList, buildNodeSelectMembers
 import { normalizeGroupName } from './helpers/groupNameUtils.js';
 
 const RULE_SET_HTTP_CLIENT_TAG = 'rule-set-download';
+const RULE_SET_DIRECT_CLIENT = { detour: 'DIRECT' };
 const ANYTLS_OPTION_KEYS = {
     'idle-session-check-interval': 'idle_session_check_interval',
     'idle-session-timeout': 'idle_session_timeout',
@@ -102,10 +103,10 @@ function findHttpClient(clients, tag) {
 
 function importedRuleSetClient(set, clients, defaultTag) {
     const inline = set.http_client;
-    if (inline && typeof inline === 'object' && Object.keys(inline).length > 0) return inline;
-    if (typeof inline === 'string' && inline) return findHttpClient(clients, inline) ?? { detour: 'DIRECT' };
+    if (inline && typeof inline === 'object' && !Array.isArray(inline)) return inline;
+    if (typeof inline === 'string' && inline) return findHttpClient(clients, inline) ?? RULE_SET_DIRECT_CLIENT;
     if (set.download_detour) return { detour: set.download_detour };
-    if (defaultTag) return findHttpClient(clients, defaultTag) ?? { detour: 'DIRECT' };
+    if (defaultTag) return findHttpClient(clients, defaultTag) ?? RULE_SET_DIRECT_CLIENT;
     return clients[0];
 }
 
@@ -142,9 +143,9 @@ export class SingboxConfigBuilder extends BaseConfigBuilder {
 
     applyConfigOverrides(overrides) {
         super.applyConfigOverrides(overrides);
-        const directTags = getNativeSingboxDirectTags(overrides);
-        if (Array.isArray(overrides?.http_clients)) this.httpClientDirectTags = directTags;
-        if (directTags && (Array.isArray(overrides.http_clients) || overrides.route?.default_http_client)) {
+        const source = getNativeSingboxSource(overrides);
+        if (Array.isArray(overrides?.http_clients)) this.httpClientSource = source;
+        if (source && (Array.isArray(overrides.http_clients) || overrides.route?.default_http_client)) {
             this.hasImportedHttpClientDefault = true;
         }
         if (!Array.isArray(overrides?.route?.rule_set)) return;
@@ -157,6 +158,7 @@ export class SingboxConfigBuilder extends BaseConfigBuilder {
         const aliases = new Map();
         const clients = Array.isArray(overrides.http_clients) ? overrides.http_clients : [];
         for (const set of incoming) {
+            const sourceTag = set.tag;
             if (reserved.has(set.tag)) {
                 let suffix = 1;
                 while (used.has(`${set.tag}-import-${suffix}`)) suffix++;
@@ -166,10 +168,18 @@ export class SingboxConfigBuilder extends BaseConfigBuilder {
                 set.tag = alias;
             }
             if (set.type === 'remote') {
+                // Legacy clients don't expand templates; modern clients would
+                // otherwise expand with our alias, not the original tag.
+                if ((this.singboxVersion !== '1.14' || set.tag !== sourceTag) && typeof set.url === 'string') {
+                    set.url = set.url.replaceAll('{tag}', () => sourceTag);
+                }
+                if (set.tag !== sourceTag && typeof set.initial_path === 'string') {
+                    set.initial_path = set.initial_path.replaceAll('{tag}', () => sourceTag);
+                }
                 // Resolve names against the source so another subscription cannot
                 // replace a client with the same tag.
                 const client = importedRuleSetClient(set, clients, overrides.route.default_http_client);
-                if (client) this.importedDownloadSettings.set(set, { client, directTags });
+                this.importedDownloadSettings.set(set, { client, source: client === RULE_SET_DIRECT_CLIENT ? undefined : source });
             }
             this.ruleSets.push(set);
         }
@@ -290,9 +300,9 @@ export class SingboxConfigBuilder extends BaseConfigBuilder {
         return sanitized;
     }
 
-    addProxyToConfig(proxy) {
+    addProxyToConfig(proxy, original) {
         this.config.outbounds = this.config.outbounds || [];
-        addProxyWithDedup(this.config.outbounds, proxy, {
+        const outbound = addProxyWithDedup(this.config.outbounds, proxy, {
             getName: (item) => item?.tag,
             setName: (item, name) => {
                 if (item) item.tag = name;
@@ -303,6 +313,7 @@ export class SingboxConfigBuilder extends BaseConfigBuilder {
                 return JSON.stringify(restIncoming) === JSON.stringify(restExisting);
             }
         });
+        getNativeSingboxSource(original)?.proxyTags.set(original.tag, outbound.tag);
     }
 
     hasOutboundTag(tag) {
@@ -610,14 +621,15 @@ export class SingboxConfigBuilder extends BaseConfigBuilder {
         return { outbound: this.t(`outboundNames.${rule.outbound}`) };
     }
 
-    resolveDownloadDetour(tag, directTags) {
+    resolveDownloadDetour(tag, source) {
         const outbounds = this.config.outbounds || [];
         const direct = (outbounds.find(o => o?.tag === 'DIRECT' && o.type === 'direct') ??
             outbounds.find(o => o?.type === 'direct'))?.tag ?? 'DIRECT';
         // Source direct outbounds are not imported. Don't accidentally use an
         // unrelated proxy that shares the tag of a discarded direct outbound.
-        if (directTags?.has(tag)) return direct;
-        return tag && outbounds.some(o => o?.tag === tag) ? tag : direct;
+        if (source?.directTags.has(tag)) return direct;
+        const resolved = source?.proxyTags.has(tag) ? source.proxyTags.get(tag) : tag;
+        return resolved && outbounds.some(o => o?.tag === resolved) ? resolved : direct;
     }
 
     configureRuleSetDownload() {
@@ -630,7 +642,7 @@ export class SingboxConfigBuilder extends BaseConfigBuilder {
             delete this.config.http_clients;
             for (const set of remoteSets) {
                 const imported = this.importedDownloadSettings.get(set);
-                set.download_detour = this.resolveDownloadDetour(imported?.client.detour, imported?.directTags);
+                set.download_detour = this.resolveDownloadDetour(imported?.client?.detour, imported?.source);
                 delete set.http_client;
                 delete set.initial_path;
             }
@@ -648,24 +660,27 @@ export class SingboxConfigBuilder extends BaseConfigBuilder {
         }
 
         for (const client of this.config.http_clients) {
-            this.normalizeDownloadClient(client, this.httpClientDirectTags);
+            this.normalizeDownloadClient(client, this.httpClientSource);
         }
         for (const set of remoteSets) {
             const imported = this.importedDownloadSettings.get(set);
             delete set.download_detour;
             // The subscription's proxy or trust settings must not affect the
             // application's generated downloads.
-            const source = imported?.client ?? (this.hasImportedHttpClientDefault ? { detour: 'DIRECT' } : undefined);
+            const source = imported?.client ?? (this.hasImportedHttpClientDefault ? RULE_SET_DIRECT_CLIENT : undefined);
             if (!source) continue;
             const { tag: _tag, ...client } = source;
-            this.normalizeDownloadClient(client, imported?.directTags);
+            // A tag-only (or explicitly empty) client is anonymous. Make its
+            // HTTP defaults explicit instead of letting it inherit another client.
+            if (Object.keys(client).length === 0) client.version = 2;
+            this.normalizeDownloadClient(client, imported?.client ? imported.source : undefined);
             set.http_client = client;
         }
     }
 
-    normalizeDownloadClient(client, directTags) {
+    normalizeDownloadClient(client, source) {
         if (!client.detour) return;
-        client.detour = this.resolveDownloadDetour(client.detour, directTags);
+        client.detour = this.resolveDownloadDetour(client.detour, source);
         this.ensureDownloadTargetNotEmptyDirect(client.detour);
     }
 

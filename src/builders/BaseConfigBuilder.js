@@ -386,7 +386,7 @@ export class BaseConfigBuilder {
             if (item?.tag) {
                 const convertedProxy = this.convertProxy(item);
                 if (convertedProxy) {
-                    this.addProxyToConfig(convertedProxy);
+                    this.addProxyToConfig(convertedProxy, item);
                 }
             }
         });
