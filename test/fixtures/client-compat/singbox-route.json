@@ -1,0 +1,17 @@
+{
+  "outbounds": [
+    { "type": "hysteria2", "tag": "udp-only", "server": "1.2.3.4", "server_port": 443, "password": "pw", "network": "udp", "tls": { "enabled": true, "server_name": "a.com" } },
+    { "type": "shadowsocks", "tag": "tcp-only", "server": "1.2.3.4", "server_port": 8388, "method": "aes-128-gcm", "password": "pw", "network": "tcp" }
+  ],
+  "route": {
+    "rule_set": [
+      { "type": "inline", "tag": "office-sites", "rules": [{ "domain_suffix": ["office.example"] }] },
+      { "type": "inline", "tag": "cn", "rules": [{ "domain_suffix": ["branch.example"] }] }
+    ],
+    "rules": [
+      { "rule_set": "office-sites", "outbound": "DIRECT" },
+      { "type": "logical", "mode": "or", "rules": [{ "rule_set": ["office-sites", "cn"] }, { "domain": "my.example" }], "outbound": "DIRECT" }
+    ]
+  },
+  "dns": { "rules": [{ "rule_set": "cn", "server": "dns_direct" }] }
+}

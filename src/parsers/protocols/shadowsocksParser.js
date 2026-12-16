@@ -1,4 +1,5 @@
 import { base64ToBinary } from '../../utils.js';
+import { decodeEscapedBase64 } from './decodeEscapedBase64.js';
 
 function parseServer(serverPart) {
     const match = serverPart.match(/\[([^\]]+)\]:(\d+)/);
@@ -8,13 +9,15 @@ function parseServer(serverPart) {
     return serverPart.split(':');
 }
 
+const OBFS_PLUGIN_ALIASES = new Set(['simple-obfs', 'obfs-local']);
+
 /**
  * Parse plugin string from URL query parameter
  * Format: "simple-obfs;obfs=http;obfs-host=example.com" or "v2ray-plugin;mode=websocket;host=example.com"
  * @param {string} pluginStr - The plugin parameter value (URL decoded)
  * @returns {{plugin: string, plugin_opts: object}|null} - Parsed plugin info or null
  */
-function parsePluginString(pluginStr) {
+export function parsePluginString(pluginStr) {
     if (!pluginStr) return null;
 
     const parts = pluginStr.split(';');
@@ -51,8 +54,9 @@ function parsePluginString(pluginStr) {
         }
     }
 
-    // Normalize plugin name: simple-obfs -> obfs (Clash uses 'obfs')
-    const normalizedPlugin = pluginName === 'simple-obfs' ? 'obfs' : pluginName;
+    // The IR uses Clash's plugin names; Mihomo silently ignores the SIP003
+    // spellings and would connect without obfuscation.
+    const normalizedPlugin = OBFS_PLUGIN_ALIASES.has(pluginName) ? 'obfs' : pluginName;
 
     return {
         plugin: normalizedPlugin,
@@ -68,7 +72,6 @@ function createConfig(tag, server, server_port, method, password, pluginInfo) {
         server_port: parseInt(server_port),
         method,
         password,
-        network: 'tcp',
         tcp_fast_open: false
     };
 
@@ -112,10 +115,16 @@ export function parseShadowsocks(url) {
     try {
         let [base64, serverPart] = mainPart.split('@');
         if (!serverPart) {
-            const decodedLegacy = base64ToBinary(mainPart);
-            const [methodAndPass, serverInfo] = decodedLegacy.split('@');
-            const [method, password] = methodAndPass.split(':');
-            const [server, server_port] = parseServer(serverInfo);
+            if (serverPart !== undefined) return null;
+            const decodedLegacy = decodeEscapedBase64(mainPart);
+            const separator = decodedLegacy.lastIndexOf('@');
+            const methodEnd = decodedLegacy.indexOf(':');
+            if (methodEnd < 1 || methodEnd >= separator || separator === decodedLegacy.length - 1) {
+                return null;
+            }
+            const method = decodedLegacy.slice(0, methodEnd);
+            const password = decodedLegacy.slice(methodEnd + 1, separator);
+            const [server, server_port] = parseServer(decodedLegacy.slice(separator + 1));
             return createConfig(tag, server, server_port, method, password, pluginInfo);
         }
 

@@ -1,0 +1,21 @@
+{
+  "outbounds": [
+    { "type": "direct", "tag": "bypass" },
+    { "type": "shadowsocks", "tag": "rule-proxy", "server": "1.2.3.4", "server_port": 8388, "method": "aes-128-gcm", "password": "pw" }
+  ],
+  "http_clients": [
+    { "tag": "rules-feed", "detour": "rule-proxy", "headers": { "X-Example": "test" } },
+    { "tag": "rules-fallback", "detour": "bypass" }
+  ],
+  "route": {
+    "default_http_client": "rules-fallback",
+    "rule_set": [
+      { "type": "remote", "tag": "named-feed", "format": "source", "url": "https://rules.example/named.json", "http_client": "rules-feed", "initial_path": "rules.json" },
+      { "type": "remote", "tag": "inline-feed", "format": "source", "url": "https://rules.example/inline.json", "http_client": { "detour": "rule-proxy" } },
+      { "type": "remote", "tag": "legacy-feed", "format": "source", "url": "https://rules.example/legacy.json", "download_detour": "bypass" },
+      { "type": "remote", "tag": "orphan-feed", "format": "source", "url": "https://rules.example/orphan.json", "download_detour": "removed-proxy" },
+      { "type": "remote", "tag": "default-feed", "format": "source", "url": "https://rules.example/default.json" }
+    ],
+    "rules": [{ "rule_set": ["named-feed", "inline-feed", "legacy-feed", "orphan-feed", "default-feed"], "outbound": "DIRECT" }]
+  }
+}

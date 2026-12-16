@@ -26,7 +26,9 @@ function isPlainSubscriptionContent(content) {
 
 function decodeUriComponentIfNeeded(text) {
     const trimmed = text.trim();
-    if (!trimmed.includes('%')) {
+    // A decoded URI list still contains escaped credentials. Let the protocol
+    // parser split the URI before decoding its individual components.
+    if (!trimmed.includes('%') || isPlainSubscriptionContent(trimmed)) {
         return trimmed;
     }
 

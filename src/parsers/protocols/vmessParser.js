@@ -1,4 +1,5 @@
-import { decodeBase64 } from '../../utils.js';
+import { createUtlsConfig } from '../../utils.js';
+import { decodeEscapedBase64 } from './decodeEscapedBase64.js';
 
 function normalizeArray(value) {
     if (!value) return undefined;
@@ -26,15 +27,14 @@ function buildHttpHeaders(vmessConfig) {
 }
 
 export function parseVmess(url) {
-    let base64WithFragment = url.replace('vmess://', '');
-    let tagOverride;
-    const hashPos = base64WithFragment.indexOf('#');
-    if (hashPos >= 0) {
-        tagOverride = decodeURIComponent(base64WithFragment.slice(hashPos + 1));
-        base64WithFragment = base64WithFragment.slice(0, hashPos);
-    }
-
-    let vmessConfig = JSON.parse(decodeBase64(base64WithFragment));
+    const shareLink = url.replace(/^vmess:\/\//i, '');
+    const hashPos = shareLink.indexOf('#');
+    const tagOverride = hashPos < 0 ? undefined : decodeURIComponent(shareLink.slice(hashPos + 1));
+    const payloadAndQuery = hashPos < 0 ? shareLink : shareLink.slice(0, hashPos);
+    const payload = payloadAndQuery.split('?', 1)[0];
+    const binary = decodeEscapedBase64(payload);
+    const bytes = Uint8Array.from(binary, char => char.charCodeAt(0));
+    const vmessConfig = JSON.parse(new TextDecoder().decode(bytes));
     let tls = { enabled: false };
     let transport;
     const networkType = vmessConfig.net || 'tcp';
@@ -45,7 +45,8 @@ export function parseVmess(url) {
         tls = {
             enabled: true,
             server_name: vmessConfig.sni,
-            insecure: vmessConfig['skip-cert-verify'] || false
+            insecure: vmessConfig['skip-cert-verify'] || false,
+            ...(vmessConfig.fp ? { utls: createUtlsConfig(vmessConfig.fp) } : {})
         };
     }
 
@@ -86,7 +87,6 @@ export function parseVmess(url) {
         uuid: vmessConfig.id,
         alter_id: parseInt(vmessConfig.aid) || 0,
         security: vmessConfig.scy || 'auto',
-        network: 'tcp',
         tcp_fast_open: false,
         transport,
         tls: tls.enabled ? tls : undefined
