@@ -11,7 +11,7 @@ export class MemoryKVAdapter {
     async get(key) {
         if (this.isExpired(key)) {
             this.store.delete(key);
-            this.expirations.delete(key);
+            this.clearExpiration(key);
             return null;
         }
         return this.store.has(key) ? this.store.get(key) : null;

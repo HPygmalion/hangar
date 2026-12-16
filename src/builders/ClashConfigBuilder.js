@@ -8,6 +8,18 @@ import { emitClashRules, sanitizeClashProxyGroups } from './helpers/clashConfigU
 import { normalizeGroupName, findGroupIndexByName } from './helpers/groupNameUtils.js';
 import { InvalidConfigError } from '../services/errors.js';
 
+// Mihomo expects whole seconds while sing-box uses Go duration strings.
+function toClashSeconds(value) {
+    if (typeof value === 'number') return Number.isFinite(value) && value >= 0 ? Math.trunc(value) : undefined;
+    if (typeof value !== 'string') return undefined;
+    const units = { ns: 1e-9, us: 1e-6, 'µs': 1e-6, 'μs': 1e-6, ms: 1e-3, s: 1, m: 60, h: 3600 };
+    if (/^\d+$/.test(value)) return Number(value);
+    const parts = [...value.matchAll(/(\d+(?:\.\d+)?)(ns|us|µs|μs|ms|s|m|h)/g)];
+    if (!parts.length || parts.map(part => part[0]).join('') !== value) return undefined;
+    const seconds = parts.reduce((total, part) => total + Number(part[1]) * units[part[2]], 0);
+    return Number.isFinite(seconds) ? Math.trunc(seconds) : undefined;
+}
+
 /**
  * Check if the client supports MRS (Meta Rule Set) format
  * MRS is a binary format supported by Clash Meta/mihomo
@@ -152,6 +164,7 @@ export class ClashConfigBuilder extends BaseConfigBuilder {
                     alterId: proxy.alter_id ?? 0,
                     cipher: proxy.security,
                     tls: proxy.tls?.enabled || false,
+                    'client-fingerprint': proxy.tls?.utls?.fingerprint,
                     servername: proxy.tls?.server_name || '',
                     'skip-cert-verify': !!proxy.tls?.insecure,
                     network: proxy.transport?.type || proxy.network || 'tcp',
@@ -193,6 +206,7 @@ export class ClashConfigBuilder extends BaseConfigBuilder {
                     server: proxy.server,
                     port: proxy.server_port,
                     uuid: proxy.uuid,
+                    ...(proxy.encryption ? { encryption: proxy.encryption } : {}),
                     cipher: proxy.security,
                     tls: proxy.tls?.enabled || false,
                     'client-fingerprint': proxy.tls?.utls?.fingerprint,
@@ -202,9 +216,15 @@ export class ClashConfigBuilder extends BaseConfigBuilder {
                         path: proxy.transport.path,
                         headers: proxy.transport.headers
                     } : undefined,
+                    'xhttp-opts': proxy.transport?.type === 'xhttp' ? {
+                        path: proxy.transport.path,
+                        host: proxy.transport.headers?.host,
+                        mode: proxy.transport.mode
+                    } : undefined,
                     'reality-opts': proxy.tls?.reality?.enabled ? {
                         'public-key': proxy.tls.reality.public_key,
                         'short-id': proxy.tls.reality.short_id,
+                        'support-x25519mlkem768': proxy.tls.reality.support_x25519mlkem768,
                     } : undefined,
                     'grpc-opts': proxy.transport?.type === 'grpc' ? {
                         'grpc-service-name': proxy.transport.service_name,
@@ -255,6 +275,7 @@ export class ClashConfigBuilder extends BaseConfigBuilder {
                     'reality-opts': proxy.tls?.reality?.enabled ? {
                         'public-key': proxy.tls.reality.public_key,
                         'short-id': proxy.tls.reality.short_id,
+                        'support-x25519mlkem768': proxy.tls.reality.support_x25519mlkem768,
                     } : undefined,
                     'grpc-opts': proxy.transport?.type === 'grpc' ? {
                         'grpc-service-name': proxy.transport.service_name,
@@ -284,8 +305,8 @@ export class ClashConfigBuilder extends BaseConfigBuilder {
                     ...(proxy.fast_open !== undefined ? { 'fast-open': proxy.fast_open } : {}),
                 };
             case 'anytls': {
-                const idleSessionCheckInterval = proxy['idle-session-check-interval'] ?? proxy.idle_session_check_interval;
-                const idleSessionTimeout = proxy['idle-session-timeout'] ?? proxy.idle_session_timeout;
+                const idleSessionCheckInterval = toClashSeconds(proxy['idle-session-check-interval'] ?? proxy.idle_session_check_interval);
+                const idleSessionTimeout = toClashSeconds(proxy['idle-session-timeout'] ?? proxy.idle_session_timeout);
                 const minIdleSession = proxy['min-idle-session'] ?? proxy.min_idle_session;
                 return {
                     name: proxy.tag,
@@ -696,7 +717,7 @@ export class ClashConfigBuilder extends BaseConfigBuilder {
             const defaultController = '0.0.0.0:9090';
             const defaultUiPath = './ui';
             const defaultUiName = 'zashboard';
-            const defaultUiUrl = 'https://gh-proxy.com/https://github.com/Zephyruso/zashboard/archive/refs/heads/gh-pages.zip';
+            const defaultUiUrl = 'https://gh-proxy.org/https://github.com/Zephyruso/zashboard/archive/refs/heads/gh-pages.zip';
             const defaultSecret = '';
 
             const controller = this.externalController || this.config['external-controller'] || defaultController;
