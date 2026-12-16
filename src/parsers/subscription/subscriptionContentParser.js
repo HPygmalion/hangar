@@ -18,6 +18,8 @@ const SINGBOX_GROUP_TYPES = new Set(['selector', 'urltest']);
 // Only native JSON gives top-level network its TCP/UDP allowlist meaning.
 // Track provenance without exposing a synthetic field to any client.
 const nativeSingboxOutbounds = new WeakSet();
+const nativeSingboxDirectTags = new WeakMap();
+export const getNativeSingboxDirectTags = config => nativeSingboxDirectTags.get(config);
 export const isNativeSingboxOutbound = proxy => nativeSingboxOutbounds.has(proxy);
 
 // sing-box spells SS plugins the SIP003 way ("obfs-local", "obfs=http;..."),
@@ -46,6 +48,9 @@ export function parseSingboxJson(content) {
             if (proxies.length > 0) {
                 const configOverrides = deepCopy(parsed);
                 delete configOverrides.outbounds;
+                nativeSingboxDirectTags.set(configOverrides, new Set(parsed.outbounds
+                    .filter(outbound => outbound?.type === 'direct' && typeof outbound.tag === 'string')
+                    .map(outbound => outbound.tag)));
 
                 // Extract selector/urltest outbounds and convert to Clash proxy-groups format
                 const proxyGroups = parsed.outbounds

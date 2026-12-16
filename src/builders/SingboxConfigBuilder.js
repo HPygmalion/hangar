@@ -1,6 +1,6 @@
 
 import { SING_BOX_CONFIG, generateRuleSets, generateRules, getOutbounds, PREDEFINED_RULE_SETS, DIRECT_DEFAULT_RULES, REJECT_ACTION_RULES } from '../config/index.js';
-import { isNativeSingboxOutbound } from '../parsers/subscription/subscriptionContentParser.js';
+import { getNativeSingboxDirectTags, isNativeSingboxOutbound } from '../parsers/subscription/subscriptionContentParser.js';
 import { BaseConfigBuilder } from './BaseConfigBuilder.js';
 import { deepCopy, groupProxiesByCountry } from '../utils.js';
 import { addProxyWithDedup } from './helpers/proxyHelpers.js';
@@ -96,6 +96,19 @@ function remapRuleSets(rules, aliases) {
     }
 }
 
+function findHttpClient(clients, tag) {
+    return typeof tag === 'string' && tag ? clients.find(client => client?.tag === tag) : undefined;
+}
+
+function importedRuleSetClient(set, clients, defaultTag) {
+    const inline = set.http_client;
+    if (inline && typeof inline === 'object' && Object.keys(inline).length > 0) return inline;
+    if (typeof inline === 'string' && inline) return findHttpClient(clients, inline) ?? { detour: 'DIRECT' };
+    if (set.download_detour) return { detour: set.download_detour };
+    if (defaultTag) return findHttpClient(clients, defaultTag) ?? { detour: 'DIRECT' };
+    return clients[0];
+}
+
 function isDirectDnsServer(server, outbounds = []) {
     if (!server?.tag || server.type === 'fakeip') return false;
     if (!server.detour) return true;
@@ -114,6 +127,7 @@ export class SingboxConfigBuilder extends BaseConfigBuilder {
         this.customRules = customRules;
         const { site_rule_sets, ip_rule_sets } = generateRuleSets(selectedRules, customRules);
         this.ruleSets = [...site_rule_sets, ...ip_rule_sets];
+        this.importedDownloadSettings = new WeakMap();
         this.countryGroupNames = [];
         this.manualGroupName = null;
         this.enableClashUI = enableClashUI;
@@ -128,6 +142,11 @@ export class SingboxConfigBuilder extends BaseConfigBuilder {
 
     applyConfigOverrides(overrides) {
         super.applyConfigOverrides(overrides);
+        const directTags = getNativeSingboxDirectTags(overrides);
+        if (Array.isArray(overrides?.http_clients)) this.httpClientDirectTags = directTags;
+        if (directTags && (Array.isArray(overrides.http_clients) || overrides.route?.default_http_client)) {
+            this.hasImportedHttpClientDefault = true;
+        }
         if (!Array.isArray(overrides?.route?.rule_set)) return;
 
         // Scope conflicting tags to this subscription. Inherited DNS rules and
@@ -136,6 +155,7 @@ export class SingboxConfigBuilder extends BaseConfigBuilder {
         const reserved = new Set(this.ruleSets.map(set => set.tag));
         const used = new Set([...reserved, ...incoming.map(set => set.tag)]);
         const aliases = new Map();
+        const clients = Array.isArray(overrides.http_clients) ? overrides.http_clients : [];
         for (const set of incoming) {
             if (reserved.has(set.tag)) {
                 let suffix = 1;
@@ -144,6 +164,12 @@ export class SingboxConfigBuilder extends BaseConfigBuilder {
                 aliases.set(set.tag, alias);
                 used.add(alias);
                 set.tag = alias;
+            }
+            if (set.type === 'remote') {
+                // Resolve names against the source so another subscription cannot
+                // replace a client with the same tag.
+                const client = importedRuleSetClient(set, clients, overrides.route.default_http_client);
+                if (client) this.importedDownloadSettings.set(set, { client, directTags });
             }
             this.ruleSets.push(set);
         }
@@ -584,43 +610,71 @@ export class SingboxConfigBuilder extends BaseConfigBuilder {
         return { outbound: this.t(`outboundNames.${rule.outbound}`) };
     }
 
-    /**
-     * Pin remote rule-set downloads to DIRECT so fetching never depends on a
-     * proxy that may not be up yet (issue #408). sing-box 1.14 deprecates both
-     * the implicit default HTTP client and the download_detour field (removed
-     * in 1.16, issue #401), so >=1.14 gets an explicit shared HTTP client
-     * while older versions get the legacy per-rule-set field.
-     */
+    resolveDownloadDetour(tag, directTags) {
+        const outbounds = this.config.outbounds || [];
+        const direct = (outbounds.find(o => o?.tag === 'DIRECT' && o.type === 'direct') ??
+            outbounds.find(o => o?.type === 'direct'))?.tag ?? 'DIRECT';
+        // Source direct outbounds are not imported. Don't accidentally use an
+        // unrelated proxy that shares the tag of a discarded direct outbound.
+        if (directTags?.has(tag)) return direct;
+        return tag && outbounds.some(o => o?.tag === tag) ? tag : direct;
+    }
+
     configureRuleSetDownload() {
-        if (this.singboxVersion === '1.14') {
-            if (!this.config.route.default_http_client) {
-                if (!Array.isArray(this.config.http_clients) || this.config.http_clients.length === 0) {
-                    this.config.http_clients = [{ tag: RULE_SET_HTTP_CLIENT_TAG, detour: 'DIRECT' }];
-                }
-                this.config.route.default_http_client = this.config.http_clients[0].tag;
+        const route = this.config.route;
+        const remoteSets = route.rule_set.filter(set => set.type === 'remote');
+        if (this.singboxVersion !== '1.14') {
+            // Older schemas have no HTTP client options or local bootstrap copy.
+            // Carry over the effective detour; unsupported HTTP options are dropped.
+            delete route.default_http_client;
+            delete this.config.http_clients;
+            for (const set of remoteSets) {
+                const imported = this.importedDownloadSettings.get(set);
+                set.download_detour = this.resolveDownloadDetour(imported?.client.detour, imported?.directTags);
+                delete set.http_client;
+                delete set.initial_path;
             }
-            this.ensureDownloadTargetNotEmptyDirect();
             return;
         }
-        this.config.route.rule_set.forEach(ruleSet => {
-            if (ruleSet?.type === 'remote' && !ruleSet.download_detour) {
-                ruleSet.download_detour = 'DIRECT';
-            }
-        });
+
+        // Don't use the deprecated implicit client (issues #401/#408).
+        const clients = Array.isArray(this.config.http_clients) ? this.config.http_clients : [];
+        this.config.http_clients = clients.filter(client => typeof client?.tag === 'string' && client.tag);
+        if (this.config.http_clients.length === 0) {
+            this.config.http_clients = [{ tag: RULE_SET_HTTP_CLIENT_TAG, detour: this.resolveDownloadDetour() }];
+        }
+        if (!findHttpClient(this.config.http_clients, route.default_http_client)) {
+            route.default_http_client = this.config.http_clients[0].tag;
+        }
+
+        for (const client of this.config.http_clients) {
+            this.normalizeDownloadClient(client, this.httpClientDirectTags);
+        }
+        for (const set of remoteSets) {
+            const imported = this.importedDownloadSettings.get(set);
+            delete set.download_detour;
+            // The subscription's proxy or trust settings must not affect the
+            // application's generated downloads.
+            const source = imported?.client ?? (this.hasImportedHttpClientDefault ? { detour: 'DIRECT' } : undefined);
+            if (!source) continue;
+            const { tag: _tag, ...client } = source;
+            this.normalizeDownloadClient(client, imported?.directTags);
+            set.http_client = client;
+        }
+    }
+
+    normalizeDownloadClient(client, directTags) {
+        if (!client.detour) return;
+        client.detour = this.resolveDownloadDetour(client.detour, directTags);
+        this.ensureDownloadTargetNotEmptyDirect(client.detour);
     }
 
     /**
-     * sing-box >=1.12 rejects a detour targeting an empty direct outbound
-     * ("detour to an empty direct outbound makes no sense"), which kills every
-     * remote rule-set download on the 1.14 tier. Give the detour target a
-     * domain_resolver so it is no longer empty; mirroring
-     * route.default_domain_resolver keeps this a no-op.
+     * sing-box rejects an HTTP client detouring to an empty direct outbound.
+     * Mirroring the default domain resolver keeps the detour usable.
      */
-    ensureDownloadTargetNotEmptyDirect() {
-        const clientTag = this.config.route.default_http_client;
-        const client = (this.config.http_clients || []).find(c => c?.tag === clientTag);
-        if (!client?.detour) return;
-        const target = (this.config.outbounds || []).find(o => o?.tag === client.detour);
+    ensureDownloadTargetNotEmptyDirect(detour) {
+        const target = (this.config.outbounds || []).find(o => o?.tag === detour);
         if (target?.type !== 'direct') return;
         const hasDialFields = Object.keys(target).some(key => key !== 'type' && key !== 'tag');
         if (hasDialFields) return;
@@ -651,8 +705,6 @@ export class SingboxConfigBuilder extends BaseConfigBuilder {
         }
 
         this.config.route.rule_set = this.ruleSets;
-        this.configureRuleSetDownload();
-
         // Official sing-box rejects provider extensions, including those in custom templates.
         delete this.config.outbound_providers;
         (this.config.outbounds || []).forEach(outbound => {
@@ -662,6 +714,7 @@ export class SingboxConfigBuilder extends BaseConfigBuilder {
         // Validate outbounds: fill empty urltest groups with all proxies
         this.validateOutbounds();
         this.sanitizeLegacySpecialOutbounds();
+        this.configureRuleSetDownload();
 
         const attachProtocolIfNeeded = (entry, rule) => {
             if (Array.isArray(rule?.protocol) && rule.protocol.length > 0) {
