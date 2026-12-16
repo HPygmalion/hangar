@@ -68,25 +68,48 @@ export function createApp(bindings = {}) {
         );
     });
 
-    app.get('/singbox', async (c) => {
+    const registerSubscription = (path, shortPath, convert) => {
+        app.get(path, (c) => convert(c, (key) => c.req.query(key)));
+        app.get(shortPath, async (c) => {
+            try {
+                const shortLinks = requireShortLinkService(services.shortLinks);
+                const stored = await shortLinks.resolveShortCode(c.req.param('code'));
+                if (!stored) return c.text('Short URL not found', 404);
+
+                // Never put the expanded query back on the wire: it can exceed
+                // the edge URL limit. Keep the client's headers and short refresh URL.
+                const params = new URLSearchParams(stored);
+                const lang = params.get('lang');
+                if (lang) {
+                    c.set('lang', lang);
+                    c.set('t', createTranslator(lang));
+                }
+                return await convert(c, (key) => params.get(key) ?? undefined);
+            } catch (error) {
+                return handleError(c, error, runtime.logger);
+            }
+        });
+    };
+
+    registerSubscription('/singbox', '/b/:code', async (c, query) => {
         try {
-            const config = c.req.query('config');
+            const config = query('config');
             if (!config) {
                 return c.text('Missing config parameter', 400);
             }
 
-            const selectedRules = parseSelectedRules(c.req.query('selectedRules'));
-            const customRules = parseJsonArray(c.req.query('customRules'));
-            const ua = c.req.query('ua') || getRequestHeader(c.req, 'User-Agent') || DEFAULT_USER_AGENT;
-            const groupByCountry = parseBooleanFlag(c.req.query('group_by_country'));
-            const includeAutoSelect = c.req.query('include_auto_select') !== 'false';
-            const enableClashUI = parseBooleanFlag(c.req.query('enable_clash_ui'));
-            const externalController = c.req.query('external_controller');
-            const externalUiDownloadUrl = c.req.query('external_ui_download_url');
-            const configId = c.req.query('configId');
+            const selectedRules = parseSelectedRules(query('selectedRules'));
+            const customRules = parseJsonArray(query('customRules'));
+            const ua = query('ua') || getRequestHeader(c.req, 'User-Agent') || DEFAULT_USER_AGENT;
+            const groupByCountry = parseBooleanFlag(query('group_by_country'));
+            const includeAutoSelect = query('include_auto_select') !== 'false';
+            const enableClashUI = parseBooleanFlag(query('enable_clash_ui'));
+            const externalController = query('external_controller');
+            const externalUiDownloadUrl = query('external_ui_download_url');
+            const configId = query('configId');
             const lang = c.get('lang');
 
-            const requestedSingboxVersion = c.req.query('singbox_version') || c.req.query('sb_version') || c.req.query('sb_ver');
+            const requestedSingboxVersion = query('singbox_version') || query('sb_version') || query('sb_ver');
             const requestUserAgent = getRequestHeader(c.req, 'User-Agent');
             const singboxConfigVersion = resolveSingboxConfigVersion(requestedSingboxVersion, requestUserAgent);
 
@@ -124,22 +147,22 @@ export function createApp(bindings = {}) {
         }
     });
 
-    app.get('/clash', async (c) => {
+    registerSubscription('/clash', '/c/:code', async (c, query) => {
         try {
-            const config = c.req.query('config');
+            const config = query('config');
             if (!config) {
                 return c.text('Missing config parameter', 400);
             }
 
-            const selectedRules = parseSelectedRules(c.req.query('selectedRules'));
-            const customRules = parseJsonArray(c.req.query('customRules'));
-            const ua = c.req.query('ua') || getRequestHeader(c.req, 'User-Agent') || DEFAULT_USER_AGENT;
-            const groupByCountry = parseBooleanFlag(c.req.query('group_by_country'));
-            const includeAutoSelect = c.req.query('include_auto_select') !== 'false';
-            const enableClashUI = parseBooleanFlag(c.req.query('enable_clash_ui'));
-            const externalController = c.req.query('external_controller');
-            const externalUiDownloadUrl = c.req.query('external_ui_download_url');
-            const configId = c.req.query('configId');
+            const selectedRules = parseSelectedRules(query('selectedRules'));
+            const customRules = parseJsonArray(query('customRules'));
+            const ua = query('ua') || getRequestHeader(c.req, 'User-Agent') || DEFAULT_USER_AGENT;
+            const groupByCountry = parseBooleanFlag(query('group_by_country'));
+            const includeAutoSelect = query('include_auto_select') !== 'false';
+            const enableClashUI = parseBooleanFlag(query('enable_clash_ui'));
+            const externalController = query('external_controller');
+            const externalUiDownloadUrl = query('external_ui_download_url');
+            const configId = query('configId');
             const lang = c.get('lang');
 
             let baseConfig;
@@ -173,19 +196,19 @@ export function createApp(bindings = {}) {
         }
     });
 
-    app.get('/surge', async (c) => {
+    registerSubscription('/surge', '/s/:code', async (c, query) => {
         try {
-            const config = c.req.query('config');
+            const config = query('config');
             if (!config) {
                 return c.text('Missing config parameter', 400);
             }
 
-            const selectedRules = parseSelectedRules(c.req.query('selectedRules'));
-            const customRules = parseJsonArray(c.req.query('customRules'));
-            const ua = c.req.query('ua') || getRequestHeader(c.req, 'User-Agent') || DEFAULT_USER_AGENT;
-            const groupByCountry = parseBooleanFlag(c.req.query('group_by_country'));
-            const includeAutoSelect = c.req.query('include_auto_select') !== 'false';
-            const configId = c.req.query('configId');
+            const selectedRules = parseSelectedRules(query('selectedRules'));
+            const customRules = parseJsonArray(query('customRules'));
+            const ua = query('ua') || getRequestHeader(c.req, 'User-Agent') || DEFAULT_USER_AGENT;
+            const groupByCountry = parseBooleanFlag(query('group_by_country'));
+            const includeAutoSelect = query('include_auto_select') !== 'false';
+            const configId = query('configId');
             const lang = c.get('lang');
 
             let baseConfig;
@@ -260,8 +283,8 @@ export function createApp(bindings = {}) {
         }
     });
 
-    app.get('/xray', async (c) => {
-        const inputString = c.req.query('config');
+    registerSubscription('/xray', '/x/:code', async (c, query) => {
+        const inputString = query('config');
         if (!inputString) {
             return c.text('Missing config parameter', 400);
         }
@@ -269,7 +292,7 @@ export function createApp(bindings = {}) {
         const proxylist = inputString.split('\n');
         const finalProxyList = [];
         let subscriptionUserinfo;
-        const userAgent = c.req.query('ua') || getRequestHeader(c.req, 'User-Agent') || DEFAULT_USER_AGENT;
+        const userAgent = query('ua') || getRequestHeader(c.req, 'User-Agent') || DEFAULT_USER_AGENT;
         const headers = { 'User-Agent': userAgent };
 
         for (const proxy of proxylist) {
@@ -336,25 +359,6 @@ export function createApp(bindings = {}) {
 
     app.get('/shorten-v2', shortenHandler(async (c) => ({ url: c.req.query('url'), shortCode: c.req.query('shortCode') })));
     app.post('/shorten-v2', shortenHandler(async (c) => (await c.req.json().catch(() => null)) ?? {}));
-
-    const redirectHandler = (prefix) => async (c) => {
-        try {
-            const code = c.req.param('code');
-            const shortLinks = requireShortLinkService(services.shortLinks);
-            const originalParam = await shortLinks.resolveShortCode(code);
-            if (!originalParam) return c.text('Short URL not found', 404);
-
-            const url = new URL(c.req.url);
-            return c.redirect(`${url.origin}/${prefix}${originalParam}`);
-        } catch (error) {
-            return handleError(c, error, runtime.logger);
-        }
-    };
-
-    app.get('/s/:code', redirectHandler('surge'));
-    app.get('/b/:code', redirectHandler('singbox'));
-    app.get('/c/:code', redirectHandler('clash'));
-    app.get('/x/:code', redirectHandler('xray'));
 
     app.post('/config', async (c) => {
         try {

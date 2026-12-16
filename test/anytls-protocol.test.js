@@ -104,6 +104,23 @@ describe('AnyTLS protocol support', () => {
         });
     });
 
+    it.each([
+        ['plain text', text => text],
+        ['Base64', encodeBase64],
+        ['URL-encoded text', encodeURIComponent],
+        ['Base64 of URL-encoded text', text => encodeBase64(encodeURIComponent(text))]
+    ])('decodes remote AnyTLS credentials exactly once (%s)', async (_, wrap) => {
+        mockFetchText(wrap('anytls://p%23ss%2F%3F%40%2523@example.com:8443/#JP%20one'));
+        const builder = new ClashConfigBuilder(
+            'https://subscription.example.com/anytls', 'minimal', [], null, 'zh-CN', 'mihomo/1.0'
+        );
+        const config = yaml.load(await builder.build());
+        expect(config.proxies).toContainEqual(expect.objectContaining({
+            type: 'anytls', name: 'JP one', server: 'example.com', port: 8443,
+            password: 'p#ss/?@%23'
+        }));
+    });
+
     it('generates native sing-box AnyTLS fields from Base64 URI subscriptions', async () => {
         const builder = new SingboxConfigBuilder(
             encodeBase64(EXTENDED_URI),

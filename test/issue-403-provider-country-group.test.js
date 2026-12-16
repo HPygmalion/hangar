@@ -46,7 +46,7 @@ const mockClashSubscription = () => {
 
 const findGroup = (config, name) => (config['proxy-groups'] || []).find(g => g && g.name === name);
 
-// mihomo compiles filters with RE2 where (?i) is valid; JS needs the flag instead
+// Mihomo uses regexp2 where (?i) is valid; JS needs the flag instead
 const toJsRegex = (filter) => new RegExp(filter.replace(/^\(\?i\)/, ''), 'i');
 
 describe('issue #403: country groups in proxy-provider mode', () => {
@@ -94,6 +94,22 @@ describe('issue #403: country groups in proxy-provider mode', () => {
         const usFilter = toJsRegex(findGroup(config2, '🇺🇸 United States').filter);
         expect(usFilter.test('plus-node')).toBe(false);
         expect(usFilter.test('US-Node')).toBe(true);
+    });
+
+    it.each(['🇯🇵 01', 'JP节点01', '节点jp专线'])('builds a Japan group from %s alone', async name => {
+        const content = yaml.dump({ proxies: [{ ...yaml.load(mockClashYaml).proxies[1], name }] });
+        fetchSubscriptionWithFormat.mockResolvedValue({ content, format: 'clash', url: SUB_URL });
+        const builder = new ClashConfigBuilder(SUB_URL, [], [], null, 'zh-CN', 'test-agent', true);
+        const config = yaml.load(await builder.build());
+        const group = findGroup(config, '🇯🇵 Japan');
+        expect(group.use).toEqual(Object.keys(config['proxy-providers']));
+        // JS alone would incorrectly accept a \b-based filter before Chinese text.
+        expect(group.filter).not.toContain('\\b');
+        const filter = toJsRegex(group.filter);
+        expect(filter.test(name)).toBe(true);
+        expect(filter.test('VJP123')).toBe(false);
+        expect(filter.test('JP_1')).toBe(false);
+        expect(filter.test('🇭🇰 01')).toBe(false);
     });
 
     it('keeps inline proxies and narrows provider members in mixed mode', async () => {

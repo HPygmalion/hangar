@@ -404,55 +404,39 @@ export const COUNTRY_DATA = {
 	'AE': { name: 'United Arab Emirates', emoji: '🇦🇪', aliases: ['阿联酋', 'United Arab Emirates'] },
 };
 
-export function parseCountryFromNodeName(nodeName) {
-	// Build patterns sorted by length descending so longer aliases match first
-	// (e.g. "Indonesia" before "India", "United States" before "US").
-	// Short aliases (<=3 chars, all ASCII, e.g. US, UK, HK) get \b word boundaries
-	// to prevent false positives like "plus" matching "US".
-	const allEntries = Object.values(COUNTRY_DATA).flatMap(c =>
-		c.aliases.map(alias => ({ alias, escaped: alias.replace(/[-\/\\^$*+?.()|[\]{}]/g, '\\$&') }))
-	);
-	allEntries.sort((a, b) => b.alias.length - a.alias.length);
-
-	const patterns = allEntries.map(({ alias, escaped }) => {
-		if (alias.length <= 3 && /^[A-Za-z]+$/.test(alias)) {
-			return `\\b${escaped}\\b`;
-		}
-		return escaped;
-	});
-
-	const regex = new RegExp(patterns.join('|'), 'i');
-	const match = nodeName.match(regex);
-
-	if (match) {
-		const matchedAlias = match[0];
-		for (const code in COUNTRY_DATA) {
-			if (COUNTRY_DATA[code].aliases.some(alias => alias.toLowerCase() === matchedAlias.toLowerCase())) {
-				return { code, ...COUNTRY_DATA[code] };
-			}
+// JavaScript and Mihomo's regexp2 disagree on \b next to non-ASCII letters.
+// Only short codes need delimiters; capture the code without the delimiters.
+function countryPattern(aliases) {
+	const codes = [];
+	const names = [];
+	for (const alias of aliases) {
+		if (/^[a-z]{1,3}$/i.test(alias)) {
+			codes.push(alias);
+		} else {
+			names.push(alias.replace(/[-\/\\^$*+?.()|[\]{}]/g, '\\$&'));
 		}
 	}
-
-	return null;
+	// Prefer 印度尼西亚 over its prefix 印度.
+	names.sort((a, b) => b.length - a.length);
+	if (codes.length) {
+		names.push('(?:^|[^a-zA-Z0-9_])(' + codes.join('|') + ')(?:$|[^a-zA-Z0-9_])');
+	}
+	return names.join('|');
 }
 
-// Build a mihomo proxy-group `filter` regex matching node names of one country.
-// Mirrors the classification patterns in parseCountryFromNodeName (same escaping
-// and \b rules) so runtime filtering agrees with build-time grouping; the flag
-// emoji is added because mihomo filters raw names, which often carry it.
+const countryCodes = new Map(Object.entries(COUNTRY_DATA).flatMap(([code, country]) =>
+	[...country.aliases, country.emoji].map(alias => [alias.toLowerCase(), code])
+));
+const countryRegex = new RegExp(countryPattern(countryCodes.keys()), 'i');
+
+export function parseCountryFromNodeName(nodeName) {
+	const match = nodeName.match(countryRegex);
+	if (!match) return null;
+	const code = countryCodes.get((match[1] || match[0]).toLowerCase());
+	return code ? { code, ...COUNTRY_DATA[code] } : null;
+}
+
 export function buildCountryNameFilter({ emoji, aliases } = {}) {
-	const patterns = (aliases || []).map(alias => {
-		const escaped = alias.replace(/[-\/\\^$*+?.()|[\]{}]/g, '\\$&');
-		if (alias.length <= 3 && /^[A-Za-z]+$/.test(alias)) {
-			return `\\b${escaped}\\b`;
-		}
-		return escaped;
-	});
-	if (emoji) {
-		patterns.push(emoji);
-	}
-	if (patterns.length === 0) {
-		return null;
-	}
-	return `(?i)${patterns.join('|')}`;
+	const pattern = countryPattern([...(aliases || []), emoji].filter(Boolean));
+	return pattern ? '(?i)' + pattern : null;
 }

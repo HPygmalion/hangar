@@ -1,5 +1,6 @@
 
 import { SING_BOX_CONFIG, generateRuleSets, generateRules, getOutbounds, PREDEFINED_RULE_SETS, DIRECT_DEFAULT_RULES, REJECT_ACTION_RULES } from '../config/index.js';
+import { isNativeSingboxOutbound } from '../parsers/subscription/subscriptionContentParser.js';
 import { BaseConfigBuilder } from './BaseConfigBuilder.js';
 import { deepCopy, groupProxiesByCountry } from '../utils.js';
 import { addProxyWithDedup } from './helpers/proxyHelpers.js';
@@ -65,6 +66,36 @@ function toSingboxPlugin(plugin, opts) {
     return { plugin: spec.name, ...(pluginOpts ? { plugin_opts: pluginOpts } : {}) };
 }
 
+// Mihomo's unitless rates are Mbps. A capital B means bytes, not bits.
+// sing-box only accepts whole Mbps; never round a positive rate down to zero
+// (zero disables the limit).
+function toMbps(value) {
+    const match = /^(\d+)\s*(?:([KMGT]?)([Bb])ps)?$/.exec(String(value).trim());
+    if (!match) return;
+    const [, amount, prefix = 'M', unit] = match;
+    const bits = Number(amount) * ({ '': 1, K: 1e3, M: 1e6, G: 1e9, T: 1e12 })[prefix] * (unit === 'B' ? 8 : 1);
+    if (!Number.isSafeInteger(bits)) return;
+    return bits > 0 ? Math.max(1, Math.floor(bits / 1e6)) : 0;
+}
+
+function toPortRange(range) {
+    const match = /^(\d+)\s*(?:[-:]\s*(\d+))?$/.exec(range.trim());
+    if (!match) return;
+    const start = Number(match[1]);
+    const end = Number(match[2] ?? match[1]);
+    if (start > 0 && start <= end && end <= 65535) return `${start}:${end}`;
+}
+
+function remapRuleSets(rules, aliases) {
+    if (!Array.isArray(rules)) return;
+    const rename = tag => aliases.get(tag) ?? tag;
+    for (const rule of rules) {
+        if (Array.isArray(rule?.rule_set)) rule.rule_set = rule.rule_set.map(rename);
+        else if (typeof rule?.rule_set === 'string') rule.rule_set = rename(rule.rule_set);
+        if (rule?.rules) remapRuleSets(rule.rules, aliases);
+    }
+}
+
 function isDirectDnsServer(server, outbounds = []) {
     if (!server?.tag || server.type === 'fakeip') return false;
     if (!server.detour) return true;
@@ -81,6 +112,8 @@ export class SingboxConfigBuilder extends BaseConfigBuilder {
 
         this.selectedRules = selectedRules;
         this.customRules = customRules;
+        const { site_rule_sets, ip_rule_sets } = generateRuleSets(selectedRules, customRules);
+        this.ruleSets = [...site_rule_sets, ...ip_rule_sets];
         this.countryGroupNames = [];
         this.manualGroupName = null;
         this.enableClashUI = enableClashUI;
@@ -90,6 +123,33 @@ export class SingboxConfigBuilder extends BaseConfigBuilder {
 
         if (this.config?.dns?.servers?.length > 0) {
             this.config.dns.servers[0].detour = this.t('outboundNames.Node Select');
+        }
+    }
+
+    applyConfigOverrides(overrides) {
+        super.applyConfigOverrides(overrides);
+        if (!Array.isArray(overrides?.route?.rule_set)) return;
+
+        // Scope conflicting tags to this subscription. Inherited DNS rules and
+        // generated routes must keep referring to the generator's definitions.
+        const incoming = this.config.route.rule_set.filter(set => typeof set?.tag === 'string' && set.tag);
+        const reserved = new Set(this.ruleSets.map(set => set.tag));
+        const used = new Set([...reserved, ...incoming.map(set => set.tag)]);
+        const aliases = new Map();
+        for (const set of incoming) {
+            if (reserved.has(set.tag)) {
+                let suffix = 1;
+                while (used.has(`${set.tag}-import-${suffix}`)) suffix++;
+                const alias = `${set.tag}-import-${suffix}`;
+                aliases.set(set.tag, alias);
+                used.add(alias);
+                set.tag = alias;
+            }
+            this.ruleSets.push(set);
+        }
+        if (aliases.size) {
+            remapRuleSets(this.config.route.rules, aliases);
+            if (overrides.dns?.rules) remapRuleSets(this.config.dns.rules, aliases);
         }
     }
 
@@ -135,7 +195,11 @@ export class SingboxConfigBuilder extends BaseConfigBuilder {
         // (NetworkList in option/types.go); a stray "tcp" silently disables UDP for
         // every group that selects this node — including DNS hijack and fakeip.
         delete sanitized.udp;
-        delete sanitized.network;
+        const networks = [sanitized.network].flat();
+        if (!isNativeSingboxOutbound(proxy) ||
+            !networks.every(item => item === 'tcp' || item === 'udp')) {
+            delete sanitized.network;
+        }
 
         if (sanitized.plugin) {
             const plugin = toSingboxPlugin(sanitized.plugin, sanitized.plugin_opts);
@@ -175,9 +239,9 @@ export class SingboxConfigBuilder extends BaseConfigBuilder {
         if (sanitized.type === 'hysteria2') {
             // sing-box names port-hopping/bandwidth fields differently from the
             // share-link shape, and rejects unknown fields outright
-            if (sanitized.ports) {
+            if (sanitized.ports !== undefined) {
                 const ranges = String(sanitized.ports).split(',')
-                    .map(range => range.trim().replace('-', ':'))
+                    .map(toPortRange)
                     .filter(Boolean);
                 if (ranges.length > 0) {
                     sanitized.server_ports = ranges;
@@ -187,13 +251,10 @@ export class SingboxConfigBuilder extends BaseConfigBuilder {
             if (typeof sanitized.hop_interval === 'number') {
                 sanitized.hop_interval = `${sanitized.hop_interval}s`;
             }
-            if (sanitized.up !== undefined) {
-                sanitized.up_mbps = sanitized.up;
-                delete sanitized.up;
-            }
-            if (sanitized.down !== undefined) {
-                sanitized.down_mbps = sanitized.down;
-                delete sanitized.down;
+            for (const direction of ['up', 'down']) {
+                const mbps = toMbps(sanitized[direction]);
+                if (mbps !== undefined) sanitized[`${direction}_mbps`] = mbps;
+                delete sanitized[direction];
             }
             delete sanitized.auth;
             delete sanitized.recv_window_conn;
@@ -574,7 +635,6 @@ export class SingboxConfigBuilder extends BaseConfigBuilder {
 
     formatConfig() {
         const rules = generateRules(this.selectedRules, this.customRules);
-        const { site_rule_sets, ip_rule_sets } = generateRuleSets(this.selectedRules, this.customRules);
 
         // Upstream configs can define route options without supplying any rules.
         this.config.route ??= {};
@@ -590,7 +650,7 @@ export class SingboxConfigBuilder extends BaseConfigBuilder {
             }
         }
 
-        this.config.route.rule_set = [...site_rule_sets, ...ip_rule_sets];
+        this.config.route.rule_set = this.ruleSets;
         this.configureRuleSetDownload();
 
         // Official sing-box rejects provider extensions, including those in custom templates.
