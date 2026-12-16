@@ -44,6 +44,18 @@ describe.each(['1.11', '1.12', '1.14'])('sing-box %s imported download provenanc
         if (version === '1.14') expect(config.http_clients.find(c => c.tag === 'source-feed').detour).toBe(two.tag);
     });
 
+    it.each(['source-default', undefined])('resolves empty inline options against source defaults (%s)', async defaultTag => {
+        const config = await build([
+            subscription([node('First', 'first.example'), node('Default', 'default.example'), node('Legacy', 'legacy.example')], [
+                ruleSet('inline-fallback', { http_client: {} }),
+                ruleSet('legacy-fallback', { http_client: {}, download_detour: 'Legacy' })
+            ], [{ tag: 'first', detour: 'First' }, { tag: 'source-default', detour: 'Default' }], defaultTag)
+        ], version);
+        const sets = setsByTag(config);
+        expect(detour(sets['inline-fallback'])).toBe(defaultTag ? 'Default' : 'First');
+        expect(detour(sets['legacy-fallback'])).toBe('Legacy');
+    });
+
     it('does not use another source when the originally named proxy cannot be built', async () => {
         const unsupported = { type: 'vless', tag: 'Feed', server: 'two.example', server_port: 443, encryption: 'unsupported' };
         const config = await build([
@@ -73,19 +85,31 @@ describe.each(['1.11', '1.12', '1.14'])('sing-box %s imported download provenanc
     });
 });
 
-it('keeps explicitly anonymous clients separate from named client defaults in sing-box 1.14', async () => {
+it('distinguishes a named anonymous client from an empty literal in sing-box 1.14', async () => {
     const config = await build([
         subscription([node('Feed', 'one.example')], [
             ruleSet('named-anonymous', { http_client: 'anonymous' }),
-            ruleSet('inline-anonymous', { http_client: {} }),
+            ruleSet('inline-inherits-default', { http_client: {} }),
             ruleSet('inherited'),
             ruleSet('invalid-reference', { http_client: 'not-configured' })
         ], [{ tag: 'source-default', headers: { 'X-Synthetic-Test': 'source-only' } }, { tag: 'anonymous' }], 'source-default')
     ], '1.14');
     const sets = setsByTag(config);
     expect(sets['named-anonymous'].http_client).toEqual({ version: 2 });
-    expect(sets['inline-anonymous'].http_client).toEqual({ version: 2 });
+    expect(sets['inline-inherits-default'].http_client.headers).toEqual({ 'X-Synthetic-Test': 'source-only' });
     expect(sets.inherited.http_client.headers).toEqual({ 'X-Synthetic-Test': 'source-only' });
     expect(sets['invalid-reference'].http_client).toEqual({ detour: 'DIRECT' });
     expect(sets.cn.http_client).toEqual({ detour: 'DIRECT' });
+});
+
+it('never lets an empty client with no source settings inherit a different source in sing-box 1.14', async () => {
+    const config = await build([
+        subscription([node('First', 'first.example')], [ruleSet('no-source-default', { http_client: {} })]),
+        subscription([node('Second', 'second.example')], [ruleSet('uses-source-default')], [
+            { tag: 'second-source-default', headers: { 'X-Synthetic-Test': 'second-source' } }
+        ])
+    ], '1.14');
+    const sets = setsByTag(config);
+    expect(sets['no-source-default'].http_client).toEqual({ version: 2 });
+    expect(sets['uses-source-default'].http_client.headers).toEqual({ 'X-Synthetic-Test': 'second-source' });
 });

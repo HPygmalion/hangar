@@ -103,11 +103,13 @@ function findHttpClient(clients, tag) {
 
 function importedRuleSetClient(set, clients, defaultTag) {
     const inline = set.http_client;
-    if (inline && typeof inline === 'object' && !Array.isArray(inline)) return inline;
+    const inlineOptions = inline && typeof inline === 'object' && !Array.isArray(inline);
+    if (inlineOptions && Object.keys(inline).length > 0) return inline;
     if (typeof inline === 'string' && inline) return findHttpClient(clients, inline) ?? RULE_SET_DIRECT_CLIENT;
     if (set.download_detour) return { detour: set.download_detour };
     if (defaultTag) return findHttpClient(clients, defaultTag) ?? RULE_SET_DIRECT_CLIENT;
-    return clients[0];
+    // A literal empty object follows the source's fallback, never another source's.
+    return clients[0] ?? (inlineOptions ? inline : undefined);
 }
 
 function isDirectDnsServer(server, outbounds = []) {
@@ -670,8 +672,8 @@ export class SingboxConfigBuilder extends BaseConfigBuilder {
             const source = imported?.client ?? (this.hasImportedHttpClientDefault ? RULE_SET_DIRECT_CLIENT : undefined);
             if (!source) continue;
             const { tag: _tag, ...client } = source;
-            // A tag-only (or explicitly empty) client is anonymous. Make its
-            // HTTP defaults explicit instead of letting it inherit another client.
+            // Keep tag-only clients and clients without a source default independent
+            // when sing-box strips empty JSON objects.
             if (Object.keys(client).length === 0) client.version = 2;
             this.normalizeDownloadClient(client, imported?.client ? imported.source : undefined);
             set.http_client = client;
