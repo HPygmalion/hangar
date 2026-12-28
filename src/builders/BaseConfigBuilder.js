@@ -362,28 +362,12 @@ export class BaseConfigBuilder {
         throw new Error('addProxyToConfig must be implemented in child class');
     }
 
-    addAutoSelectGroup(proxyList) {
-        throw new Error('addAutoSelectGroup must be implemented in child class');
+    createGroupPlan() {
+        throw new Error('createGroupPlan must be implemented in child class');
     }
 
-    addNodeSelectGroup(proxyList) {
-        throw new Error('addNodeSelectGroup must be implemented in child class');
-    }
-
-    addOutboundGroups(outbounds, proxyList) {
-        throw new Error('addOutboundGroups must be implemented in child class');
-    }
-
-    addCustomRuleGroups(proxyList) {
-        throw new Error('addCustomRuleGroups must be implemented in child class');
-    }
-
-    addFallBackGroup(proxyList) {
-        throw new Error('addFallBackGroup must be implemented in child class');
-    }
-
-    addCountryGroups() {
-        throw new Error('addCountryGroups must be implemented in child class');
+    renderGroups(plan) {
+        throw new Error('renderGroups must be implemented in child class');
     }
 
     addCustomItems(customItems) {
@@ -399,17 +383,9 @@ export class BaseConfigBuilder {
     }
 
     addSelectors() {
-        const outbounds = this.getOutboundsList();
-        const proxyList = this.getProxyList();
-
-        this.addAutoSelectGroup(proxyList);
-        this.addNodeSelectGroup(proxyList);
-        if (this.groupByCountry) {
-            this.addCountryGroups();
-        }
-        this.addOutboundGroups(outbounds, proxyList);
-        this.addCustomRuleGroups(proxyList);
-        this.addFallBackGroup(proxyList);
+        const plan = this.createGroupPlan();
+        this.groupPlan = plan;
+        this.renderGroups(plan);
 
         // Merge user-defined proxy-groups after system groups are created
         if (this.pendingUserProxyGroups && this.pendingUserProxyGroups.length > 0) {

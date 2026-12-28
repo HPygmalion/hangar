@@ -2,10 +2,11 @@ import yaml from 'js-yaml';
 import { CLASH_CONFIG, generateRules, generateClashRuleSets, getOutbounds, PREDEFINED_RULE_SETS } from '../config/index.js';
 import { normalizeCustomRules } from '../config/customRules.js';
 import { BaseConfigBuilder } from './BaseConfigBuilder.js';
-import { deepCopy, groupProxiesByCountry, buildCountryNameFilter } from '../utils.js';
+import { deepCopy, buildCountryNameFilter } from '../utils.js';
 import { addProxyWithDedup } from './helpers/proxyHelpers.js';
-import { buildSelectorMembers, buildNodeSelectMembers, buildCustomRuleMembers, uniqueNames, outboundDefaultMember, withDefaultMember } from './helpers/groupBuilder.js';
+import { uniqueNames } from './helpers/groupBuilder.js';
 import { providerUseForGroup } from './helpers/providerPolicy.js';
+import { buildGroupPlan } from './helpers/groupPlan.js';
 import { emitClashRules, sanitizeClashProxyGroups } from './helpers/clashConfigUtils.js';
 import { normalizeGroupName, findGroupIndexByName } from './helpers/groupNameUtils.js';
 import { InvalidConfigError } from '../services/errors.js';
@@ -69,8 +70,6 @@ export class ClashConfigBuilder extends BaseConfigBuilder {
         super(inputString, baseConfig, lang, userAgent, groupByCountry, includeAutoSelect);
         this.selectedRules = selectedRules;
         this.customRules = normalizeCustomRules(customRules);
-        this.countryGroupNames = [];
-        this.manualGroupName = null;
         this.enableClashUI = enableClashUI;
         this.externalController = externalController;
         this.externalUiDownloadUrl = externalUiDownloadUrl;
@@ -351,236 +350,99 @@ export class ClashConfigBuilder extends BaseConfigBuilder {
         return (this.config['proxy-groups'] || []).some(group => group && normalizeGroupName(group.name) === target);
     }
 
-    hasSelectableSources(proxyList = []) {
-        return uniqueNames(proxyList).length > 0 || this.getAllProviderNames().length > 0;
+    shouldIncludeAutoSelectGroup(proxyList = this.getProxyList()) {
+        const hasInline = uniqueNames(proxyList).length > 0;
+        return this.includeAutoSelect && (hasInline || this.getAllProviderNames().length > 0);
     }
 
-    shouldIncludeAutoSelectGroup(proxyList = []) {
-        return this.includeAutoSelect && this.hasSelectableSources(proxyList);
-    }
-
-    addAutoSelectGroup(proxyList) {
-        if (!this.includeAutoSelect) return;
-        this.config['proxy-groups'] = this.config['proxy-groups'] || [];
-        const autoName = this.t('outboundNames.Auto Select');
-        if (this.hasProxyGroup(autoName)) return;
+    createGroupPlan() {
+        const proxyList = this.getProxyList();
         const providerNames = this.getAllProviderNames();
-        if (uniqueNames(proxyList).length === 0 && providerNames.length === 0) return;
-
-        const group = {
-            name: autoName,
-            type: 'url-test',
-            proxies: deepCopy(uniqueNames(proxyList)),
-            url: 'https://www.gstatic.com/generate_204',
-            interval: 300,
-            lazy: false
-        };
-
-        const use = providerUseForGroup({ kind: 'auto-select', groupByCountry: this.groupByCountry, providerNames });
-        if (use.length > 0) {
-            group.use = use;
-        }
-
-        this.config['proxy-groups'].push(group);
-    }
-
-    addNodeSelectGroup(proxyList) {
-        this.config['proxy-groups'] = this.config['proxy-groups'] || [];
-        const nodeName = this.t('outboundNames.Node Select');
-        if (this.hasProxyGroup(nodeName)) return;
-        const list = buildNodeSelectMembers({
+        return buildGroupPlan({
             proxyList,
+            providerNodeNames: providerNames.length > 0 ? this.providerNodeNames : [],
             translator: this.t,
             groupByCountry: this.groupByCountry,
-            manualGroupName: this.manualGroupName,
-            countryGroupNames: this.countryGroupNames,
-            includeAutoSelect: this.shouldIncludeAutoSelectGroup(proxyList)
-        });
-
-        const group = {
-            type: "select",
-            name: nodeName,
-            proxies: list
-        };
-
-        const use = providerUseForGroup({ kind: 'node-select', groupByCountry: this.groupByCountry, providerNames: this.getAllProviderNames() });
-        if (use.length > 0) {
-            group.use = use;
-        }
-
-        this.config['proxy-groups'].unshift(group);
-    }
-
-    buildSelectGroupMembers(proxyList = []) {
-        return buildSelectorMembers({
-            proxyList,
-            translator: this.t,
-            groupByCountry: this.groupByCountry,
-            manualGroupName: this.manualGroupName,
-            countryGroupNames: this.countryGroupNames,
-            includeAutoSelect: this.shouldIncludeAutoSelectGroup(proxyList)
+            includeAutoSelect: this.shouldIncludeAutoSelectGroup(proxyList),
+            includeReject: true,
+            outbounds: this.getOutboundsList(),
+            customRules: this.customRules
         });
     }
 
-    addOutboundGroups(outbounds, proxyList) {
-        outbounds.forEach(outbound => {
-            if (outbound !== this.t('outboundNames.Node Select')) {
-                const name = this.t(`outboundNames.${outbound}`);
-                if (!this.hasProxyGroup(name)) {
-                    let proxies = this.buildSelectGroupMembers(proxyList);
-                    const preferred = outboundDefaultMember(outbound);
-                    if (preferred) {
-                        proxies = withDefaultMember(proxies, preferred);
-                    }
-                    const group = {
-                        type: "select",
-                        name,
-                        proxies
-                    };
-                    const use = providerUseForGroup({ kind: 'outbound', groupByCountry: this.groupByCountry, providerNames: this.getAllProviderNames() });
-                    if (use.length > 0) {
-                        group.use = use;
-                    }
-                    this.config['proxy-groups'].push(group);
-                }
-            }
-        });
+    attachProviderUse(group, kind, providerNames) {
+        const use = providerUseForGroup({ kind, groupByCountry: this.groupByCountry, providerNames });
+        if (use.length > 0) group.use = use;
     }
 
-    addCustomRuleGroups(proxyList) {
-        if (Array.isArray(this.customRules)) {
-            this.customRules.forEach(rule => {
-                if (!rule.name) return;
-                const name = this.t(`outboundNames.${rule.name}`);
-                if (!this.hasProxyGroup(name)) {
-                    const proxies = buildCustomRuleMembers({
-                        proxyList,
-                        translator: this.t,
-                        manualGroupName: this.manualGroupName,
-                        countryGroupNames: this.countryGroupNames,
-                        groupByCountry: this.groupByCountry,
-                        defaultMember: rule.default,
-                        includeAutoSelect: this.shouldIncludeAutoSelectGroup(proxyList)
-                    });
-                    const group = {
-                        type: "select",
-                        name,
-                        proxies
-                    };
-                    const use = providerUseForGroup({ kind: 'custom-rule', groupByCountry: this.groupByCountry, providerNames: this.getAllProviderNames() });
-                    if (use.length > 0) {
-                        group.use = use;
-                    }
-                    this.config['proxy-groups'].push(group);
-                }
-            });
-        }
-    }
-
-    addFallBackGroup(proxyList) {
-        const name = this.t('outboundNames.Fall Back');
-        if (this.hasProxyGroup(name)) return;
-        const proxies = this.buildSelectGroupMembers(proxyList);
-        const group = {
-            type: "select",
-            name,
-            proxies
-        };
-        const use = providerUseForGroup({ kind: 'fallback', groupByCountry: this.groupByCountry, providerNames: this.getAllProviderNames() });
-        if (use.length > 0) {
-            group.use = use;
-        }
-        this.config['proxy-groups'].push(group);
-    }
-
-    addCountryGroups() {
-        const proxies = this.getProxies();
-        const countryGroups = groupProxiesByCountry(proxies, {
-            getName: proxy => this.getProxyName(proxy)
-        });
-
-        // Provider mode leaves no inline proxies, but mihomo can filter provider
-        // members per group (`use` + `filter`), so enumerate countries from the
-        // names collected at fetch time and reference the providers instead.
+    renderGroups(plan) {
+        this.config['proxy-groups'] = this.config['proxy-groups'] || [];
         const providerNames = this.getAllProviderNames();
-        if (providerNames.length > 0 && this.providerNodeNames.length > 0) {
-            const providerCountryGroups = groupProxiesByCountry(this.providerNodeNames, {
-                getName: name => name
-            });
-            Object.keys(providerCountryGroups).forEach(country => {
-                if (!countryGroups[country]) {
-                    countryGroups[country] = { ...providerCountryGroups[country], proxies: [] };
-                }
-            });
+
+        if (plan.autoSelect) {
+            const group = {
+                name: plan.autoSelect.name,
+                type: 'url-test',
+                proxies: deepCopy(plan.autoSelect.members),
+                url: 'https://www.gstatic.com/generate_204',
+                interval: 300,
+                lazy: false
+            };
+            this.attachProviderUse(group, 'auto-select', providerNames);
+            if (!this.hasProxyGroup(group.name)) this.config['proxy-groups'].push(group);
         }
 
-        const existingNames = new Set((this.config['proxy-groups'] || []).map(g => normalizeGroupName(g?.name)).filter(Boolean));
-
-        const manualProxyNames = proxies.map(p => p?.name).filter(Boolean);
-        const manualGroupName = manualProxyNames.length > 0 ? this.t('outboundNames.Manual Switch') : null;
-        if (manualGroupName) {
-            const manualNorm = normalizeGroupName(manualGroupName);
-            if (!existingNames.has(manualNorm)) {
-                const group = {
-                    name: manualGroupName,
-                    type: 'select',
-                    proxies: manualProxyNames
-                };
-                const use = providerUseForGroup({ kind: 'manual-switch', groupByCountry: this.groupByCountry, providerNames: this.getAllProviderNames() });
-                if (use.length > 0) {
-                    group.use = use;
-                }
-                this.config['proxy-groups'].push(group);
-                existingNames.add(manualNorm);
-            }
+        if (!this.hasProxyGroup(plan.nodeSelect.name)) {
+            const group = {
+                type: 'select',
+                name: plan.nodeSelect.name,
+                proxies: plan.nodeSelect.members
+            };
+            this.attachProviderUse(group, 'node-select', providerNames);
+            this.config['proxy-groups'].unshift(group);
         }
 
-        const countries = Object.keys(countryGroups).sort((a, b) => a.localeCompare(b));
-        const countryGroupNames = [];
+        if (this.groupByCountry && plan.manualSwitch && !this.hasProxyGroup(plan.manualSwitch.name)) {
+            const group = {
+                name: plan.manualSwitch.name,
+                type: 'select',
+                proxies: plan.manualSwitch.members
+            };
+            this.attachProviderUse(group, 'manual-switch', providerNames);
+            this.config['proxy-groups'].push(group);
+        }
 
-        countries.forEach(country => {
-            const { emoji, name, aliases, proxies } = countryGroups[country];
-            const groupName = `${emoji} ${name}`;
-            const norm = normalizeGroupName(groupName);
-            if (!existingNames.has(norm)) {
+        if (this.groupByCountry) {
+            for (const country of plan.countryGroups) {
+                if (this.hasProxyGroup(country.name)) continue;
                 const group = {
-                    name: groupName,
+                    name: country.name,
                     type: 'url-test',
-                    proxies: proxies,
+                    proxies: country.proxies,
                     url: 'https://www.gstatic.com/generate_204',
                     interval: 300,
                     lazy: false
                 };
-                // Add 'use' field if we have proxy-providers, narrowed to this
-                // country so provider members don't leak into every group
-                const use = providerUseForGroup({ kind: 'country', groupByCountry: this.groupByCountry, providerNames });
+                const use = providerUseForGroup({ kind: 'country', groupByCountry: true, providerNames });
                 if (use.length > 0) {
                     group.use = use;
-                    const filter = buildCountryNameFilter({ emoji, aliases });
-                    if (filter) {
-                        group.filter = filter;
-                    }
+                    const filter = buildCountryNameFilter({ emoji: country.emoji, aliases: country.aliases });
+                    if (filter) group.filter = filter;
                 }
                 this.config['proxy-groups'].push(group);
-                existingNames.add(norm);
             }
-            countryGroupNames.push(groupName);
-        });
-
-        const nodeSelectGroup = this.config['proxy-groups'].find(g => g && g.name === this.t('outboundNames.Node Select'));
-        if (nodeSelectGroup && Array.isArray(nodeSelectGroup.proxies)) {
-            const rebuilt = buildNodeSelectMembers({
-                proxyList: [],
-                translator: this.t,
-                groupByCountry: true,
-                manualGroupName,
-                countryGroupNames,
-                includeAutoSelect: this.shouldIncludeAutoSelectGroup(this.getProxyList())
-            });
-            nodeSelectGroup.proxies = rebuilt;
         }
-        this.countryGroupNames = countryGroupNames;
-        this.manualGroupName = manualGroupName;
+
+        const pushSelector = (name, members, kind) => {
+            if (this.hasProxyGroup(name)) return;
+            const group = { type: 'select', name, proxies: members };
+            this.attachProviderUse(group, kind, providerNames);
+            this.config['proxy-groups'].push(group);
+        };
+
+        for (const item of plan.outboundGroups) pushSelector(item.name, item.members, 'outbound');
+        for (const item of plan.customRuleGroups) pushSelector(item.name, item.members, 'custom-rule');
+        pushSelector(plan.fallback.name, plan.fallback.members, 'fallback');
     }
 
     /**

@@ -3,9 +3,9 @@ import { SING_BOX_CONFIG, generateRuleSets, generateRules, getOutbounds, PREDEFI
 import { normalizeCustomRules } from '../config/customRules.js';
 import { getNativeSingboxSource, isNativeSingboxOutbound } from '../parsers/subscription/subscriptionContentParser.js';
 import { BaseConfigBuilder } from './BaseConfigBuilder.js';
-import { deepCopy, groupProxiesByCountry } from '../utils.js';
+import { deepCopy } from '../utils.js';
 import { addProxyWithDedup } from './helpers/proxyHelpers.js';
-import { buildSelectorMembers as buildSelectorMemberList, buildNodeSelectMembers, buildCustomRuleMembers, uniqueNames, outboundDefaultMember, withDefaultMember } from './helpers/groupBuilder.js';
+import { buildGroupPlan } from './helpers/groupPlan.js';
 import { normalizeGroupName } from './helpers/groupNameUtils.js';
 
 const RULE_SET_HTTP_CLIENT_TAG = 'rule-set-download';
@@ -132,8 +132,6 @@ export class SingboxConfigBuilder extends BaseConfigBuilder {
         const { site_rule_sets, ip_rule_sets } = generateRuleSets(selectedRules, this.customRules);
         this.ruleSets = [...site_rule_sets, ...ip_rule_sets];
         this.importedDownloadSettings = new WeakMap();
-        this.countryGroupNames = [];
-        this.manualGroupName = null;
         this.enableClashUI = enableClashUI;
         this.externalController = externalController;
         this.externalUiDownloadUrl = externalUiDownloadUrl;
@@ -328,179 +326,63 @@ export class SingboxConfigBuilder extends BaseConfigBuilder {
         return Array.isArray(proxyList) && proxyList.length > 0;
     }
 
-    addAutoSelectGroup(proxyList) {
-        if (!this.includeAutoSelect) return;
-        this.config.outbounds = this.config.outbounds || [];
-        const tag = this.t('outboundNames.Auto Select');
-        if (this.hasOutboundTag(tag)) return;
-        const autoSelectMembers = deepCopy(uniqueNames(proxyList));
-        if (autoSelectMembers.length === 0) return;
-
-        const group = {
-            type: "urltest",
-            tag,
-            outbounds: autoSelectMembers
-        };
-
-        this.config.outbounds.unshift(group);
-    }
-
-    addNodeSelectGroup(proxyList) {
-        this.config.outbounds = this.config.outbounds || [];
-        const tag = this.t('outboundNames.Node Select');
-        if (this.hasOutboundTag(tag)) return;
-        const includeAutoSelect = this.includeAutoSelect && this.hasAutoSelectCandidates(proxyList);
-        const members = buildNodeSelectMembers({
+    createGroupPlan() {
+        const proxyList = this.getProxyList();
+        return buildGroupPlan({
             proxyList,
             translator: this.t,
             groupByCountry: this.groupByCountry,
-            manualGroupName: this.manualGroupName,
-            countryGroupNames: this.countryGroupNames,
-            includeAutoSelect,
-            includeReject: false
-        });
-
-        const group = {
-            type: "selector",
-            tag,
-            outbounds: members
-        };
-
-        this.config.outbounds.unshift(group);
-    }
-
-    buildSelectorMembers(proxyList = []) {
-        return buildSelectorMemberList({
-            proxyList,
-            translator: this.t,
-            groupByCountry: this.groupByCountry,
-            manualGroupName: this.manualGroupName,
-            countryGroupNames: this.countryGroupNames,
             includeAutoSelect: this.includeAutoSelect && this.hasAutoSelectCandidates(proxyList),
-            includeReject: false
+            includeReject: false,
+            outbounds: this.getOutboundsList().filter(outbound => !REJECT_ACTION_RULES.has(outbound)),
+            customRules: this.customRules
         });
     }
 
-    addOutboundGroups(outbounds, proxyList) {
-        outbounds.forEach(outbound => {
-            if (outbound !== this.t('outboundNames.Node Select')) {
-                if (REJECT_ACTION_RULES.has(outbound)) return;
-                let selectorMembers = this.buildSelectorMembers(proxyList);
-                const tag = this.t(`outboundNames.${outbound}`);
-                if (this.hasOutboundTag(tag)) {
-                    return;
-                }
-                // For rules that should default to DIRECT, move DIRECT to the front
-                const preferred = outboundDefaultMember(outbound);
-                if (preferred) {
-                    selectorMembers = withDefaultMember(selectorMembers, preferred);
-                }
-                this.config.outbounds.push({
-                    type: "selector",
-                    tag,
-                    outbounds: selectorMembers
-                });
-            }
-        });
-    }
+    renderGroups(plan) {
+        this.config.outbounds = this.config.outbounds || [];
 
-    addCustomRuleGroups(proxyList) {
-        if (Array.isArray(this.customRules)) {
-            this.customRules.forEach(rule => {
-                if (!rule.name) return;
-                const includeAutoSelect = this.includeAutoSelect && this.hasAutoSelectCandidates(proxyList);
-                const selectorMembers = buildCustomRuleMembers({
-                    proxyList,
-                    translator: this.t,
-                    manualGroupName: this.manualGroupName,
-                    countryGroupNames: this.countryGroupNames,
-                    groupByCountry: this.groupByCountry,
-                    defaultMember: rule.default,
-                    includeAutoSelect,
-                    includeReject: false
-                });
-                const tag = this.t(`outboundNames.${rule.name}`);
-                if (this.hasOutboundTag(tag)) return;
-                this.config.outbounds.push({
-                    type: "selector",
-                    tag,
-                    outbounds: selectorMembers
-                });
+        if (plan.autoSelect && !this.hasOutboundTag(plan.autoSelect.name)) {
+            this.config.outbounds.unshift({
+                type: 'urltest',
+                tag: plan.autoSelect.name,
+                outbounds: deepCopy(plan.autoSelect.members)
             });
         }
-    }
 
-    addFallBackGroup(proxyList) {
-        const selectorMembers = this.buildSelectorMembers(proxyList);
-        if (this.hasOutboundTag(this.t('outboundNames.Fall Back'))) return;
-        this.config.outbounds.push({
-            type: "selector",
-            tag: this.t('outboundNames.Fall Back'),
-            outbounds: selectorMembers
-        });
-    }
+        if (!this.hasOutboundTag(plan.nodeSelect.name)) {
+            this.config.outbounds.unshift({
+                type: 'selector',
+                tag: plan.nodeSelect.name,
+                outbounds: plan.nodeSelect.members
+            });
+        }
 
-    addCountryGroups() {
-        const proxies = this.getProxies();
-        const countryGroups = groupProxiesByCountry(proxies, {
-            getName: proxy => this.getProxyName(proxy)
-        });
-
-        const existingTags = new Set((this.config.outbounds || []).map(o => normalizeGroupName(o?.tag)).filter(Boolean));
-
-        const manualProxyNames = proxies.map(p => p?.tag).filter(Boolean);
-        const manualGroupName = manualProxyNames.length > 0 ? this.t('outboundNames.Manual Switch') : null;
-        if (manualGroupName) {
-            const manualNorm = normalizeGroupName(manualGroupName);
-            if (!existingTags.has(manualNorm)) {
+        if (this.groupByCountry) {
+            if (plan.manualSwitch && !this.hasOutboundTag(plan.manualSwitch.name)) {
                 this.config.outbounds.push({
                     type: 'selector',
-                    tag: manualGroupName,
-                    outbounds: manualProxyNames
+                    tag: plan.manualSwitch.name,
+                    outbounds: plan.manualSwitch.members
                 });
-                existingTags.add(manualNorm);
             }
-        }
-
-        const countries = Object.keys(countryGroups).sort((a, b) => a.localeCompare(b));
-        const countryGroupNames = [];
-        const includeAutoSelect = this.includeAutoSelect && this.hasAutoSelectCandidates();
-
-        countries.forEach(country => {
-            const { emoji, name, proxies: countryProxies } = countryGroups[country];
-            if (!countryProxies || countryProxies.length === 0) {
-                return;
-            }
-            const groupName = `${emoji} ${name}`;
-            const norm = normalizeGroupName(groupName);
-            if (!existingTags.has(norm)) {
+            for (const country of plan.countryGroups) {
+                if (!country.proxies.length || this.hasOutboundTag(country.name)) continue;
                 this.config.outbounds.push({
-                    tag: groupName,
+                    tag: country.name,
                     type: 'urltest',
-                    outbounds: countryProxies
+                    outbounds: country.proxies
                 });
-                existingTags.add(norm);
             }
-            countryGroupNames.push(groupName);
-        });
-
-        const nodeSelectTag = this.t('outboundNames.Node Select');
-        const nodeSelectGroup = this.config.outbounds.find(o => normalizeGroupName(o?.tag) === normalizeGroupName(nodeSelectTag));
-        if (nodeSelectGroup && Array.isArray(nodeSelectGroup.outbounds)) {
-            const rebuilt = buildNodeSelectMembers({
-                proxyList: [],
-                translator: this.t,
-                groupByCountry: true,
-                manualGroupName,
-                countryGroupNames,
-                includeAutoSelect,
-                includeReject: false
-            });
-            nodeSelectGroup.outbounds = rebuilt;
         }
 
-        this.countryGroupNames = countryGroupNames;
-        this.manualGroupName = manualGroupName;
+        const pushSelector = (name, members) => {
+            if (this.hasOutboundTag(name)) return;
+            this.config.outbounds.push({ type: 'selector', tag: name, outbounds: members });
+        };
+        for (const item of plan.outboundGroups) pushSelector(item.name, item.members);
+        for (const item of plan.customRuleGroups) pushSelector(item.name, item.members);
+        pushSelector(plan.fallback.name, plan.fallback.members);
     }
 
     /**
