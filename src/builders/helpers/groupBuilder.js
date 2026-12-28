@@ -1,3 +1,5 @@
+import { DIRECT_DEFAULT_RULES, REJECT_ACTION_RULES } from '../../config/rules.js';
+
 const normalize = (value) => typeof value === 'string' ? value.trim() : value;
 
 export function uniqueNames(names = []) {
@@ -68,8 +70,22 @@ export function buildCustomRuleMembers({ proxyList = [], translator, manualGroup
         ...(manualGroupName ? [manualGroupName] : []),
         ...(useCountryGroups ? countryGroupNames : proxyList)
     ], { includeReject });
-    // A custom rule may carry its own default (e.g. "DIRECT") in customRules;
-    // honour it instead of hardcoding group names in the builders.
+    return withDefaultMember(members, defaultMember);
+}
+
+// The single place that maps a built-in outbound to its default member.
+// Adapters differ only in how they render REJECT (Sing-box routes to a
+// reject action instead of a selector), not in this policy.
+export function outboundDefaultMember(outbound) {
+    if (REJECT_ACTION_RULES.has(outbound)) return 'REJECT';
+    if (DIRECT_DEFAULT_RULES.has(outbound)) return 'DIRECT';
+    return null;
+}
+
+// Move the preferred member to the front. A custom rule may carry its own
+// default (e.g. "DIRECT") in customRules; honour it instead of hardcoding
+// group names in the builders.
+export function withDefaultMember(members, defaultMember) {
     const wanted = typeof defaultMember === 'string' ? defaultMember.trim() : '';
     if (!wanted) return members;
     const upper = wanted.toUpperCase();
