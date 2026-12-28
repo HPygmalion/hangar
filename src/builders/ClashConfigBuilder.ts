@@ -73,6 +73,17 @@ function getClashUdpValue(proxy: ProxyNode, defaultEnabled = true): boolean {
     return defaultEnabled;
 }
 
+function createsGroupCycle(groups: ClashProxyGroup[], memberName: unknown, targetName: string, visited = new Set<string>()): boolean {
+    const normalizedMember = normalizeGroupName(memberName);
+    const normalizedTarget = normalizeGroupName(targetName);
+    if (!normalizedMember || visited.has(normalizedMember)) return false;
+    if (normalizedMember === normalizedTarget) return true;
+    visited.add(normalizedMember);
+    const group = groups.find(candidate => normalizeGroupName(candidate?.name) === normalizedMember);
+    if (!group || !Array.isArray(group.proxies)) return false;
+    return group.proxies.some(proxy => createsGroupCycle(groups, proxy, targetName, visited));
+}
+
 export class ClashConfigBuilder extends BaseConfigBuilder<ClashConfig, string> {
     enableClashUI: boolean;
     externalController: string | undefined;
@@ -420,19 +431,53 @@ export class ClashConfigBuilder extends BaseConfigBuilder<ClashConfig, string> {
             if (!this.hasProxyGroup(group.name)) groups.push(group);
         }
 
+        if (plan.manualSwitch) {
+            const manualIndex = findGroupIndexByName(groups, plan.manualSwitch.name);
+            if (manualIndex >= 0) {
+                const manualGroup = groups[manualIndex];
+                if (Array.isArray(manualGroup.proxies)) {
+                    const nodeSelectName = normalizeGroupName(plan.nodeSelect.name);
+                    const referencesNodeSelect = manualGroup.proxies.some(proxy =>
+                        normalizeGroupName(proxy) === nodeSelectName
+                    );
+                    if (referencesNodeSelect) {
+                        manualGroup.proxies = uniqueNames([
+                            ...plan.manualSwitch.members,
+                            ...manualGroup.proxies.filter(proxy =>
+                                normalizeGroupName(proxy) !== nodeSelectName
+                            )
+                        ]);
+                        const use = providerUseForGroup({
+                            kind: 'manual-switch',
+                            groupByCountry: true,
+                            providerNames
+                        });
+                        if (use.length > 0) {
+                            const existingUse = Array.isArray(manualGroup.use) ? manualGroup.use : [];
+                            manualGroup.use = uniqueNames([...existingUse, ...use]);
+                        }
+                    }
+                }
+            }
+        }
+
+        const nodeSelectMembers = plan.nodeSelect.members.filter(member =>
+            normalizeGroupName(member) !== normalizeGroupName(plan.nodeSelect.name) &&
+            !createsGroupCycle(groups, member, plan.nodeSelect.name)
+        );
         const nodeSelectIndex = findGroupIndexByName(groups, plan.nodeSelect.name);
         if (nodeSelectIndex < 0) {
             const group = {
                 type: 'select',
                 name: plan.nodeSelect.name,
-                proxies: plan.nodeSelect.members
+                proxies: nodeSelectMembers
             };
             this.attachProviderUse(group, 'node-select', providerNames);
             groups.unshift(group);
         } else if (this.groupByCountry) {
             const existing = groups[nodeSelectIndex];
             if (Array.isArray(existing.proxies)) {
-                existing.proxies = plan.nodeSelect.members;
+                existing.proxies = nodeSelectMembers;
             }
         }
 

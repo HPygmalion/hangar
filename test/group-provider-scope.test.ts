@@ -11,6 +11,8 @@ vi.mock('../src/parsers/subscription/httpSubscriptionFetcher.js', async (importO
 
 import { fetchSubscriptionWithFormat as rawFetchSubscriptionWithFormat } from '../src/parsers/subscription/httpSubscriptionFetcher.js';
 import { ClashConfigBuilder } from '../src/builders/ClashConfigBuilder.js';
+import { CLASH_CONFIG } from '../src/config/index.js';
+import { deepCopy } from '../src/utils.js';
 
 const fetchSubscriptionWithFormat = vi.mocked(rawFetchSubscriptionWithFormat);
 
@@ -202,5 +204,47 @@ proxies:
         expect(findGroup(config, '🚀 节点选择').proxies).toContain('🖐️ 手动切换');
         expect(findGroup(config, '🚀 节点选择').proxies).not.toContain('Relay One');
         expect(findGroup(config, '🇺🇸 United States')).toBeUndefined();
+    });
+
+    it('pure provider country mode breaks an existing Node Select / Manual Switch cycle', async () => {
+        fetchSubscriptionWithFormat.mockResolvedValue({
+            content: providerYaml,
+            format: 'clash',
+            url: SUB_URL
+        });
+        const baseConfig = deepCopy(CLASH_CONFIG);
+        baseConfig['proxy-groups'] = [
+            {
+                name: '🚀 节点选择',
+                type: 'select',
+                proxies: ['⚡ 自动选择']
+            },
+            {
+                name: '🖐️ 手动切换',
+                type: 'select',
+                proxies: ['🚀 节点选择', 'DIRECT'],
+                marker: 'keep'
+            }
+        ];
+        const builder = new ClashConfigBuilder(
+            SUB_URL,
+            [],
+            [],
+            baseConfig,
+            'zh-CN',
+            'test-agent',
+            true
+        );
+        const config = yaml.load(await builder.build());
+        const nodeSelect = findGroup(config, '🚀 节点选择');
+        const manualSwitch = findGroup(config, '🖐️ 手动切换');
+        const providerNames = Object.keys(config['proxy-providers'] || {});
+
+        expect(manualSwitch.marker).toBe('keep');
+        expect(manualSwitch.proxies).not.toContain('🚀 节点选择');
+        expect(manualSwitch.proxies).toContain('DIRECT');
+        expect(manualSwitch.use).toEqual(providerNames);
+        expect(nodeSelect.proxies).toContain('🖐️ 手动切换');
+        expect(nodeSelect.proxies).not.toContain('🚀 节点选择');
     });
 });
