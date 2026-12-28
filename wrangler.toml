@@ -6,6 +6,8 @@ compatibility_flags = ["nodejs_compat"]
 workers_dev = false
 preview_urls = false
 
+# Maintainer production namespace — forks must replace this id with their
+# own (`npx wrangler kv namespace create SUBLINK_KV`) before deploying.
 kv_namespaces = [
   { binding = "SUBLINK_KV", id = "039c2cb0f63f463ea4572c6e4b4187ee" }
 ]

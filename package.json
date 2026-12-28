@@ -2,6 +2,15 @@
   "name": "sublink-worker",
   "version": "2.5.0",
   "private": true,
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/HPygmalion/sublink-worker.git"
+  },
+  "bugs": {
+    "url": "https://github.com/HPygmalion/sublink-worker/issues"
+  },
+  "homepage": "https://github.com/HPygmalion/sublink-worker#readme",
   "type": "module",
   "scripts": {
     "build": "node scripts/build-vercel.mjs",
