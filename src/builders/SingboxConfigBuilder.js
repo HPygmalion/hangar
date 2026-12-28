@@ -410,6 +410,9 @@ export class SingboxConfigBuilder extends BaseConfigBuilder {
                     proxyList,
                     translator: this.t,
                     manualGroupName: this.manualGroupName,
+                    countryGroupNames: this.countryGroupNames,
+                    groupByCountry: this.groupByCountry,
+                    defaultMember: rule.default,
                     includeAutoSelect,
                     includeReject: false
                 });

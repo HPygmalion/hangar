@@ -5,10 +5,11 @@ import { SurgeConfigBuilder } from '../src/builders/SurgeConfigBuilder.js';
 
 /**
  * Issue #256 Regression Test
- * Custom rules should not include country groups as direct outbounds
- * to prevent them from acting as global proxies.
+ * Updated 2026-12: custom rule groups now follow the standard selector
+ * composition in country mode (country groups included) instead of
+ * inlining every proxy; flat mode is unchanged.
  */
-describe('Issue #256 - Custom rules should not bypass selector chain', () => {
+describe('Issue #256 (updated) - Custom rules follow country grouping when enabled', () => {
     const inputString = 'ss://YWVzLTI1Ni1nY206dGVzdA==@us1.example.com:8388#US-Node-1\n' +
                        'ss://YWVzLTI1Ni1nY206dGVzdA==@uk1.example.com:8388#UK-Node-1';
 
@@ -22,7 +23,7 @@ describe('Issue #256 - Custom rules should not bypass selector chain', () => {
     const AUTO_SELECT = '⚡ 自动选择';
 
     describe('SingboxConfigBuilder', () => {
-        it('should not include country groups in custom rule outbounds when groupByCountry is enabled', async () => {
+        it('should include country groups in custom rule outbounds when groupByCountry is enabled', async () => {
             const builder = new SingboxConfigBuilder(
                 inputString,
                 'minimal',
@@ -49,24 +50,24 @@ describe('Issue #256 - Custom rules should not bypass selector chain', () => {
 
             // Custom rules should contain Node Select, Auto Select, and DIRECT.
             // REJECT is a route action in sing-box 1.11+ instead of a special outbound.
-            // But should NOT contain country groups like "🇺🇸 United States"
+            // Country groups are included like the standard selector groups.
             expect(customRule1.outbounds).toContain(NODE_SELECT);
             expect(customRule1.outbounds).toContain(AUTO_SELECT);
             expect(customRule1.outbounds).toContain('DIRECT');
             expect(customRule1.outbounds).not.toContain('REJECT');
 
-            // Should NOT contain country groups
+            // Should contain country groups
             const hasCountryGroup = customRule1.outbounds.some(tag =>
                 tag.includes('🇺🇸') || tag.includes('🇬🇧') || tag.includes('United States') || tag.includes('United Kingdom')
             );
-            expect(hasCountryGroup).toBe(false);
+            expect(hasCountryGroup).toBe(true);
 
             // Verify the same for customRule2
             expect(customRule2.outbounds).toContain(NODE_SELECT);
             const hasCountryGroup2 = customRule2.outbounds.some(tag =>
                 tag.includes('🇺🇸') || tag.includes('🇬🇧') || tag.includes('United States') || tag.includes('United Kingdom')
             );
-            expect(hasCountryGroup2).toBe(false);
+            expect(hasCountryGroup2).toBe(true);
         });
 
         it('should still include country groups in Node Select when groupByCountry is enabled', async () => {
@@ -100,7 +101,7 @@ describe('Issue #256 - Custom rules should not bypass selector chain', () => {
     });
 
     describe('ClashConfigBuilder', () => {
-        it('should not include country groups in custom rule proxies when groupByCountry is enabled', async () => {
+        it('should include country groups in custom rule proxies when groupByCountry is enabled', async () => {
             const builder = new ClashConfigBuilder(
                 inputString,
                 'minimal',
@@ -130,11 +131,11 @@ describe('Issue #256 - Custom rules should not bypass selector chain', () => {
             expect(customRule1.proxies).toContain('DIRECT');
             expect(customRule1.proxies).toContain('REJECT');
 
-            // Should NOT contain country groups
+            // Should contain country groups
             const hasCountryGroup = customRule1.proxies.some(tag =>
                 tag.includes('🇺🇸') || tag.includes('🇬🇧') || tag.includes('United States') || tag.includes('United Kingdom')
             );
-            expect(hasCountryGroup).toBe(false);
+            expect(hasCountryGroup).toBe(true);
         });
 
         it('should still include country groups in Node Select when groupByCountry is enabled', async () => {
@@ -167,7 +168,7 @@ describe('Issue #256 - Custom rules should not bypass selector chain', () => {
     });
 
     describe('SurgeConfigBuilder', () => {
-        it('should not include country groups in custom rule options when groupByCountry is enabled', async () => {
+        it('should include country groups in custom rule options when groupByCountry is enabled', async () => {
             const builder = new SurgeConfigBuilder(
                 inputString,
                 'minimal',
@@ -200,9 +201,9 @@ describe('Issue #256 - Custom rules should not bypass selector chain', () => {
             // Should contain Node Select
             expect(groupString).toContain(NODE_SELECT);
 
-            // Should NOT contain country groups
-            expect(groupString).not.toContain('🇺🇸');
-            expect(groupString).not.toContain('🇬🇧');
+            // Should contain country groups
+            expect(groupString).toContain('🇺🇸');
+            expect(groupString).toContain('🇬🇧');
         });
     });
 });

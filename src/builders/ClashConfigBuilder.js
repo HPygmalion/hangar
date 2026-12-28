@@ -1,5 +1,5 @@
 import yaml from 'js-yaml';
-import { CLASH_CONFIG, generateRules, generateClashRuleSets, getOutbounds, PREDEFINED_RULE_SETS, DIRECT_DEFAULT_RULES } from '../config/index.js';
+import { CLASH_CONFIG, generateRules, generateClashRuleSets, getOutbounds, PREDEFINED_RULE_SETS, DIRECT_DEFAULT_RULES, REJECT_ACTION_RULES } from '../config/index.js';
 import { BaseConfigBuilder } from './BaseConfigBuilder.js';
 import { deepCopy, groupProxiesByCountry, buildCountryNameFilter } from '../utils.js';
 import { addProxyWithDedup } from './helpers/proxyHelpers.js';
@@ -374,7 +374,10 @@ export class ClashConfigBuilder extends BaseConfigBuilder {
             lazy: false
         };
 
-        if (providerNames.length > 0) {
+        // In country mode with inline proxies, provider members stay behind
+        // their country groups instead of leaking into every group. Pure
+        // provider mode keeps them here so url-test is never empty.
+        if (providerNames.length > 0 && (!this.groupByCountry || uniqueNames(proxyList).length === 0)) {
             group.use = providerNames;
         }
 
@@ -400,9 +403,10 @@ export class ClashConfigBuilder extends BaseConfigBuilder {
             proxies: list
         };
 
-        // Add 'use' field if we have proxy-providers
+        // In country mode the country groups already reference the providers
+        // (narrowed by filter), so attaching them here would duplicate nodes.
         const providerNames = this.getAllProviderNames();
-        if (providerNames.length > 0) {
+        if (!this.groupByCountry && providerNames.length > 0) {
             group.use = providerNames;
         }
 
@@ -429,6 +433,8 @@ export class ClashConfigBuilder extends BaseConfigBuilder {
                     // For rules that should default to DIRECT, move DIRECT to the front
                     if (DIRECT_DEFAULT_RULES.has(outbound)) {
                         proxies = ['DIRECT', ...proxies.filter(p => p !== 'DIRECT')];
+                    } else if (REJECT_ACTION_RULES.has(outbound)) {
+                        proxies = ['REJECT', ...proxies.filter(p => p !== 'REJECT')];
                     }
                     const group = {
                         type: "select",
@@ -437,7 +443,7 @@ export class ClashConfigBuilder extends BaseConfigBuilder {
                     };
                     // Add 'use' field if we have proxy-providers
                     const providerNames = this.getAllProviderNames();
-                    if (providerNames.length > 0) {
+                    if (!this.groupByCountry && providerNames.length > 0) {
                         group.use = providerNames;
                     }
                     this.config['proxy-groups'].push(group);
@@ -455,6 +461,9 @@ export class ClashConfigBuilder extends BaseConfigBuilder {
                         proxyList,
                         translator: this.t,
                         manualGroupName: this.manualGroupName,
+                        countryGroupNames: this.countryGroupNames,
+                        groupByCountry: this.groupByCountry,
+                        defaultMember: rule.default,
                         includeAutoSelect: this.shouldIncludeAutoSelectGroup(proxyList)
                     });
                     const group = {
@@ -464,7 +473,7 @@ export class ClashConfigBuilder extends BaseConfigBuilder {
                     };
                     // Add 'use' field if we have proxy-providers
                     const providerNames = this.getAllProviderNames();
-                    if (providerNames.length > 0) {
+                    if (!this.groupByCountry && providerNames.length > 0) {
                         group.use = providerNames;
                     }
                     this.config['proxy-groups'].push(group);
@@ -484,7 +493,7 @@ export class ClashConfigBuilder extends BaseConfigBuilder {
         };
         // Add 'use' field if we have proxy-providers
         const providerNames = this.getAllProviderNames();
-        if (providerNames.length > 0) {
+        if (!this.groupByCountry && providerNames.length > 0) {
             group.use = providerNames;
         }
         this.config['proxy-groups'].push(group);
@@ -523,11 +532,8 @@ export class ClashConfigBuilder extends BaseConfigBuilder {
                     type: 'select',
                     proxies: manualProxyNames
                 };
-                // Add 'use' field if we have proxy-providers
-                const providerNames = this.getAllProviderNames();
-                if (providerNames.length > 0) {
-                    group.use = providerNames;
-                }
+                // Provider members are reached through the country groups
+                // below; fanning them out here would duplicate them everywhere.
                 this.config['proxy-groups'].push(group);
                 existingNames.add(manualNorm);
             }
