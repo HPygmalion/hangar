@@ -71,16 +71,19 @@ async function buildMixed(groupByCountry) {
 describe('group provider scope and default members', () => {
     afterEach(() => vi.clearAllMocks());
 
-    it('country mode: only country groups reference providers', async () => {
+    it('country mode: only country groups and auto select reference providers', async () => {
         const config = await buildMixed(true);
         const providerNames = Object.keys(config['proxy-providers'] || {});
         expect(providerNames).toHaveLength(1);
 
-        for (const name of ['🚀 节点选择', '⚡ 自动选择', '🖐️ 手动切换', '🐟 漏网之鱼']) {
+        for (const name of ['🚀 节点选择', '🖐️ 手动切换', '🐟 漏网之鱼']) {
             const group = findGroup(config, name);
             expect(group, name).toBeDefined();
             expect(group.use, name).toBeUndefined();
         }
+
+        const autoSelect = findGroup(config, '⚡ 自动选择');
+        expect(autoSelect.use).toEqual(providerNames);
 
         const nodeSelect = findGroup(config, '🚀 节点选择');
         expect(nodeSelect.proxies).toContain('🇯🇵 Japan');

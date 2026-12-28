@@ -374,10 +374,9 @@ export class ClashConfigBuilder extends BaseConfigBuilder {
             lazy: false
         };
 
-        // In country mode with inline proxies, provider members stay behind
-        // their country groups instead of leaking into every group. Pure
-        // provider mode keeps them here so url-test is never empty.
-        if (providerNames.length > 0 && (!this.groupByCountry || uniqueNames(proxyList).length === 0)) {
+        // Auto Select is the global url-test pool: provider members belong
+        // here even in country mode, unlike the selector groups below.
+        if (providerNames.length > 0) {
             group.use = providerNames;
         }
 
