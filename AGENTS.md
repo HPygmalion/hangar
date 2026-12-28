@@ -39,11 +39,21 @@ KV interface (`get` / `put` / `delete`).
   Clash YAML / Sing-box JSON / Surge INI / Base64.
 - **Building** (`src/builders/`): `SingboxConfigBuilder`,
   `ClashConfigBuilder`, and `SurgeConfigBuilder` extend
-  `BaseConfigBuilder` and must implement `getProxies()`, `getProxyName()`,
-  `convertProxy()`, `addProxyToConfig()`, `addAutoSelectGroup()`,
-  `addNodeSelectGroup()`, `addOutboundGroups()`, `addCustomRuleGroups()`,
-  `addFallBackGroup()`, `addCountryGroups()`, and `formatConfig()`.
-  Shared member composition lives in `builders/helpers/groupBuilder.js`.
+  `BaseConfigBuilder`. `build()` is the single public exit: it parses,
+  plans, renders once, caches the output, and is idempotent. Adapters only
+  implement `getProxies()`, `getProxyName()`, `convertProxy()`,
+  `addProxyToConfig()`, `createGroupPlan()`, `renderGroups(plan)`, and
+  `renderConfig()`. Shared member composition lives in
+  `builders/helpers/groupBuilder.js`.
+- **One-pass group plan** (`builders/helpers/groupPlan.js`): computes the
+  full system group layout (auto select, node select, manual switch,
+  country groups, outbound groups, custom groups, fallback) in a single
+  pure pass. Adapters render that plan; they must not build a group,
+  discover country names later, and rewrite members.
+- **Custom rules** (`src/config/customRules.js`): one owner for parsing,
+  validation, deduplication, string-list normalization, rule-set id
+  sanitization, and the optional `default` member. Malformed `customRules`
+  query JSON is a 400 (`InvalidPayloadError`), not a silent empty list.
 - **Config override**: a full input config may override non-proxy fields;
   `proxies`, `rules`, and `rule-providers` are never overridden. Clash
   `proxy-groups` from the input are merged by `mergeUserProxyGroups()`.
