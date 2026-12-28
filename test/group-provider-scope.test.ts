@@ -247,4 +247,40 @@ proxies:
         expect(nodeSelect.proxies).toContain('🖐️ 手动切换');
         expect(nodeSelect.proxies).not.toContain('🚀 节点选择');
     });
+
+    it('preserves Manual Switch back-references when the Node Select template is use-only', async () => {
+        fetchSubscriptionWithFormat.mockResolvedValue({
+            content: providerYaml,
+            format: 'clash',
+            url: SUB_URL
+        });
+        const baseConfig = deepCopy(CLASH_CONFIG);
+        baseConfig['proxy-groups'] = [
+            {
+                name: '🚀 节点选择',
+                type: 'select',
+                use: ['primary']
+            },
+            {
+                name: '🖐️ 手动切换',
+                type: 'select',
+                proxies: ['🚀 节点选择', 'DIRECT']
+            }
+        ];
+        const builder = new ClashConfigBuilder(
+            SUB_URL,
+            [],
+            [],
+            baseConfig,
+            'zh-CN',
+            'test-agent',
+            true
+        );
+        const config = yaml.load(await builder.build());
+        const nodeSelect = findGroup(config, '🚀 节点选择');
+        const manualSwitch = findGroup(config, '🖐️ 手动切换');
+
+        expect(nodeSelect.proxies).toBeUndefined();
+        expect(manualSwitch.proxies).toEqual(['🚀 节点选择', 'DIRECT']);
+    });
 });

@@ -431,7 +431,11 @@ export class ClashConfigBuilder extends BaseConfigBuilder<ClashConfig, string> {
             if (!this.hasProxyGroup(group.name)) groups.push(group);
         }
 
-        if (plan.manualSwitch) {
+        const nodeSelectIndex = findGroupIndexByName(groups, plan.nodeSelect.name);
+        const shouldUpdateNodeSelect = nodeSelectIndex < 0 ||
+            (this.groupByCountry && Array.isArray(groups[nodeSelectIndex].proxies));
+
+        if (plan.manualSwitch && shouldUpdateNodeSelect) {
             const manualIndex = findGroupIndexByName(groups, plan.manualSwitch.name);
             if (manualIndex >= 0) {
                 const manualGroup = groups[manualIndex];
@@ -465,7 +469,6 @@ export class ClashConfigBuilder extends BaseConfigBuilder<ClashConfig, string> {
             normalizeGroupName(member) !== normalizeGroupName(plan.nodeSelect.name) &&
             !createsGroupCycle(groups, member, plan.nodeSelect.name)
         );
-        const nodeSelectIndex = findGroupIndexByName(groups, plan.nodeSelect.name);
         if (nodeSelectIndex < 0) {
             const group = {
                 type: 'select',
