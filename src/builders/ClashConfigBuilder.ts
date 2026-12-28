@@ -74,12 +74,11 @@ function getClashUdpValue(proxy: ProxyNode, defaultEnabled = true): boolean {
 }
 
 function createsGroupCycle(groups: ClashProxyGroup[], memberName: unknown, targetName: string, visited = new Set<string>()): boolean {
-    const normalizedMember = normalizeGroupName(memberName);
-    const normalizedTarget = normalizeGroupName(targetName);
-    if (!normalizedMember || visited.has(normalizedMember)) return false;
-    if (normalizedMember === normalizedTarget) return true;
-    visited.add(normalizedMember);
-    const group = groups.find(candidate => normalizeGroupName(candidate?.name) === normalizedMember);
+    if (typeof memberName !== 'string' || !memberName) return false;
+    if (memberName === targetName) return true;
+    if (visited.has(memberName)) return false;
+    visited.add(memberName);
+    const group = groups.find(candidate => candidate?.name === memberName);
     if (!group || !Array.isArray(group.proxies)) return false;
     return group.proxies.some(proxy => createsGroupCycle(groups, proxy, targetName, visited));
 }
@@ -440,15 +439,15 @@ export class ClashConfigBuilder extends BaseConfigBuilder<ClashConfig, string> {
             if (manualIndex >= 0) {
                 const manualGroup = groups[manualIndex];
                 if (Array.isArray(manualGroup.proxies)) {
-                    const nodeSelectName = normalizeGroupName(plan.nodeSelect.name);
+                    const nodeSelectName = groups[nodeSelectIndex]?.name ?? plan.nodeSelect.name;
                     const referencesNodeSelect = manualGroup.proxies.some(proxy =>
-                        normalizeGroupName(proxy) === nodeSelectName
+                        proxy === nodeSelectName
                     );
                     if (referencesNodeSelect) {
                         manualGroup.proxies = uniqueNames([
                             ...plan.manualSwitch.members,
                             ...manualGroup.proxies.filter(proxy =>
-                                normalizeGroupName(proxy) !== nodeSelectName
+                                proxy !== nodeSelectName
                             )
                         ]);
                         const use = providerUseForGroup({
@@ -465,9 +464,12 @@ export class ClashConfigBuilder extends BaseConfigBuilder<ClashConfig, string> {
             }
         }
 
+        const nodeSelectGroupName = nodeSelectIndex >= 0
+            ? groups[nodeSelectIndex].name
+            : plan.nodeSelect.name;
         const nodeSelectMembers = plan.nodeSelect.members.filter(member =>
-            normalizeGroupName(member) !== normalizeGroupName(plan.nodeSelect.name) &&
-            !createsGroupCycle(groups, member, plan.nodeSelect.name)
+            member !== nodeSelectGroupName &&
+            !createsGroupCycle(groups, member, nodeSelectGroupName)
         );
         if (nodeSelectIndex < 0) {
             const group = {
@@ -578,7 +580,7 @@ export class ClashConfigBuilder extends BaseConfigBuilder<ClashConfig, string> {
                     const safeProxies = [...new Set([...startingProxies, ...validUserProxies])];
                     existing.proxies = [];
                     for (const proxy of safeProxies) {
-                        if (normalizeGroupName(proxy) === normalizeGroupName(existing.name)) continue;
+                        if (proxy === existing.name) continue;
                         if (createsGroupCycle(groups, proxy, existing.name)) continue;
                         existing.proxies.push(proxy);
                     }
@@ -599,7 +601,7 @@ export class ClashConfigBuilder extends BaseConfigBuilder<ClashConfig, string> {
                 if (Array.isArray(newGroup.proxies)) {
                     newGroup.proxies = newGroup.proxies.filter((p: string) =>
                         validRefs.has(p) &&
-                        normalizeGroupName(p) !== normalizeGroupName(newGroup.name) &&
+                        p !== newGroup.name &&
                         !createsGroupCycle(groups, p, newGroup.name)
                     );
                 }

@@ -185,3 +185,37 @@ proxy-groups:
         expect(manualSwitch.proxies).toContain('Inline-Node');
     });
 });
+
+describe('Clash proxy-group cycle detection uses exact identifiers', () => {
+    it('keeps a node whose name differs from a group only by internal spaces', async () => {
+        const clashInput = `
+proxies:
+  - name: "HK  Relay"
+    type: ss
+    server: hk.example.com
+    port: 443
+    cipher: aes-128-gcm
+proxy-groups:
+  - name: "HK Relay"
+    type: url-test
+    url: http://www.gstatic.com/generate_204
+    interval: 300
+    proxies:
+      - "HK  Relay"
+`;
+        const builder = new ClashConfigBuilder(
+            clashInput,
+            'minimal',
+            [],
+            null,
+            'zh-CN',
+            'test-agent',
+            false
+        );
+        const config = yaml.load(await builder.build());
+        const group = config['proxy-groups'].find(candidate => candidate.name === 'HK Relay');
+
+        expect(group).toBeDefined();
+        expect(group.proxies).toEqual(['HK  Relay']);
+    });
+});
