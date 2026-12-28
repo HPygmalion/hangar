@@ -110,3 +110,78 @@ describe('country mode updates an existing Node Select group', () => {
         expect(nodeSelectLine).toContain('REJECT');
     });
 });
+
+describe('Clash proxy-group override cycle handling', () => {
+    const inputWithGroups = () => `
+proxies:
+  - name: Inline-Node
+    type: ss
+    server: inline.example.com
+    port: 443
+    cipher: aes-128-gcm
+proxy-groups:
+  - name: "${nodeSelectName}"
+    type: select
+    proxies: ["${manualSwitchName}"]
+  - name: "${manualSwitchName}"
+    type: select
+    proxies: ["Inline-Node"]
+`;
+
+    const baseTemplate = (manualSwitchProxies: string[]) => {
+        const baseConfig = deepCopy(CLASH_CONFIG);
+        baseConfig['proxy-groups'] = [
+            {
+                name: nodeSelectName,
+                type: 'select',
+                use: ['primary']
+            },
+            {
+                name: manualSwitchName,
+                type: 'select',
+                proxies: manualSwitchProxies
+            }
+        ];
+        return baseConfig;
+    };
+
+    it('drops a merged Node Select -> Manual Switch edge that would close a template cycle', async () => {
+        const builder = new ClashConfigBuilder(
+            inputWithGroups(),
+            'minimal',
+            [],
+            baseTemplate([nodeSelectName, 'DIRECT']),
+            'zh-CN',
+            'test-agent',
+            true
+        );
+        const config = yaml.load(await builder.build());
+        const nodeSelect = config['proxy-groups'].find(group => group.name === nodeSelectName);
+        const manualSwitch = config['proxy-groups'].find(group => group.name === manualSwitchName);
+
+        expect(nodeSelect.proxies ?? []).not.toContain(manualSwitchName);
+        expect(manualSwitch.proxies).toContain(nodeSelectName);
+        expect(manualSwitch.proxies).toContain('DIRECT');
+        expect(manualSwitch.proxies).toContain('Inline-Node');
+    });
+
+    it('keeps a one-way reference when the template has no reverse edge', async () => {
+        const builder = new ClashConfigBuilder(
+            inputWithGroups(),
+            'minimal',
+            [],
+            baseTemplate(['DIRECT']),
+            'zh-CN',
+            'test-agent',
+            true
+        );
+        const config = yaml.load(await builder.build());
+        const nodeSelect = config['proxy-groups'].find(group => group.name === nodeSelectName);
+        const manualSwitch = config['proxy-groups'].find(group => group.name === manualSwitchName);
+
+        expect(nodeSelect.proxies).toContain(manualSwitchName);
+        expect(manualSwitch.proxies).not.toContain(nodeSelectName);
+        expect(manualSwitch.proxies).toContain('DIRECT');
+        expect(manualSwitch.proxies).toContain('Inline-Node');
+    });
+});

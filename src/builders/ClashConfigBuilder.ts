@@ -573,10 +573,18 @@ export class ClashConfigBuilder extends BaseConfigBuilder<ClashConfig, string> {
                 // Merge 'proxies' field - validate references first
                 if (Array.isArray(userGroup.proxies)) {
                     const validUserProxies = userGroup.proxies.filter((p: string) => validRefs.has(p));
-                    existing.proxies = [...new Set([
-                        ...(existing.proxies || []),
-                        ...validUserProxies
-                    ])];
+                    const hadProxies = Array.isArray(existing.proxies);
+                    const startingProxies = Array.isArray(existing.proxies) ? existing.proxies : [];
+                    const safeProxies = [...new Set([...startingProxies, ...validUserProxies])];
+                    existing.proxies = [];
+                    for (const proxy of safeProxies) {
+                        if (normalizeGroupName(proxy) === normalizeGroupName(existing.name)) continue;
+                        if (createsGroupCycle(groups, proxy, existing.name)) continue;
+                        existing.proxies.push(proxy);
+                    }
+                    if (!hadProxies && existing.proxies.length === 0) {
+                        delete existing.proxies;
+                    }
                 }
 
                 // Preserve user's custom settings (url, interval)
@@ -589,7 +597,11 @@ export class ClashConfigBuilder extends BaseConfigBuilder<ClashConfig, string> {
 
                 // Validate proxies references
                 if (Array.isArray(newGroup.proxies)) {
-                    newGroup.proxies = newGroup.proxies.filter((p: string) => validRefs.has(p));
+                    newGroup.proxies = newGroup.proxies.filter((p: string) =>
+                        validRefs.has(p) &&
+                        normalizeGroupName(p) !== normalizeGroupName(newGroup.name) &&
+                        !createsGroupCycle(groups, p, newGroup.name)
+                    );
                 }
 
                 // Validate use (provider) references
