@@ -531,8 +531,13 @@ export class ClashConfigBuilder extends BaseConfigBuilder {
                     type: 'select',
                     proxies: manualProxyNames
                 };
-                // Provider members are reached through the country groups
-                // below; fanning them out here would duplicate them everywhere.
+                // Manual picks list every node directly, so provider members
+                // belong here too, exactly like inline proxies. Selector
+                // groups above stay country-grouped instead.
+                const providerNames = this.getAllProviderNames();
+                if (providerNames.length > 0) {
+                    group.use = providerNames;
+                }
                 this.config['proxy-groups'].push(group);
                 existingNames.add(manualNorm);
             }
