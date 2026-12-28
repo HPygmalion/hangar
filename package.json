@@ -1,7 +1,8 @@
 {
-  "name": "sublink-worker",
-  "version": "2.5.0",
+  "name": "hangar",
+  "version": "0.1.0",
   "private": true,
+  "description": "Single-admin subscription aggregation and conversion control tower for Cloudflare Workers (D1 + Cron + Static Assets).",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -10,7 +11,7 @@
   "bugs": {
     "url": "https://github.com/HPygmalion/sublink-worker/issues"
   },
-  "homepage": "https://github.com/HPygmalion/sublink-worker#readme",
+  "homepage": "https://hanger.humpfupeng.workers.dev",
   "type": "module",
   "scripts": {
     "build": "tsx scripts/build-vercel.ts",

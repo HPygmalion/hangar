@@ -1,22 +1,16 @@
-Sublink Worker
-Copyright (c) 2024 7Sageer
+Hangar
 
-This repository is a fork of https://github.com/7Sageer/sublink-worker,
-licensed under the MIT License (see LICENSE).
+Hangar includes and builds upon ideas and code from
+https://github.com/7Sageer/sublink-worker, Copyright (c) 2024 7Sageer,
+used under the MIT License (see LICENSE).
 
-Upstream sync history:
-- Initial snapshot import, then sync to upstream acc2a06
-- Sync to upstream 0829943 (2026-12-01)
+We thank 7Sageer and all Sublink Worker contributors for their work.
 
-Local modifications in this fork:
-- Subscription compatibility fixes and CI verification (PR #1)
-- Provider group scoping, default-member rules, and custom-rule
-  defaults (PR #2)
-- Provider inclusion in Auto Select and Manual Switch (PR #3)
-- Centralized provider-attachment, default-member, custom-rule, builder
-  lifecycle, and one-pass group-plan policies
-- Full TypeScript migration with strict application typing and typed tests,
-  entry points, and maintenance scripts
+Hangar adds its own Cloudflare Workers control tower: D1 schema and
+state machines, single-admin session and encryption layers, SSRF-safe
+fetching, declarative source operators, policy templates, atomic pull
+quotas, render-attempt recovery, and the Hangar management UI.
 
-The upstream copyright notice above is preserved in LICENSE. This
-NOTICE records provenance only and adds no additional restrictions.
+The upstream MIT copyright and permission notice are preserved in
+LICENSE. This NOTICE records provenance and adds no additional
+restrictions.

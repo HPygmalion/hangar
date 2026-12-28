@@ -9,6 +9,11 @@ declare module 'esbuild-register/dist/node' {
     export function register(options?: RegisterOptions): void;
 }
 
+declare module 'cloudflare:test' {
+    export const env: Record<string, unknown>;
+    export const SELF: { fetch(request: Request): Promise<Response> };
+}
+
 declare global {
     interface Window {
         formData: () => any;

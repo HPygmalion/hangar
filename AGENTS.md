@@ -4,117 +4,49 @@
 
 - Reply in Chinese by default; code comments in English, explaining *why*, not *how*.
 - Be concise and direct. Point out flawed requirements instead of flattering them.
-- Functional style preferred; reuse or refactor existing code before adding new modules.
-- KISS / DRY: start from first principles, beware of XY problems.
+- KISS / DRY: reuse or refactor existing code before adding new modules.
 
 ## Project overview
 
-Sublink Worker is a multi-runtime subscription converter: it turns proxy
-subscriptions (share links, Base64 lists, full Clash/Sing-box/Surge configs)
-into client output (Clash, Sing-box, Surge, Xray, subconverter) with
-optional KV-backed short links and a server-rendered web UI.
-The same Hono app runs on Cloudflare Workers, Node.js, Vercel, and Docker.
+Hangar is a single-admin subscription aggregation and conversion control tower for the Cloudflare Workers Free ecosystem (D1 + Cron + Static Assets). It aggregates airport subscriptions and self-hosted node text, runs declarative source operators, renders Clash / Sing-box / Surge / V2Ray outputs from policy templates, and serves `/sub/:token` with quotas and recovery caches.
 
-Stack: TypeScript + Hono (JSX SSR) + Vitest (`@cloudflare/vitest-pool-workers`) +
-Wrangler + esbuild + ioredis. Application code (`src/`, `api/`) is checked
-under strict TypeScript; tests and maintenance scripts are checked by
-`tsconfig.tests.json`. No ESLint/Prettier/Biome configured.
+Stack: TypeScript + Hono (JSX SSR) + D1 + Vitest (`@cloudflare/vitest-pool-workers`) + Wrangler + js-yaml.
 
 ## Commands
 
-- `npm run dev` — Wrangler local dev (Cloudflare entry)
-- `npm run dev:node` — esbuild bundle + Node server (default port 8787)
-- `npm run typecheck` — strict source check plus full test/script check
-- `npm test` — full Vitest suite plus Vercel source-loader smoke check; `npx vitest run test/<file>.test.ts` for one file
-- `npm run test:vercel` — verify `api/`'s `esbuild-register` fallback without `dist/`
-- `npm run build` — Vercel bundle into `dist/vercel/`
-- `npm run deploy` — `wrangler deploy`
-- `npm run check:clients` — client compatibility smoke check
+- `npm run dev` — Wrangler local dev
+- `npm run typecheck` — strict src/types + tests/scripts checks
+- `npm test` — Vitest + Miniflare/D1 integration tests
+- `npx wrangler d1 migrations apply DB --local` — apply migrations locally
+- `npm run deploy` — deploy the `hanger` Worker with Wrangler
 
 ## Architecture
 
-Platform entries (`src/worker.ts`, `src/platforms/node-server.ts`,
-`api/index.ts`) all build one Hono app via `src/app/createApp.tsx`.
-`src/runtime/*` adapts each platform; `src/adapters/kv/*` implements the
-KV interface (`get` / `put` / `delete`). Shared domain contracts live in
-`src/types/`: proxy/IR shapes, config formats, rule definitions, group plans,
-and runtime/KV interfaces.
+- Entry: `src/worker.ts`. When `env.DB` exists, all requests go to `createHangarApp()` (`src/hangar/app.tsx`); `scheduled()` runs at most one due source plus 90-day pull cleanup.
+- `src/hangar/store.ts` owns D1 queries and state transitions; `refresh.ts` owns fetch → normalize → operators → toxic-snapshot gate (`pending_review`) → fenced claim writes; `gateway.ts` owns `/sub/:token`, token rotation, cache state machine and atomic quota consumption.
+- `src/hangar/render.ts` is the only Hangar render path: standard nodes + policy template → client config. It never calls `parseCustomItems()`, clears `proxy-providers` / `outbound_providers`, leaves `providerUrls = []`, and never applies config overrides or pending user groups. Never echo the incoming request URL into Surge config.
+- Country is detected before operators and stored on each node; `GroupPlan` takes an optional explicit country map (`countryByName`). Unknown countries go to an `Other` group when explicit mapping is supplied.
+- Limits live in `src/config/hangarLimits.ts`; do not hardcode different limits in handlers.
 
-- **Parsing** (`src/parsers/`): `ProxyParser` dispatches per-scheme parsers
-  in `src/parsers/protocols/`; subscription-level parsing auto-detects
-  Clash YAML / Sing-box JSON / Surge INI / Base64.
-- **Building** (`src/builders/`): `SingboxConfigBuilder`,
-  `ClashConfigBuilder`, and `SurgeConfigBuilder` extend
-  `BaseConfigBuilder`. `build()` is the single public exit: it parses,
-  plans, renders once, caches the output, and is idempotent. Adapters only
-  implement `getProxies()`, `getProxyName()`, `convertProxy()`,
-  `addProxyToConfig()`, `createGroupPlan()`, `renderGroups(plan)`, and
-  `renderConfig()`. Shared member composition lives in
-  `builders/helpers/groupBuilder.ts`.
-- **One-pass group plan** (`builders/helpers/groupPlan.ts`): computes the
-  full system group layout (auto select, node select, manual switch,
-  country groups, outbound groups, custom groups, fallback) in a single
-  pure pass. Adapters render that plan; they must not build a group,
-  discover country names later, and rewrite members.
-- **Custom rules** (`src/config/customRules.ts`): one owner for parsing,
-  validation, deduplication, string-list normalization, rule-set id
-  sanitization, and the optional `default` member. Malformed `customRules`
-  query JSON is a 400 (`InvalidPayloadError`), not a silent empty list.
-- **Config override**: a full input config may override non-proxy fields;
-  `proxies`, `rules`, and `rule-providers` are never overridden. Clash
-  `proxy-groups` from the input are merged by `mergeUserProxyGroups()`.
+## Security and data contracts
 
-## Grouping policies (do not scatter)
+- Required secrets: `ADMIN_PASSWORD`, `SESSION_SECRET`, `ENCRYPTION_KEY` (optional `ENCRYPTION_KEY_PREV`). Missing secrets must fail closed for `/login`, `/admin/*` and `/admin/api/*`.
+- `payload_enc` format: `v1:<keyId>:<iv>:<ct>` with AES-256-GCM, random 12-byte IV, and AAD `source:<id>:<kind>`. Key IDs derive from the key material; never log plaintext payloads, subscription URLs, tokens, passwords, or account IDs.
+- Output tokens: `hgr_` + 32 random bytes base64url; store SHA-256 only, display once, keep `prev_token_hash` for 7 days to return `410 token_rotated`.
+- Pulls: atomic quota increment only after bytes are ready; rejected requests never consume quota. Cache `rendering` must be persisted before render so hard kills fall back to `output_cache_prev`.
+- Source refresh claims are fenced by `claim_id` / `claim_until`; pending snapshots require matching `ops_version` and `pending_snapshot_hash` to accept.
+- Source operators are declarative only (no `eval`), patterns are length/backreference/nested-quantifier checked, and node names are stripped of control characters before rendering.
+- SafeFetcher: http/https only, no URL userinfo, no IP literals/private hostnames, manual redirects ≤3, no HTTPS→HTTP downgrade, 15s timeout, streaming byte cap.
 
-- **Provider attachment** is decided in one place:
-  `builders/helpers/providerPolicy.ts` (`providerUseForGroup`).
-  Auto Select, Manual Switch, and country groups always reference
-  providers; selector-style groups (Node Select, outbounds, custom rules,
-  Fall Back) attach providers only in flat mode and reach them via
-  country groups in country mode.
-- **Default members** are decided in one place: `outboundDefaultMember()`
-  in `groupBuilder.ts` (Microsoft/Apple/Private/Location:CN → `DIRECT`,
-  Ad Block → `REJECT`), applied with `withDefaultMember()`. A custom rule
-  may override via its own `default` field in `customRules` — never
-  hardcode a custom group's name in a builder.
-- Sing-box expresses REJECT as a route action, not a selector member;
-  that rendering difference belongs in the Sing-box adapter only.
+## Deployment safety
 
-## KV and deployment safety
-
-- Cloudflare uses the `SUBLINK_KV` binding in `wrangler.toml` plus the
-  `ASSETS` directory binding. The namespace ID committed in `wrangler.toml`
-  is the maintainer's production namespace. **Forks must replace it with
-  their own** (`npx wrangler kv namespace create SUBLINK_KV`) before deploying.
-- Never commit account IDs, API tokens, KV values, or full subscription
-  URLs. Provider URLs and credentials must not appear in logs, tests, or docs.
-- Before production deploys, verify the target Worker's actual
-  `SUBLINK_KV` binding (read-only) and stop if it does not match the
-  config you intend to deploy. Do not guess IDs or create namespaces blindly.
-- Node/Vercel KV priority: Redis (`REDIS_URL`) > Upstash/Vercel KV
-  (`KV_REST_API_URL` + `KV_REST_API_TOKEN`) > memory fallback
-  (`DISABLE_MEMORY_KV=true` disables the fallback).
-
-## Tests
-
-- Endpoint tests use `MemoryKVAdapter` + `createApp(runtime)`; builder
-  tests assert through `build()` output.
-- Provider-fetching tests mock `fetchSubscriptionWithFormat` — keep new
-  provider tests on the same seam instead of hitting the network.
-- New group-policy behavior needs a unit test at the policy seam
-  (see `test/provider-policy.test.ts`), not only end-to-end snapshots.
-- Vercel fallback loading is exercised by `npm run test:vercel`; keep the
-  `.js/.jsx` → `.ts/.tsx` resolution hook in `api/loadCreateApp.ts` covered.
+- Production target for Hangar is the `hanger` Worker and its own D1 database. Do not touch legacy `SUBLINK_KV`, `/c|/s|/b|/x/:code`, or `cn.qing.pp.ua` during migration.
+- `wrangler.toml` keeps a placeholder `database_id`; replace it locally when deploying and never commit real account/resource IDs.
+- Legacy Sublink modules remain in the repo for historical tests but are unreachable whenever `DB` is bound to the Worker.
 
 ## Local files (gitignored, never commit)
 
-- `AGENTS.local.md` / `CLAUDE.local.md` — personal preferences and context
-- `.claude/settings.local.json` — local Claude settings
-- `.roadmap/` — local planning notes
-
-## References
-
-- mihomo docs: https://wiki.metacubex.one/
-- sing-box docs: https://sing-box.sagernet.org/
-- Surge manual: https://blankwonder.gitbooks.io/surge-manual/content/
-- xray docs: https://xtls.github.io/config/
+- `AGENTS.local.md` / `CLAUDE.local.md`
+- `.claude/settings.local.json`
+- `.roadmap/`
+- `.dev.vars`, `.env*`, `.wrangler/`

@@ -1,0 +1,324 @@
+import { sha256Hex } from './crypto.js';
+import { MIGRATION_SQL, SEED_TEMPLATES } from './schema.js';
+import type { D1DatabaseLike, PolicyTemplateInput } from './types.js';
+
+export type Row = Record<string, unknown>;
+
+export function nowSeconds(): number {
+    return Math.floor(Date.now() / 1000);
+}
+
+async function one<T = Row>(db: D1DatabaseLike, sql: string, ...params: unknown[]): Promise<T | null> {
+    return db.prepare(sql).bind(...params).first<T>();
+}
+
+async function all<T = Row>(db: D1DatabaseLike, sql: string, ...params: unknown[]): Promise<T[]> {
+    const result = await db.prepare(sql).bind(...params).all<T>();
+    return result.results;
+}
+
+async function run(db: D1DatabaseLike, sql: string, ...params: unknown[]): Promise<Row | null> {
+    return db.prepare(sql).bind(...params).first<Row>();
+}
+
+export async function applyMigrations(db: D1DatabaseLike): Promise<void> {
+    const statements = MIGRATION_SQL.split(';').map(s => s.trim()).filter(Boolean).map(s => db.prepare(s));
+    await db.batch(statements);
+}
+
+export async function ensureSeedTemplates(db: D1DatabaseLike): Promise<void> {
+    const existing = await one<{ n: number }>(db, 'SELECT COUNT(*) AS n FROM policy_templates');
+    if ((existing?.n ?? 0) > 0) return;
+    const now = nowSeconds();
+    for (const template of SEED_TEMPLATES) {
+        await db.prepare('INSERT INTO policy_templates (name, desc, is_default, base_preset, group_by_country, auto_select, custom_rules_json, version, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)')
+            .bind(template.name, template.desc, template.is_default, template.base_preset, template.group_by_country, template.auto_select, '[]', now)
+            .run();
+    }
+}
+
+// ---------- sources ----------
+
+const SOURCE_LIST_COLUMNS = 'id, name, kind, enabled, refresh_minutes, snapshot_hash, ops_json, ops_version, node_count, traffic_json, traffic_at, traffic_stale_at, status, last_status, last_error, last_fetch_at, next_due_at, next_retry_at, retry_count, pending_ops_version, pending_snapshot_hash, pending_diff_summary, created_at, updated_at';
+
+export async function listSources(db: D1DatabaseLike): Promise<Row[]> {
+    return all(db, `SELECT ${SOURCE_LIST_COLUMNS} FROM sources ORDER BY id ASC`);
+}
+
+export async function getSource(db: D1DatabaseLike, id: number, withPayload = false): Promise<Row | null> {
+    const columns = withPayload ? '*' : SOURCE_LIST_COLUMNS;
+    return one(db, `SELECT ${columns} FROM sources WHERE id = ?`, id);
+}
+
+export async function createSourceRow(db: D1DatabaseLike, input: { name: string; kind: 'airport' | 'self'; refreshMinutes: number }): Promise<number> {
+    const now = nowSeconds();
+    const result = await db.prepare('INSERT INTO sources (name, kind, enabled, refresh_minutes, next_due_at, created_at, updated_at) VALUES (?, ?, 1, ?, ?, ?, ?) RETURNING id')
+        .bind(input.name, input.kind, input.refreshMinutes, input.refreshMinutes > 0 ? now : null, now, now)
+        .first<{ id: number }>();
+    if (!result) throw new Error('Failed to create source');
+    return result.id;
+}
+
+export async function updateSource(db: D1DatabaseLike, id: number, fields: Record<string, unknown>, claimId?: string): Promise<boolean> {
+    const entries = Object.entries(fields);
+    if (entries.length === 0) return true;
+    const assignments = entries.map(([key]) => `${key} = ?`).join(', ');
+    const now = nowSeconds();
+    if (claimId) {
+        const row = await db.prepare(`UPDATE sources SET ${assignments}, updated_at = ? WHERE id = ? AND claim_id = ? AND claim_until >= ? RETURNING id`)
+            .bind(...entries.map(([, value]) => value), now, id, claimId, now)
+            .first<Row>();
+        return Boolean(row);
+    }
+    await db.prepare(`UPDATE sources SET ${assignments}, updated_at = ? WHERE id = ?`)
+        .bind(...entries.map(([, value]) => value), now, id)
+        .run();
+    return true;
+}
+
+export async function tryClaimSource(db: D1DatabaseLike, id: number, claimId: string, now: number, leaseSeconds = 180): Promise<boolean> {
+    const row = await run(db,
+        `UPDATE sources SET claim_id = ?, claim_until = ? WHERE id = ? AND enabled = 1 AND status != 'pending_review'
+         AND (claim_id IS NULL OR claim_until IS NULL OR claim_until < ?) RETURNING id`,
+        claimId, now + leaseSeconds, id, now);
+    return Boolean(row);
+}
+
+export async function releaseClaim(db: D1DatabaseLike, id: number, claimId: string): Promise<void> {
+    await db.prepare('UPDATE sources SET claim_id = NULL, claim_until = NULL WHERE id = ? AND claim_id = ?')
+        .bind(id, claimId)
+        .run();
+}
+
+export async function pickDueSourceId(db: D1DatabaseLike, now: number): Promise<number | null> {
+    const row = await one<{ id: number }>(db,
+        `SELECT id FROM sources WHERE enabled = 1 AND status != 'pending_review' AND refresh_minutes > 0
+         AND (claim_id IS NULL OR claim_until IS NULL OR claim_until < ?)
+         AND (next_retry_at IS NULL OR next_retry_at <= ?)
+         AND (next_due_at IS NULL OR next_due_at <= ?)
+         ORDER BY COALESCE(next_due_at, 0) ASC LIMIT 1`,
+        now, now, now);
+    return row?.id ?? null;
+}
+
+export async function markOutputsDirtyForSource(db: D1DatabaseLike, sourceId: number): Promise<void> {
+    const now = nowSeconds();
+    const rows = await all<{ id: number; selection_json: string }>(db, 'SELECT id, selection_json FROM outputs WHERE enabled = 1');
+    for (const row of rows) {
+        let selected = false;
+        try {
+            const selection = JSON.parse(row.selection_json) as { sources?: unknown };
+            selected = Array.isArray(selection.sources) && selection.sources.map(Number).includes(sourceId);
+        } catch { selected = false; }
+        if (selected) {
+            await db.prepare("UPDATE outputs SET cache_state = 'dirty', updated_at = ? WHERE id = ?")
+                .bind(now, row.id)
+                .run();
+        }
+    }
+}
+
+// ---------- templates ----------
+
+export async function listTemplates(db: D1DatabaseLike): Promise<Row[]> {
+    return all(db, 'SELECT * FROM policy_templates ORDER BY is_default DESC, id ASC');
+}
+
+export async function getTemplate(db: D1DatabaseLike, id: number): Promise<Row | null> {
+    return one(db, 'SELECT * FROM policy_templates WHERE id = ?', id);
+}
+
+export async function createTemplate(db: D1DatabaseLike, input: PolicyTemplateInput): Promise<Row> {
+    const now = nowSeconds();
+    if (input.is_default) {
+        await db.prepare('UPDATE policy_templates SET is_default = 0').run();
+    }
+    const row = await db.prepare(
+        'INSERT INTO policy_templates (name, desc, is_default, base_preset, group_by_country, auto_select, custom_rules_json, version, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?) RETURNING *'
+    ).bind(
+        input.name, input.desc ?? null, input.is_default ? 1 : 0,
+        input.base_preset ?? 'balanced', input.group_by_country === false ? 0 : 1,
+        input.auto_select === false ? 0 : 1, input.custom_rules_json ?? '[]', now
+    ).first<Row>();
+    if (!row) throw new Error('Failed to create template');
+    return row;
+}
+
+export async function updateTemplate(db: D1DatabaseLike, id: number, input: PolicyTemplateInput, expectedVersion: number): Promise<Row | null> {
+    const now = nowSeconds();
+    if (input.is_default) {
+        await db.prepare('UPDATE policy_templates SET is_default = 0 WHERE id != ?').bind(id).run();
+    }
+    return db.prepare(
+        `UPDATE policy_templates SET name = ?, desc = ?, is_default = ?, base_preset = ?, group_by_country = ?, auto_select = ?,
+         custom_rules_json = ?, version = version + 1, updated_at = ?
+         WHERE id = ? AND version = ? RETURNING *`
+    ).bind(
+        input.name, input.desc ?? null, input.is_default ? 1 : 0,
+        input.base_preset ?? 'balanced', input.group_by_country === false ? 0 : 1,
+        input.auto_select === false ? 0 : 1, input.custom_rules_json ?? '[]', now, id, expectedVersion
+    ).first<Row>();
+}
+
+export async function deleteTemplate(db: D1DatabaseLike, id: number): Promise<boolean> {
+    const row = await db.prepare('DELETE FROM policy_templates WHERE id = ? RETURNING id').bind(id).first<Row>();
+    return Boolean(row);
+}
+
+export async function templateReferenceCount(db: D1DatabaseLike, id: number): Promise<number> {
+    const row = await one<{ n: number }>(db, "SELECT COUNT(*) AS n FROM outputs WHERE policy_template_id = ? AND format != 'v2ray'", id);
+    return row?.n ?? 0;
+}
+
+export async function markOutputsDirtyForTemplate(db: D1DatabaseLike, templateId: number): Promise<void> {
+    await db.prepare("UPDATE outputs SET cache_state = 'dirty', updated_at = ? WHERE policy_template_id = ? AND enabled = 1")
+        .bind(nowSeconds(), templateId)
+        .run();
+}
+
+// ---------- outputs ----------
+
+export interface OutputCreateInput {
+    name: string;
+    format: string;
+    selection: Record<string, unknown>;
+    policyTemplateId: number | null;
+    quotaMode: string;
+    quotaPeriod: string;
+    quotaLimit: number | null;
+    quotaLimitBytes: number | null;
+    userinfoMode: string;
+    userinfoSourceId: number | null;
+}
+
+export async function createOutput(db: D1DatabaseLike, tokenHash: string, tokenHint: string, input: OutputCreateInput): Promise<Row> {
+    const now = nowSeconds();
+    const row = await db.prepare(
+        `INSERT INTO outputs (name, token_hash, token_hint, format, selection_json, policy_template_id, enabled, quota_mode, quota_period,
+         quota_limit, quota_limit_bytes, userinfo_mode, userinfo_source_id, cache_state, version, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, 'dirty', 1, ?, ?) RETURNING *`
+    ).bind(
+        input.name, tokenHash, tokenHint, input.format, JSON.stringify(input.selection), input.policyTemplateId,
+        input.quotaMode, input.quotaPeriod, input.quotaLimit, input.quotaLimitBytes,
+        input.userinfoMode, input.userinfoSourceId, now, now
+    ).first<Row>();
+    if (!row) throw new Error('Failed to create output');
+    return row;
+}
+
+export async function getOutputById(db: D1DatabaseLike, id: number): Promise<Row | null> {
+    return one(db, 'SELECT * FROM outputs WHERE id = ?', id);
+}
+
+export async function getOutputByTokenHash(db: D1DatabaseLike, tokenHash: string): Promise<Row | null> {
+    return one(db, 'SELECT * FROM outputs WHERE token_hash = ?', tokenHash);
+}
+
+export async function getOutputByPrevTokenHash(db: D1DatabaseLike, tokenHash: string): Promise<Row | null> {
+    return one(db, 'SELECT * FROM outputs WHERE prev_token_hash = ? AND prev_token_expires_at IS NOT NULL AND prev_token_expires_at > ?', tokenHash, nowSeconds());
+}
+
+export async function listOutputs(db: D1DatabaseLike): Promise<Row[]> {
+    return all(db, `SELECT o.id, o.name, o.token_hint, o.prev_token_expires_at, o.format, o.selection_json, o.policy_template_id,
+        t.name AS template_name, o.enabled, o.quota_mode, o.quota_period, o.quota_limit, o.quota_limit_bytes, o.userinfo_mode,
+        o.userinfo_source_id, o.cache_state, o.cache_key, o.render_seq, o.render_started_at, o.render_backoff_until,
+        o.cache_bytes, o.cache_rendered_at, o.last_pull_at, o.version, o.created_at, o.updated_at
+        FROM outputs o LEFT JOIN policy_templates t ON t.id = o.policy_template_id ORDER BY o.id ASC`);
+}
+
+export async function updateOutputColumns(db: D1DatabaseLike, id: number, fields: Record<string, unknown>): Promise<void> {
+    const entries = Object.entries(fields);
+    if (entries.length === 0) return;
+    const assignments = entries.map(([key]) => `${key} = ?`).join(', ');
+    await db.prepare(`UPDATE outputs SET ${assignments}, updated_at = ? WHERE id = ?`)
+        .bind(...entries.map(([, value]) => value), nowSeconds(), id)
+        .run();
+}
+
+export async function deleteOutput(db: D1DatabaseLike, id: number): Promise<void> {
+    await db.batch([
+        db.prepare('DELETE FROM output_cache_prev WHERE output_id = ?').bind(id),
+        db.prepare('DELETE FROM output_quota_usage WHERE output_id = ?').bind(id),
+        db.prepare('DELETE FROM outputs WHERE id = ?').bind(id),
+    ]);
+}
+
+export async function getPrevCache(db: D1DatabaseLike, outputId: number): Promise<Row | null> {
+    return one(db, 'SELECT * FROM output_cache_prev WHERE output_id = ?', outputId);
+}
+
+export async function setPrevCache(db: D1DatabaseLike, outputId: number, cacheKey: string | null, rendered: string, renderedAt: number): Promise<void> {
+    await db.prepare(
+        `INSERT INTO output_cache_prev (output_id, cache_key, rendered_cache, cache_bytes, rendered_at) VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(output_id) DO UPDATE SET cache_key = excluded.cache_key, rendered_cache = excluded.rendered_cache,
+         cache_bytes = excluded.cache_bytes, rendered_at = excluded.rendered_at`
+    ).bind(outputId, cacheKey, rendered, new TextEncoder().encode(rendered).byteLength, renderedAt)
+        .run();
+}
+
+export function periodKeyFor(period: string, now = new Date()): string {
+    if (period === 'total') return '__total__';
+    return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit' }).format(now);
+}
+
+export async function quotaCount(db: D1DatabaseLike, outputId: number, periodKey: string): Promise<number> {
+    const row = await one<{ ok_count: number }>(db, 'SELECT ok_count FROM output_quota_usage WHERE output_id = ? AND period_key = ?', outputId, periodKey);
+    return row?.ok_count ?? 0;
+}
+
+export async function tryConsumeQuota(db: D1DatabaseLike, outputId: number, periodKey: string, limit: number): Promise<boolean> {
+    const now = nowSeconds();
+    await db.prepare('INSERT OR IGNORE INTO output_quota_usage (output_id, period_key, ok_count, updated_at) VALUES (?, ?, 0, ?)')
+        .bind(outputId, periodKey, now)
+        .run();
+    const row = await db.prepare(
+        'UPDATE output_quota_usage SET ok_count = ok_count + 1, updated_at = ? WHERE output_id = ? AND period_key = ? AND ok_count < ? RETURNING ok_count'
+    ).bind(now, outputId, periodKey, limit)
+        .first<Row>();
+    return Boolean(row);
+}
+
+export async function recordPull(db: D1DatabaseLike, input: {
+    outputId: number; status: string; cachePath?: string; internalReason?: string | null;
+    publicMsg?: string | null; bytes?: number; ua?: string; ip?: string;
+}): Promise<void> {
+    const ipHash = input.ip ? (await sha256Hex(input.ip)).slice(0, 32) : null;
+    await db.prepare(
+        'INSERT INTO pulls (output_id, ts, status, cache_path, internal_reason, public_msg, bytes, ua, ip_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
+    ).bind(input.outputId, nowSeconds(), input.status, input.cachePath ?? 'none', input.internalReason ?? null, input.publicMsg ?? null, input.bytes ?? 0, input.ua ?? null, ipHash)
+        .run();
+}
+
+export async function listPulls(db: D1DatabaseLike, outputId?: number, limit = 100): Promise<Row[]> {
+    if (outputId) {
+        return all(db, 'SELECT * FROM pulls WHERE output_id = ? ORDER BY ts DESC, id DESC LIMIT ?', outputId, limit);
+    }
+    return all(db, 'SELECT * FROM pulls ORDER BY ts DESC, id DESC LIMIT ?', limit);
+}
+
+export async function cleanupPulls(db: D1DatabaseLike, cutoff: number, maxRows = 5000): Promise<number> {
+    const result = await db.prepare('DELETE FROM pulls WHERE id IN (SELECT id FROM pulls WHERE ts < ? ORDER BY ts ASC LIMIT ?)')
+        .bind(cutoff, maxRows)
+        .run();
+    return Number((result.meta as { changes?: number } | undefined)?.changes ?? 0);
+}
+
+// ---------- login rate limits ----------
+
+export async function reserveLoginAttempt(db: D1DatabaseLike, ipHash: string, windowStart: number, maxAttempts: number): Promise<number | null> {
+    const now = nowSeconds();
+    const row = await db.prepare(
+        `INSERT INTO login_rate_limits (ip_hash, window_start, fail_count, updated_at) VALUES (?, ?, 1, ?)
+         ON CONFLICT(ip_hash) DO UPDATE SET
+           window_start = excluded.window_start,
+           fail_count = CASE WHEN login_rate_limits.window_start = excluded.window_start THEN login_rate_limits.fail_count + 1 ELSE 1 END,
+           updated_at = excluded.updated_at
+         WHERE login_rate_limits.window_start != excluded.window_start OR login_rate_limits.fail_count < ?
+         RETURNING fail_count`
+    ).bind(ipHash, windowStart, now, maxAttempts).first<{ fail_count: number }>();
+    return row ? row.fail_count : null;
+}
+
+export async function resetLoginFailures(db: D1DatabaseLike, ipHash: string): Promise<void> {
+    await db.prepare('DELETE FROM login_rate_limits WHERE ip_hash = ?').bind(ipHash).run();
+}

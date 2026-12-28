@@ -255,7 +255,8 @@ export class SurgeConfigBuilder extends BaseConfigBuilder<SurgeConfig, string> {
             includeAutoSelect: this.includeAutoSelect,
             includeReject: true,
             outbounds: this.getOutboundsList(),
-            customRules: this.customRules
+            customRules: this.customRules,
+            countryByName: this.countryByName
         });
     }
 

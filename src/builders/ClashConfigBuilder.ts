@@ -404,7 +404,8 @@ export class ClashConfigBuilder extends BaseConfigBuilder<ClashConfig, string> {
             includeAutoSelect: this.shouldIncludeAutoSelectGroup(proxyList),
             includeReject: true,
             outbounds: this.getOutboundsList(),
-            customRules: this.customRules
+            customRules: this.customRules,
+            countryByName: this.countryByName
         });
     }
 

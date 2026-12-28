@@ -55,4 +55,9 @@ export interface CloudflareAssets {
 export interface CloudflareBindings {
     SUBLINK_KV?: CloudflareKVNamespace;
     ASSETS?: CloudflareAssets;
+    DB?: unknown;
+    ADMIN_PASSWORD?: string;
+    SESSION_SECRET?: string;
+    ENCRYPTION_KEY?: string;
+    ENCRYPTION_KEY_PREV?: string;
 }

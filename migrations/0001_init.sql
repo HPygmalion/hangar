@@ -1,0 +1,107 @@
+CREATE TABLE IF NOT EXISTS sources (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL,
+  kind TEXT NOT NULL CHECK (kind IN ('airport','self')),
+  enabled INTEGER NOT NULL DEFAULT 1,
+  refresh_minutes INTEGER NOT NULL DEFAULT 360,
+  payload_enc TEXT,
+  snapshot_hash TEXT,
+  ops_json TEXT NOT NULL DEFAULT '[]',
+  ops_version INTEGER NOT NULL DEFAULT 1,
+  nodes_json TEXT,
+  node_count INTEGER NOT NULL DEFAULT 0,
+  traffic_json TEXT,
+  traffic_at INTEGER,
+  traffic_stale_at INTEGER,
+  status TEXT NOT NULL DEFAULT 'idle',
+  last_status TEXT,
+  last_error TEXT,
+  last_fetch_at INTEGER,
+  claim_id TEXT,
+  claim_until INTEGER,
+  next_due_at INTEGER,
+  next_retry_at INTEGER,
+  retry_count INTEGER NOT NULL DEFAULT 0,
+  pending_ops_version INTEGER,
+  pending_nodes_json TEXT,
+  pending_snapshot_hash TEXT,
+  pending_diff_summary TEXT,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS policy_templates (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL,
+  desc TEXT,
+  is_default INTEGER NOT NULL DEFAULT 0,
+  base_preset TEXT NOT NULL DEFAULT 'balanced',
+  group_by_country INTEGER NOT NULL DEFAULT 1,
+  auto_select INTEGER NOT NULL DEFAULT 1,
+  custom_rules_json TEXT NOT NULL DEFAULT '[]',
+  version INTEGER NOT NULL DEFAULT 1,
+  updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS outputs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL,
+  token_hash TEXT NOT NULL UNIQUE,
+  token_hint TEXT NOT NULL DEFAULT '',
+  prev_token_hash TEXT,
+  prev_token_expires_at INTEGER,
+  format TEXT NOT NULL CHECK (format IN ('clash','singbox','surge','v2ray')),
+  selection_json TEXT NOT NULL DEFAULT '{}',
+  policy_template_id INTEGER,
+  enabled INTEGER NOT NULL DEFAULT 1,
+  quota_mode TEXT NOT NULL DEFAULT 'none' CHECK (quota_mode IN ('none','pulls','upstream')),
+  quota_period TEXT NOT NULL DEFAULT 'monthly' CHECK (quota_period IN ('monthly','total')),
+  quota_limit INTEGER,
+  quota_limit_bytes INTEGER,
+  userinfo_mode TEXT NOT NULL DEFAULT 'none' CHECK (userinfo_mode IN ('pinned','auto','none')),
+  userinfo_source_id INTEGER,
+  cache_state TEXT NOT NULL DEFAULT 'dirty' CHECK (cache_state IN ('clean','dirty','rendering')),
+  cache_key TEXT,
+  render_seq INTEGER NOT NULL DEFAULT 0,
+  render_started_at INTEGER,
+  render_backoff_until INTEGER,
+  rendered_cache TEXT,
+  cache_bytes INTEGER NOT NULL DEFAULT 0,
+  cache_rendered_at INTEGER,
+  last_pull_at INTEGER,
+  version INTEGER NOT NULL DEFAULT 1,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS output_cache_prev (
+  output_id INTEGER PRIMARY KEY,
+  cache_key TEXT,
+  rendered_cache TEXT,
+  cache_bytes INTEGER NOT NULL DEFAULT 0,
+  rendered_at INTEGER
+);
+CREATE TABLE IF NOT EXISTS output_quota_usage (
+  output_id INTEGER NOT NULL,
+  period_key TEXT NOT NULL,
+  ok_count INTEGER NOT NULL DEFAULT 0,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (output_id, period_key)
+);
+CREATE TABLE IF NOT EXISTS pulls (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  output_id INTEGER NOT NULL,
+  ts INTEGER NOT NULL,
+  status TEXT NOT NULL,
+  cache_path TEXT NOT NULL DEFAULT 'none',
+  internal_reason TEXT,
+  public_msg TEXT,
+  bytes INTEGER NOT NULL DEFAULT 0,
+  ua TEXT,
+  ip_hash TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_pulls_ts ON pulls(ts);
+CREATE INDEX IF NOT EXISTS idx_pulls_output_ts ON pulls(output_id, ts);
+CREATE TABLE IF NOT EXISTS login_rate_limits (
+  ip_hash TEXT PRIMARY KEY,
+  window_start INTEGER NOT NULL,
+  fail_count INTEGER NOT NULL DEFAULT 0,
+  updated_at INTEGER NOT NULL
+);

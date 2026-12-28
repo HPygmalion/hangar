@@ -1,129 +1,93 @@
-<div align="center">
-  <img src="public/favicon.png" alt="Sublink Worker" width="120" height="120"/>
+# Hangar（机库）
 
-  <h1><b>Sublink Worker</b></h1>
-  <h5><i>One Worker, All Subscriptions</i></h5>
+单管理员、面向 Cloudflare Workers 免费版生态（D1 + Cron + Static Assets）的订阅聚合与转换控制塔。
 
-  <p><b>A lightweight TypeScript subscription converter and manager for proxy protocols, deployable on Cloudflare Workers, Vercel, Node.js, or Docker.</b></p>
+把机场订阅链接和自建节点文本汇入一个控制塔，用源级算子整理节点、用策略模板生成客户端分组，再以 `/sub/:token` 发放带配额和缓存保护的订阅链接。
 
-  <p>
-    <a href="https://deploy.workers.cloudflare.com/?url=https://github.com/HPygmalion/sublink-worker">
-      <img src="https://deploy.workers.cloudflare.com/button" alt="Deploy to Cloudflare Workers" height="32"/>
-    </a>
-    <a href="https://vercel.com/new/clone?repository-url=https://github.com/HPygmalion/sublink-worker&env=KV_REST_API_URL,KV_REST_API_TOKEN&envDescription=Vercel%20KV%20credentials%20for%20data%20storage&envLink=https://vercel.com/docs/storage/vercel-kv">
-      <img src="https://vercel.com/new/clone/button.svg" alt="Deploy to Vercel" height="32"/>
-    </a>
-  </p>
-</div>
+## 功能
 
-> **Fork notice:** This is a maintained fork of [7Sageer/sublink-worker](https://github.com/7Sageer/sublink-worker), used in production since 2026. It keeps the upstream MIT license and adds subscription-compatibility fixes, CI checks, and group-policy work described in [NOTICE](NOTICE). Create your **own** KV namespace before deploying (see Quick Start) — do not reuse the maintainer's namespace ID in `wrangler.toml`.
+- **订阅源**：支持机场订阅 URL 和自建节点文本（分享链接列表），静态加密存储，按源设置刷新间隔（机场默认 6 小时、自建默认仅手动）。
+- **源级算子链**：排除/保留匹配、正则替换、地区标识、模板重命名、排序、去重；全部在刷新时执行，不使用 `eval`。
+- **有毒快照门禁**：节点数骤降或 `node_key` 大幅变化时进入 `pending_review`，冻结旧节点快照并保留用量更新，等待管理员确认。
+- **策略模板**：`minimal` / `balanced` / `comprehensive` 规则集，支持国家分组、自动选择、自定义 `customRules` 与实时分组预览。
+- **订阅出口**：Clash（Mihomo）、Sing-box、Surge、V2Ray（仅节点列表）四种格式；可按全部节点 / 名称筛选 / 手动节点键选择。
+- **配额与缓存**：拉取次数配额（月度/总量）或跟随上游流量软限；原子计数防超发，渲染前先写 `rendering` 状态，强杀后可直出上一版缓存；`/sub/:token` Token 只存 SHA-256 哈希，重新生成后旧链接 7 天内返回 `410`。
+- **安全边界**：缺 `ADMIN_PASSWORD` / `SESSION_SECRET` / `ENCRYPTION_KEY` 时管理路径 fail-closed；抓取拒绝裸 IP 和内网域名、手动跟跳 ≤3 跳、禁止 HTTPS→HTTP 降级、15 秒超时、响应流式读取并限制大小。
 
-## 🚀 Quick Start
+## 快速部署（约 5 分钟）
 
-### Cloudflare Workers
+前置：Node.js ≥ 18、Cloudflare 账号、本地可用的 `wrangler`（`npm install` 会安装）。
 
 ```bash
 npm install
-npx wrangler kv namespace create SUBLINK_KV   # copy the returned id into wrangler.toml
+npx wrangler d1 create hangar
+# 把输出的 database_id 填入 wrangler.toml 的 [[d1_databases]]
+npx wrangler d1 migrations apply DB --remote
+
+# 生成并设置密钥（不要把真实值写进仓库）
+openssl rand -base64 24 | npx wrangler secret put ADMIN_PASSWORD
+openssl rand -hex 32 | npx wrangler secret put SESSION_SECRET
+openssl rand -hex 32 | npx wrangler secret put ENCRYPTION_KEY
+
 npm run deploy
 ```
 
-Local development: `npm run dev`
+部署成功后打开 `https://hanger.<你的子域>.workers.dev/login`，用 `ADMIN_PASSWORD` 登录。Worker 名为 `hanger`，默认开启 `workers_dev`，并注册一条 `0 * * * *` 的 Cron（每次最多刷新 1 个到期源）。
 
-### Node.js
-
-```bash
-npm run dev:node   # http://localhost:8787 (PORT env overrides)
-```
-
-### Docker
+本地开发：
 
 ```bash
-docker build -t sublink-worker .
-docker run --rm -p 8787:8787 sublink-worker
-# or: docker compose up -d   (includes Redis)
+npx wrangler d1 migrations apply DB --local
+npm run dev
 ```
 
-### Vercel
+最低限要求 `ADMIN_PASSWORD`、`SESSION_SECRET`、`ENCRYPTION_KEY` 三项；`wrangler.toml.example` / `.env.example` 提供配置模板，`.dev.vars` 与 `.env*` 已被 `.gitignore` 排除。
 
-Set `KV_REST_API_URL` and `KV_REST_API_TOKEN`, then deploy with Vercel (`npm run build` produces `dist/vercel/`).
+## Cloudflare Workers 免费版注意项
 
-## ✨ Features
+| 限制 | 取值 | 本项目的应对 |
+|---|---|---|
+| CPU | 10 ms / 请求（本地未实测生产 CPU） | 算子只在刷新时执行；出口预渲染缓存 + `output_cache_prev` 兜底 |
+| 内存 | 128 MB / isolate | 不使用 `deepCopy` 层叠副本，流式响应封顶 |
+| Subrequests | 50 / 请求 | Cron 每轮最多刷新 1 个源 |
+| 并发出站 | 6 | 单源刷新串行 claim，不并发抓多源 |
+| Cron Triggers | 5 / 账号 | 只用 1 条每小时触发的 Cron |
+| D1 单行 | 2,000,000 bytes | 软上限 1.5 MB，列表查询不取大文本列 |
+| 出站到原始 IP | 403（Error 1003）/ 私网域名 530（1016） | 加源即拒绝原始 IP、内网保留域名 |
 
-### Supported Protocols
+### 保存期硬上限（`src/config/hangarLimits.ts`）
 
-ShadowSocks • VMess • VLESS • Hysteria2 • Trojan • TUIC • AnyTLS
+| 常量 | 值 | 依据 |
+|---|---:|---|
+| `maxSourceNodes` | 100 | 100 节点最重 Clash 本地 workerd 预览 ~4 ms；300 节点 ~7 ms，按 5 ms 余量门槛向下取 100 |
+| `maxOutputNodes` | 100 | 同上 |
+| `maxSourceNodesJsonBytes` | 1,500,000 | D1 2 MB 单行上限留 0.5 MB 余量 |
+| `maxRenderedCacheBytes` | 1,500,000 | 同上 |
+| `maxFetchBytes` | 5,000,000 | 上游响应流式读取上限 |
 
-### Client Support
+> 以上为本地 Node/Miniflare（workerd）代理测量，不代表 Cloudflare 线上真实计费 CPU；上线后按真实流量和 `pulls` 记录继续校准。
 
-Sing-Box • Clash (Mihomo) • Xray/V2Ray • Surge • subconverter external config
+## 机场抓不到或封 Cloudflare 出口 IP 时
 
-### Input Support
+机场订阅 URL 在 Worker 出站被拒时，管理员可在本机拉取订阅文本，在「订阅源」里以**自建节点文本**类型粘贴节点分享链接。Hangar 不提供中转抓取代理，也不会把原始订阅 URL 写进任何渲染产物。
 
-- Base64 subscriptions and share-link lists
-- HTTP/HTTPS subscription URLs (multiple sources can be combined)
-- Full configs: Clash YAML, Sing-Box JSON, Surge INI
+## 密钥轮换与丢失
 
-### Core Capabilities
+- 轮换前把新值写入 `ENCRYPTION_KEY`，并把旧值写入 `ENCRYPTION_KEY_PREV`；对全部源刷新一次后，再删除 `ENCRYPTION_KEY_PREV`。密文格式为 `v1:<keyId>:<iv>:<ciphertext>`，`keyId` 由密钥内容派生，用于识别新旧密钥。
+- 丢失 `ENCRYPTION_KEY` 且没有 `ENCRYPTION_KEY_PREV` 时，历史 `payload_enc` 无法解密，需要重新添加并抓取订阅源；已缓存的节点快照仍可用于已建立的出口。
+- `ADMIN_PASSWORD` / `SESSION_SECRET` 变更后，旧管理会话立即失效。
 
-- Web UI for building conversions and short links
-- Fixed/random short links backed by KV (`/c/:code`, `/b/:code`, `/s/:code`, `/x/:code`)
-- Direct conversion endpoints: `/clash`, `/singbox`, `/surge`, `/xray`, `/subconverter`
-- Predefined rule sets (`minimal`, `balanced`, `comprehensive`) via `selectedRules`, plus per-request `customRules`
-- Group-by-country output and provider subscriptions for Clash targets
-- Multi-language UI (Chinese, English, Persian, Russian)
-
-## 📖 Usage
-
-### Conversion query parameters
-
-| Parameter | Description |
-| --- | --- |
-| `config` | Subscription URL(s) and/or inline share links, newline-separated |
-| `selectedRules` | Preset name (`minimal` / `balanced` / `comprehensive`) or JSON array of rule names |
-| `customRules` | JSON array of custom routing rules (see below) |
-| `group_by_country` | `true` to group nodes by country |
-| `include_auto_select` | `false` to hide the Auto Select group |
-| `ua` | Force a client User-Agent for format selection |
-
-Custom rules accept `name`, `domain_suffix`, `domain_keyword`, `ip_cidr`, `src_ip_cidr`, `protocol`, `site`, `ip`, and an optional `default` naming the first-selected member (for example `"DIRECT"` or `"REJECT"`):
-
-```json
-[{ "name": "Self-hosted", "domain_suffix": ["example.com"], "default": "DIRECT" }]
-```
-
-### How subscription (provider) nodes are grouped
-
-For Clash targets, a subscription URL stays a remote `proxy-provider` instead of being inlined:
-
-- **Auto Select** (url-test pool) and **Manual Switch** include provider nodes exactly like inline proxies, so a flat union is tested and pickable.
-- **Node Select** and service groups reach provider nodes through the country groups (for example `🇯🇵 Japan`, narrowed with `use` + `filter`) in country mode, and attach providers directly in flat mode.
-- Sing-box, Surge, and Xray targets fetch and convert provider nodes inline at build time, so the same nodes appear as ordinary proxies there.
-
-Built-in groups default sensibly: Microsoft/Apple/Private/Location:CN start on `DIRECT`, Ad Block starts on `REJECT` (still switchable; Sing-box routes it to the reject action directly).
-
-### Runtime state
-
-Cloudflare Workers uses the `SUBLINK_KV` binding from `wrangler.toml`. Node/Vercel use Redis (`REDIS_URL`), then Upstash/Vercel KV (`KV_REST_API_URL` + `KV_REST_API_TOKEN`), then in-memory storage unless `DISABLE_MEMORY_KV=true`. Optional tunables: `CONFIG_TTL_SECONDS`, `SHORT_LINK_TTL_SECONDS`, `PORT` (Node, default `8787`).
-
-## 🛠 Development
+## 开发
 
 ```bash
-npm run typecheck   # strict src/api types + full test/script check
-npm test            # Vitest + Vercel source-loader smoke check
-npm run build       # Vercel bundle into dist/vercel/
-npm run dev         # Wrangler local dev
-npm run dev:node    # esbuild bundle + Node server
-npm run check:clients
+npm run typecheck       # src/api 严格类型 + tests/scripts
+npm test                # Vitest（含 Miniflare/D1 集成）
+npm run dev             # wrangler 本地开发
+npm run deploy          # wrangler 部署
 ```
 
-See [AGENTS.md](AGENTS.md) for architecture notes for contributors and coding agents.
+核心代码在 `src/hangar/`：`app.tsx`（Hono 管理台与 API）、`gateway.ts`（`/sub/:token` 配额与缓存状态机）、`refresh.ts`（抓取/算子/有毒门禁/claim）、`safeFetch.ts`、`render.ts`（唯一独立渲染入口）、`store.ts`（D1 访问）、`crypto.ts`、`operators.ts`、`intake.ts`。
 
-## 🤝 Contributing
+## 许可与致谢
 
-Issues and pull requests are welcome. Please run `npm run typecheck` and
-`npm test` before submitting.
-
-## 📄 License
-
-MIT — see [LICENSE](LICENSE). This fork is [NOTICE](NOTICE)-documented against upstream [7Sageer/sublink-worker](https://github.com/7Sageer/sublink-worker).
+MIT License，保留 `LICENSE` 原文（`Copyright (c) 2024 7Sageer`）。架构与部分实现源自 Sublink Worker，详见 [NOTICE](NOTICE) 的来源致谢；项目中未使用 Sub-Store（AGPL）或 edgetunnel（GPL）代码。

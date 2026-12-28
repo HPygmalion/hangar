@@ -1,4 +1,6 @@
 import { groupProxiesByCountry } from '../../utils.js';
+import { COUNTRY_DATA } from '../../utils.js';
+import { OTHER_COUNTRY, countryDisplay } from '../../hangar/country.js';
 import {
     buildNodeSelectMembers,
     buildSelectorMembers,
@@ -28,7 +30,8 @@ export function buildGroupPlan({
     includeReject = true,
     outbounds = [],
     customRules = [],
-    hasProviderSources = false
+    hasProviderSources = false,
+    countryByName = {}
 }: {
     proxyList?: unknown[];
     providerNodeNames?: string[];
@@ -39,6 +42,7 @@ export function buildGroupPlan({
     outbounds?: string[];
     customRules?: GroupCustomRule[];
     hasProviderSources?: boolean;
+    countryByName?: Record<string, string>;
 } = {}): GroupPlan {
     if (!translator) {
         throw new Error('buildGroupPlan requires a translator function');
@@ -54,10 +58,24 @@ export function buildGroupPlan({
     const countryGroupNames: string[] = [];
 
     if (groupByCountry) {
-        const grouped = groupProxiesByCountry(names, {
-            getName: name => name,
-            preserveReferences: true
-        });
+        const hasExplicitCountry = names.some(name => Object.prototype.hasOwnProperty.call(countryByName, name));
+        const grouped: Record<string, { name: string; emoji: string; aliases: string[]; proxies: string[] }> = {};
+        if (hasExplicitCountry) {
+            for (const name of names) {
+                const code = countryByName[name] ?? OTHER_COUNTRY;
+                const display = countryDisplay(code);
+                const info = COUNTRY_DATA[code];
+                const key = display.name;
+                if (!grouped[key]) grouped[key] = { name: display.name, emoji: display.emoji, aliases: info?.aliases ?? [], proxies: [] };
+                grouped[key].proxies.push(name);
+            }
+        } else {
+            const byName = groupProxiesByCountry(names, {
+                getName: name => name,
+                preserveReferences: true
+            });
+            Object.assign(grouped, byName);
+        }
         if (providerNodeNames.length > 0) {
             const providerGrouped = groupProxiesByCountry(providerNodeNames, { getName: (name: string) => name });
             Object.keys(providerGrouped).forEach(country => {

@@ -383,7 +383,8 @@ export class SingboxConfigBuilder extends BaseConfigBuilder<SingboxConfig, Singb
             includeAutoSelect: this.includeAutoSelect && this.hasAutoSelectCandidates(proxyList),
             includeReject: false,
             outbounds: this.getOutboundsList().filter(outbound => !REJECT_ACTION_RULES.has(outbound)),
-            customRules: this.customRules
+            customRules: this.customRules,
+            countryByName: this.countryByName
         });
     }
 

@@ -44,6 +44,12 @@ export class BaseConfigBuilder<TConfig extends MutableConfig = MutableConfig, TO
     _builtOutput: TOutput | undefined;
     pendingUserProxyGroups: ClashProxyGroup[] | undefined;
     groupPlan: GroupPlan | undefined;
+    countryByName: Record<string, string> = {};
+
+    setCountryByName(countryByName: Record<string, string>): this {
+        this.countryByName = countryByName;
+        return this;
+    }
 
     constructor(
         inputString: string | null | undefined,
