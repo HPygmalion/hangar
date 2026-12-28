@@ -1,6 +1,7 @@
 import { BaseConfigBuilder } from './BaseConfigBuilder.js';
 import { groupProxiesByCountry } from '../utils.js';
 import { SURGE_CONFIG, SURGE_SITE_RULE_SET_BASEURL, SURGE_IP_RULE_SET_BASEURL, generateRules, getOutbounds, PREDEFINED_RULE_SETS } from '../config/index.js';
+import { normalizeCustomRules } from '../config/customRules.js';
 import { addProxyWithDedup } from './helpers/proxyHelpers.js';
 import { buildSelectorMembers, buildNodeSelectMembers, buildCustomRuleMembers, uniqueNames, outboundDefaultMember, withDefaultMember } from './helpers/groupBuilder.js';
 
@@ -9,7 +10,7 @@ export class SurgeConfigBuilder extends BaseConfigBuilder {
         const resolvedBaseConfig = baseConfig ?? SURGE_CONFIG;
         super(inputString, resolvedBaseConfig, lang, userAgent, groupByCountry, includeAutoSelect);
         this.selectedRules = selectedRules;
-        this.customRules = customRules;
+        this.customRules = normalizeCustomRules(customRules);
         this.subscriptionUrl = null;
         this.countryGroupNames = [];
         this.manualGroupName = null;
@@ -296,7 +297,9 @@ export class SurgeConfigBuilder extends BaseConfigBuilder {
     addCustomRuleGroups(proxyList) {
         if (Array.isArray(this.customRules)) {
             this.customRules.forEach(rule => {
-                if (this.hasProxyGroup(rule.name)) return;
+                if (!rule.name) return;
+                const name = this.t(`outboundNames.${rule.name}`);
+                if (this.hasProxyGroup(name)) return;
                 const options = buildCustomRuleMembers({
                     proxyList,
                     translator: this.t,
@@ -307,7 +310,7 @@ export class SurgeConfigBuilder extends BaseConfigBuilder {
                     includeAutoSelect: this.includeAutoSelect
                 });
                 this.config['proxy-groups'].push(
-                    this.createProxyGroup(rule.name, 'select', options)
+                    this.createProxyGroup(name, 'select', options)
                 );
             });
         }

@@ -34,6 +34,15 @@ export {
 	generateClashRuleSets
 } from './ruleGenerators.js';
 
+// Custom Rules
+export {
+	parseCustomRules,
+	normalizeCustomRules,
+	normalizeCustomRule,
+	toStringArray,
+	sanitizeRuleIds
+} from './customRules.js';
+
 // Subconverter Config
 export { generateSubconverterConfig } from './subconverterConfig.js';
 

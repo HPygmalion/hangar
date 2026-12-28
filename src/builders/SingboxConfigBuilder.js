@@ -1,5 +1,6 @@
 
 import { SING_BOX_CONFIG, generateRuleSets, generateRules, getOutbounds, PREDEFINED_RULE_SETS, REJECT_ACTION_RULES } from '../config/index.js';
+import { normalizeCustomRules } from '../config/customRules.js';
 import { getNativeSingboxSource, isNativeSingboxOutbound } from '../parsers/subscription/subscriptionContentParser.js';
 import { BaseConfigBuilder } from './BaseConfigBuilder.js';
 import { deepCopy, groupProxiesByCountry } from '../utils.js';
@@ -127,8 +128,8 @@ export class SingboxConfigBuilder extends BaseConfigBuilder {
         super(inputString, resolvedBaseConfig, lang, userAgent, groupByCountry, includeAutoSelect);
 
         this.selectedRules = selectedRules;
-        this.customRules = customRules;
-        const { site_rule_sets, ip_rule_sets } = generateRuleSets(selectedRules, customRules);
+        this.customRules = normalizeCustomRules(customRules);
+        const { site_rule_sets, ip_rule_sets } = generateRuleSets(selectedRules, this.customRules);
         this.ruleSets = [...site_rule_sets, ...ip_rule_sets];
         this.importedDownloadSettings = new WeakMap();
         this.countryGroupNames = [];
@@ -406,6 +407,7 @@ export class SingboxConfigBuilder extends BaseConfigBuilder {
     addCustomRuleGroups(proxyList) {
         if (Array.isArray(this.customRules)) {
             this.customRules.forEach(rule => {
+                if (!rule.name) return;
                 const includeAutoSelect = this.includeAutoSelect && this.hasAutoSelectCandidates(proxyList);
                 const selectorMembers = buildCustomRuleMembers({
                     proxyList,
@@ -417,10 +419,11 @@ export class SingboxConfigBuilder extends BaseConfigBuilder {
                     includeAutoSelect,
                     includeReject: false
                 });
-                if (this.hasOutboundTag(rule.name)) return;
+                const tag = this.t(`outboundNames.${rule.name}`);
+                if (this.hasOutboundTag(tag)) return;
                 this.config.outbounds.push({
                     type: "selector",
-                    tag: rule.name,
+                    tag,
                     outbounds: selectorMembers
                 });
             });

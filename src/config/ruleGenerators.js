@@ -5,29 +5,7 @@
 
 import { UNIFIED_RULES, PREDEFINED_RULE_SETS } from './rules.js';
 import { SITE_RULE_SET_BASE_URL, IP_RULE_SET_BASE_URL, CLASH_SITE_RULE_SET_BASE_URL, CLASH_IP_RULE_SET_BASE_URL } from './ruleUrls.js';
-
-function toStringArray(value) {
-	if (Array.isArray(value)) {
-		return value
-			.filter(x => typeof x === 'string').map(x => x.trim())
-			.filter(Boolean);
-	}
-	if (typeof value === 'string') {
-		return value.split(',').map(x => x.trim()).filter(Boolean);
-	}
-	return [];
-}
-
-// Rule identifiers are interpolated into rule-set download URLs (e.g. `${BASE}${site}.srs`).
-// To prevent SSRF / URL-injection (CWE-918) via user-supplied customRules, restrict
-// site/ip identifiers to a conservative charset matching upstream rule-set filenames:
-// letters, digits, hyphen, underscore, dot and exclamation mark. We also reject `..` sequences and any
-// leading dot to prevent path traversal within the base URL path.
-const SAFE_RULE_ID_RE = /^[A-Za-z0-9_!-]+(?:\.[A-Za-z0-9_!-]+)*$/;
-
-function sanitizeRuleIds(values) {
-	return toStringArray(values).filter(v => SAFE_RULE_ID_RE.test(v) && !v.includes('..'));
-}
+import { normalizeCustomRules } from './customRules.js';
 
 // Helper function to get outbounds based on selected rule names
 export function getOutbounds(selectedRuleNames) {
@@ -63,16 +41,16 @@ export function generateRules(selectedRules = [], customRules = []) {
 		}
 	});
 
-	customRules.reverse();
-	customRules.forEach((rule) => {
+	// Copy before reversing: callers' arrays must stay untouched.
+	[...normalizeCustomRules(customRules).filter(rule => rule.name)].reverse().forEach((rule) => {
 		rules.unshift({
-			site_rules: sanitizeRuleIds(rule.site),
-			ip_rules: sanitizeRuleIds(rule.ip),
-			domain_suffix: toStringArray(rule.domain_suffix),
-			domain_keyword: toStringArray(rule.domain_keyword),
-			ip_cidr: toStringArray(rule.ip_cidr),
-			src_ip_cidr: toStringArray(rule.src_ip_cidr),
-			protocol: toStringArray(rule.protocol),
+			site_rules: rule.site,
+			ip_rules: rule.ip,
+			domain_suffix: rule.domain_suffix,
+			domain_keyword: rule.domain_keyword,
+			ip_cidr: rule.ip_cidr,
+			src_ip_cidr: rule.src_ip_cidr,
+			protocol: rule.protocol,
 			outbound: rule.name
 		});
 	});
@@ -104,12 +82,10 @@ export function generateRuleSets(selectedRules = [], customRules = []) {
 	// DNS rules require these sets even when their routing rules are not selected.
 	['geolocation-cn', 'cn', 'geolocation-!cn'].forEach(rule => siteRuleSets.add(rule));
 
-	if (customRules) {
-		customRules.forEach(rule => {
-			sanitizeRuleIds(rule.site).forEach(site => siteRuleSets.add(site));
-			sanitizeRuleIds(rule.ip).forEach(ip => ipRuleSets.add(ip));
-		});
-	}
+	normalizeCustomRules(customRules).forEach(rule => {
+		rule.site.forEach(site => siteRuleSets.add(site));
+		rule.ip.forEach(ip => ipRuleSets.add(ip));
+	});
 
 	const site_rule_sets = Array.from(siteRuleSets).map(rule => ({
 		tag: rule,
@@ -192,9 +168,8 @@ export function generateClashRuleSets(selectedRules = [], customRules = [], useM
 	}
 
 	// Add custom rules
-	if (customRules) {
-		customRules.forEach(rule => {
-			sanitizeRuleIds(rule.site).forEach(site => {
+	normalizeCustomRules(customRules).forEach(rule => {
+			rule.site.forEach(site => {
 				site_rule_providers[site] = {
 					type: 'http',
 					format: format,
@@ -204,7 +179,7 @@ export function generateClashRuleSets(selectedRules = [], customRules = [], useM
 					interval: 86400
 				};
 			});
-			sanitizeRuleIds(rule.ip).forEach(ip => {
+			rule.ip.forEach(ip => {
 				ip_rule_providers[`${ip}-ip`] = {
 					type: 'http',
 					format: format,
@@ -214,8 +189,7 @@ export function generateClashRuleSets(selectedRules = [], customRules = [], useM
 					interval: 86400
 				};
 			});
-		});
-	}
+	});
 
 	return { site_rule_providers, ip_rule_providers };
 }

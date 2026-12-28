@@ -667,7 +667,8 @@ export function createTranslator(lang) {
       value = value?.[k];
       if (value === undefined) {
         if (checkStartsWith(key, 'outboundNames.')) {
-          return key.split('.')[1];
+          // Keep the full name: custom outbound names may contain dots.
+          return key.slice('outboundNames.'.length);
         }
         return key;
       }
