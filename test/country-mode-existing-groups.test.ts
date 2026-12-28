@@ -218,4 +218,39 @@ proxy-groups:
         expect(group).toBeDefined();
         expect(group.proxies).toEqual(['HK  Relay']);
     });
+
+    it('preserves leading whitespace in a node reference instead of creating a self-reference', async () => {
+        const clashInput = `
+proxies:
+  - name: " HK Relay"
+    type: ss
+    server: hk.example.com
+    port: 443
+    cipher: aes-128-gcm
+proxy-groups:
+  - name: "HK Relay"
+    type: url-test
+    url: http://www.gstatic.com/generate_204
+    interval: 300
+    proxies:
+      - DIRECT
+      - " HK Relay"
+`;
+        const builder = new ClashConfigBuilder(
+            clashInput,
+            'minimal',
+            [],
+            null,
+            'zh-CN',
+            'test-agent',
+            false
+        );
+        const config = yaml.load(await builder.build());
+        const group = config['proxy-groups'].find(candidate => candidate.name === 'HK Relay');
+
+        expect(config.proxies.map(proxy => proxy.name)).toContain(' HK Relay');
+        expect(group).toBeDefined();
+        expect(group.proxies).toEqual(['DIRECT', ' HK Relay']);
+        expect(group.proxies).not.toContain('HK Relay');
+    });
 });

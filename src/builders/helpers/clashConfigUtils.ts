@@ -57,30 +57,21 @@ export function emitClashRules(rules: RuleInput[] = [], translator?: Translator)
     return results;
 }
 
-const normalize = (s: unknown): string => typeof s === 'string' ? s.trim() : s as string;
-
 export function sanitizeClashProxyGroups(config: ClashConfig): void {
     const groups = config['proxy-groups'] || [];
     if (!Array.isArray(groups) || groups.length === 0) {
         return;
     }
-    const proxyNames = new Set((config.proxies || []).map(p => normalize(p?.name)).filter(Boolean));
-    const groupNames = new Set(groups.map(g => normalize(g?.name)).filter(Boolean));
-    const validNames = new Set(['DIRECT', 'REJECT'].map(normalize));
+    const isName = (value: unknown): value is string => typeof value === 'string' && value.trim() !== '';
+    const proxyNames = new Set((config.proxies || []).map(p => p?.name).filter(isName));
+    const groupNames = new Set(groups.map(g => g?.name).filter(isName));
+    const validNames = new Set(['DIRECT', 'REJECT']);
     proxyNames.forEach(n => validNames.add(n));
     groupNames.forEach(n => validNames.add(n));
 
     config['proxy-groups'] = groups.map(group => {
         if (!group || !Array.isArray(group.proxies)) return group;
-        const normalizedProxies = group.proxies
-            .map(x => typeof x === 'string' ? x.trim() : x)
-            .filter(x => typeof x === 'string');
-        const seen = new Set<string>();
-        const deduped = normalizedProxies.filter(value => {
-            if (seen.has(value)) return false;
-            seen.add(value);
-            return true;
-        });
+        const deduped = [...new Set(group.proxies.filter(isName))];
 
         // If group uses providers, we cannot validate provider node names at build time.
         // Skip filtering to avoid incorrectly removing valid provider nodes.
@@ -88,7 +79,7 @@ export function sanitizeClashProxyGroups(config: ClashConfig): void {
             return { ...group, proxies: deduped };
         }
 
-        const filtered = deduped.filter(x => validNames.has(normalize(x)));
+        const filtered = deduped.filter(x => validNames.has(x));
         return { ...group, proxies: filtered };
     });
 }

@@ -542,11 +542,7 @@ export class ClashConfigBuilder extends BaseConfigBuilder<ClashConfig, string> {
         const allProviderNames = new Set<string>(this.getAllProviderNames());
 
         // Build valid reference set (proxies, groups, special names)
-        const groupNames = new Set<string>(
-            groups
-                .map((g: ClashProxyGroup) => normalizeGroupName(g?.name))
-                .filter(Boolean)
-        );
+        const groupNames = new Set<string>(uniqueNames(groups.map((g: ClashProxyGroup) => g?.name)));
         const validRefs = new Set<string>(['DIRECT', 'REJECT']);
         proxyList.forEach((n: string) => validRefs.add(n));
         groupNames.forEach((n: string) => validRefs.add(n));
