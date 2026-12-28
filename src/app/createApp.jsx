@@ -136,12 +136,12 @@ export function createApp(bindings = {}) {
                 singboxConfigVersion,
                 includeAutoSelect
             );
-            await builder.build();
+            const output = await builder.build();
             const userinfo = builder.getSubscriptionUserinfo();
             if (userinfo) {
                 c.header('subscription-userinfo', userinfo);
             }
-            return c.json(builder.config);
+            return c.json(output);
         } catch (error) {
             return handleError(c, error, runtime.logger);
         }
@@ -184,13 +184,13 @@ export function createApp(bindings = {}) {
                 externalUiDownloadUrl,
                 includeAutoSelect
             );
-            await builder.build();
+            const output = await builder.build();
             const userinfo = builder.getSubscriptionUserinfo();
             const headers = { 'Content-Type': 'text/yaml; charset=utf-8' };
             if (userinfo) {
                 headers['subscription-userinfo'] = userinfo;
             }
-            return c.text(builder.formatConfig(), 200, headers);
+            return c.text(output, 200, headers);
         } catch (error) {
             return handleError(c, error, runtime.logger);
         }
@@ -228,13 +228,13 @@ export function createApp(bindings = {}) {
                 includeAutoSelect
             );
             builder.setSubscriptionUrl(c.req.url);
-            await builder.build();
+            const output = await builder.build();
 
             const userinfo = builder.getSubscriptionUserinfo();
             if (userinfo) {
                 c.header('subscription-userinfo', userinfo);
             }
-            return c.text(builder.formatConfig());
+            return c.text(output);
         } catch (error) {
             return handleError(c, error, runtime.logger);
         }

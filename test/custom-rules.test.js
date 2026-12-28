@@ -93,11 +93,11 @@ describe('custom rule name and default stay aligned across builders', () => {
 
     it('Surge: group name, route target and default member', async () => {
         const builder = new SurgeConfigBuilder(INPUT, 'minimal', customRules, null, 'zh-CN', 'test-agent', true, true);
-        await builder.build();
+        const output = await builder.build();
         const group = builder.config['proxy-groups'].find(item => typeof item === 'string' && item.startsWith('My.Custom.Rule = select'));
         expect(group).toBeDefined();
         expect(group).toContain('DIRECT');
-        expect(builder.formatConfig()).toContain('DOMAIN-SUFFIX,example.com,My.Custom.Rule');
+        expect(output).toContain('DOMAIN-SUFFIX,example.com,My.Custom.Rule');
     });
 
     it('Sing-box: selector tag, route target and default member', async () => {

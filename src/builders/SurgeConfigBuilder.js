@@ -378,7 +378,7 @@ export class SurgeConfigBuilder extends BaseConfigBuilder {
         this.manualGroupName = manualGroupName;
     }
 
-    formatConfig() {
+    renderConfig() {
         const rules = generateRules(this.selectedRules, this.customRules);
         let finalConfig = [];
 

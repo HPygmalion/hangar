@@ -711,7 +711,7 @@ export class SingboxConfigBuilder extends BaseConfigBuilder {
         }
     }
 
-    formatConfig() {
+    renderConfig() {
         const rules = generateRules(this.selectedRules, this.customRules);
 
         // Upstream configs can define route options without supplying any rules.

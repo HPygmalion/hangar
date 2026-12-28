@@ -18,13 +18,19 @@ export class BaseConfigBuilder {
         this.providerNodeNames = [];  // node names from provider subscriptions, for country enumeration only
         this.autoProviderDescriptors = undefined;
         this.subscriptionUserinfo = undefined;
+        this._builtOutput = undefined;
     }
 
+    // The single public exit: builds once, renders once, and stays idempotent
+    // when callers ask again. Output shape follows the target format
+    // (YAML/text string for Clash/Surge, config object for Sing-box).
     async build() {
+        if (this._builtOutput !== undefined) return this._builtOutput;
         const customItems = await this.parseCustomItems();
         this.addCustomItems(customItems);
         this.addSelectors();
-        return this.formatConfig();
+        this._builtOutput = this.renderConfig();
+        return this._builtOutput;
     }
 
     async parseCustomItems() {
@@ -424,7 +430,7 @@ export class BaseConfigBuilder {
         return generateRules(this.selectedRules, this.customRules);
     }
 
-    formatConfig() {
-        throw new Error('formatConfig must be implemented in child class');
+    renderConfig() {
+        throw new Error('renderConfig must be implemented in child class');
     }
 }
