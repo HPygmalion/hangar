@@ -3,7 +3,7 @@ import { SingboxConfigBuilder } from '../src/builders/SingboxConfigBuilder.js';
 import { ClashConfigBuilder } from '../src/builders/ClashConfigBuilder.js';
 import { SurgeConfigBuilder } from '../src/builders/SurgeConfigBuilder.js';
 
-describe('Issue #371 - custom rule groups keep full proxy choices without country groups', () => {
+describe('Issue #371 (updated) - custom rule groups follow country grouping when enabled, keep flat choices when disabled', () => {
     const inputString = [
         'ss://YWVzLTI1Ni1nY206dGVzdA==@us1.example.com:8388#US-Node-1',
         'ss://YWVzLTI1Ni1nY206dGVzdA==@uk1.example.com:8388#UK-Node-1'
@@ -17,8 +17,8 @@ describe('Issue #371 - custom rule groups keep full proxy choices without countr
         '🚀 节点选择',
         '⚡ 自动选择',
         '🖐️ 手动切换',
-        'US-Node-1',
-        'UK-Node-1',
+        '🇬🇧 United Kingdom',
+        '🇺🇸 United States',
         'DIRECT'
     ];
 
@@ -40,6 +40,10 @@ describe('Issue #371 - custom rule groups keep full proxy choices without countr
         )).toBe(false);
     };
 
+    const expectCountryGroupedOptions = (members, expectedMembers) => {
+        expect(members).toEqual(expectedMembers);
+    };
+
     it('Singbox custom rule includes direct proxy choices when groupByCountry is enabled', async () => {
         const builder = new SingboxConfigBuilder(
             inputString,
@@ -59,7 +63,7 @@ describe('Issue #371 - custom rule groups keep full proxy choices without countr
         await builder.build();
 
         const customRule = builder.config.outbounds.find(outbound => outbound?.tag === 'Custom-Rule');
-        expectCompleteOptionsWithoutCountries(customRule.outbounds, expectedSingboxCountryMembers);
+        expectCountryGroupedOptions(customRule.outbounds, expectedSingboxCountryMembers);
     });
 
     it('Singbox custom rule includes direct proxy choices when groupByCountry is disabled', async () => {
@@ -102,7 +106,7 @@ describe('Issue #371 - custom rule groups keep full proxy choices without countr
         await builder.build();
 
         const customRule = builder.config['proxy-groups'].find(group => group?.name === 'Custom-Rule');
-        expectCompleteOptionsWithoutCountries(customRule.proxies, expectedCountryMembers);
+        expectCountryGroupedOptions(customRule.proxies, expectedCountryMembers);
     });
 
     it('Clash custom rule includes direct proxy choices when groupByCountry is disabled', async () => {
@@ -149,7 +153,7 @@ describe('Issue #371 - custom rule groups keep full proxy choices without countr
             .split(',')
             .slice(1)
             .map(member => member.trim());
-        expectCompleteOptionsWithoutCountries(members, expectedCountryMembers);
+        expectCountryGroupedOptions(members, expectedCountryMembers);
     });
 
     it('Surge custom rule includes direct proxy choices when groupByCountry is disabled', async () => {

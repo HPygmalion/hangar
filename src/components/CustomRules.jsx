@@ -304,6 +304,7 @@ export const CustomRules = (props) => {
                 ip: '',
                 outbound: '' // Will be set to name by default in backend or needs explicit field? 
                              // In original logic, outbound name IS the rule name for custom rules.
+                ,default: '' // Optional first-selected member (e.g. DIRECT / REJECT); users may also set it in JSON mode
               });
             },
             
