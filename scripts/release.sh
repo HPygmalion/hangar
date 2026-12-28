@@ -53,14 +53,14 @@ NPM_VERSION=${VERSION#v}
 echo -e "${YELLOW}→ Updating package.json version to $NPM_VERSION${NC}"
 npm version $NPM_VERSION --no-git-tag-version
 
-# Update src/constants.js version
-echo -e "${YELLOW}→ Updating src/constants.js version to $NPM_VERSION${NC}"
-sed -i.bak "s/export const APP_VERSION = '.*';/export const APP_VERSION = '$NPM_VERSION';/" src/constants.js
-rm -f src/constants.js.bak
+# Update src/constants.ts version
+echo -e "${YELLOW}→ Updating src/constants.ts version to $NPM_VERSION${NC}"
+sed -i.bak "s/export const APP_VERSION = '.*';/export const APP_VERSION = '$NPM_VERSION';/" src/constants.ts
+rm -f src/constants.ts.bak
 
 # Commit version bump
 echo -e "${YELLOW}→ Committing version bump${NC}"
-git add package.json package-lock.json src/constants.js
+git add package.json package-lock.json src/constants.ts
 git commit -m "chore: release $VERSION"
 
 # Create annotated tag
