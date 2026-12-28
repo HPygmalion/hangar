@@ -13,7 +13,10 @@ Local modifications in this fork:
 - Provider group scoping, default-member rules, and custom-rule
   defaults (PR #2)
 - Provider inclusion in Auto Select and Manual Switch (PR #3)
-- Centralized provider-attachment and default-member policies
+- Centralized provider-attachment, default-member, custom-rule, builder
+  lifecycle, and one-pass group-plan policies
+- Full TypeScript migration with strict application typing and typed tests,
+  entry points, and maintenance scripts
 
 The upstream copyright notice above is preserved in LICENSE. This
 NOTICE records provenance only and adds no additional restrictions.

@@ -4,7 +4,7 @@
   <h1><b>Sublink Worker</b></h1>
   <h5><i>One Worker, All Subscriptions</i></h5>
 
-  <p><b>A lightweight subscription converter and manager for proxy protocols, deployable on Cloudflare Workers, Vercel, Node.js, or Docker.</b></p>
+  <p><b>A lightweight TypeScript subscription converter and manager for proxy protocols, deployable on Cloudflare Workers, Vercel, Node.js, or Docker.</b></p>
 
   <p>
     <a href="https://deploy.workers.cloudflare.com/?url=https://github.com/HPygmalion/sublink-worker">
@@ -109,7 +109,8 @@ Cloudflare Workers uses the `SUBLINK_KV` binding from `wrangler.toml`. Node/Verc
 ## 🛠 Development
 
 ```bash
-npm test            # Vitest with the Workers pool (see vitest.config.js)
+npm run typecheck   # strict src/api types + full test/script check
+npm test            # Vitest with the Workers pool (see vitest.config.ts)
 npm run build       # Vercel bundle into dist/vercel/
 npm run dev         # Wrangler local dev
 npm run dev:node    # esbuild bundle + Node server
@@ -120,7 +121,8 @@ See [AGENTS.md](AGENTS.md) for architecture notes for contributors and coding ag
 
 ## 🤝 Contributing
 
-Issues and pull requests are welcome. Please run `npm test` before submitting.
+Issues and pull requests are welcome. Please run `npm run typecheck` and
+`npm test` before submitting.
 
 ## 📄 License
 

@@ -15,24 +15,29 @@ into client output (Clash, Sing-box, Surge, Xray, subconverter) with
 optional KV-backed short links and a server-rendered web UI.
 The same Hono app runs on Cloudflare Workers, Node.js, Vercel, and Docker.
 
-Stack: Hono (JSX SSR) + Vitest (`@cloudflare/vitest-pool-workers`) +
-Wrangler + esbuild + ioredis. No ESLint/Prettier/Biome configured.
+Stack: TypeScript + Hono (JSX SSR) + Vitest (`@cloudflare/vitest-pool-workers`) +
+Wrangler + esbuild + ioredis. Application code (`src/`, `api/`) is checked
+under strict TypeScript; tests and maintenance scripts are checked by
+`tsconfig.tests.json`. No ESLint/Prettier/Biome configured.
 
 ## Commands
 
 - `npm run dev` — Wrangler local dev (Cloudflare entry)
 - `npm run dev:node` — esbuild bundle + Node server (default port 8787)
-- `npm test` — full Vitest suite; `npx vitest run test/<file>.test.js` for one file
+- `npm run typecheck` — strict source check plus full test/script check
+- `npm test` — full Vitest suite; `npx vitest run test/<file>.test.ts` for one file
 - `npm run build` — Vercel bundle into `dist/vercel/`
 - `npm run deploy` — `wrangler deploy`
 - `npm run check:clients` — client compatibility smoke check
 
 ## Architecture
 
-Platform entries (`src/worker.jsx`, `src/platforms/node-server.js`,
-`api/index.js`) all build one Hono app via `src/app/createApp.jsx`.
+Platform entries (`src/worker.ts`, `src/platforms/node-server.ts`,
+`api/index.ts`) all build one Hono app via `src/app/createApp.tsx`.
 `src/runtime/*` adapts each platform; `src/adapters/kv/*` implements the
-KV interface (`get` / `put` / `delete`).
+KV interface (`get` / `put` / `delete`). Shared domain contracts live in
+`src/types/`: proxy/IR shapes, config formats, rule definitions, group plans,
+and runtime/KV interfaces.
 
 - **Parsing** (`src/parsers/`): `ProxyParser` dispatches per-scheme parsers
   in `src/parsers/protocols/`; subscription-level parsing auto-detects
@@ -44,13 +49,13 @@ KV interface (`get` / `put` / `delete`).
   implement `getProxies()`, `getProxyName()`, `convertProxy()`,
   `addProxyToConfig()`, `createGroupPlan()`, `renderGroups(plan)`, and
   `renderConfig()`. Shared member composition lives in
-  `builders/helpers/groupBuilder.js`.
-- **One-pass group plan** (`builders/helpers/groupPlan.js`): computes the
+  `builders/helpers/groupBuilder.ts`.
+- **One-pass group plan** (`builders/helpers/groupPlan.ts`): computes the
   full system group layout (auto select, node select, manual switch,
   country groups, outbound groups, custom groups, fallback) in a single
   pure pass. Adapters render that plan; they must not build a group,
   discover country names later, and rewrite members.
-- **Custom rules** (`src/config/customRules.js`): one owner for parsing,
+- **Custom rules** (`src/config/customRules.ts`): one owner for parsing,
   validation, deduplication, string-list normalization, rule-set id
   sanitization, and the optional `default` member. Malformed `customRules`
   query JSON is a 400 (`InvalidPayloadError`), not a silent empty list.
@@ -61,13 +66,13 @@ KV interface (`get` / `put` / `delete`).
 ## Grouping policies (do not scatter)
 
 - **Provider attachment** is decided in one place:
-  `builders/helpers/providerPolicy.js` (`providerUseForGroup`).
+  `builders/helpers/providerPolicy.ts` (`providerUseForGroup`).
   Auto Select, Manual Switch, and country groups always reference
   providers; selector-style groups (Node Select, outbounds, custom rules,
   Fall Back) attach providers only in flat mode and reach them via
   country groups in country mode.
 - **Default members** are decided in one place: `outboundDefaultMember()`
-  in `groupBuilder.js` (Microsoft/Apple/Private/Location:CN → `DIRECT`,
+  in `groupBuilder.ts` (Microsoft/Apple/Private/Location:CN → `DIRECT`,
   Ad Block → `REJECT`), applied with `withDefaultMember()`. A custom rule
   may override via its own `default` field in `customRules` — never
   hardcode a custom group's name in a builder.
@@ -96,7 +101,7 @@ KV interface (`get` / `put` / `delete`).
 - Provider-fetching tests mock `fetchSubscriptionWithFormat` — keep new
   provider tests on the same seam instead of hitting the network.
 - New group-policy behavior needs a unit test at the policy seam
-  (see `test/provider-policy.test.js`), not only end-to-end snapshots.
+  (see `test/provider-policy.test.ts`), not only end-to-end snapshots.
 
 ## Local files (gitignored, never commit)
 

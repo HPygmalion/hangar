@@ -1,0 +1,23 @@
+declare module 'esbuild-register/dist/node' {
+    export interface RegisterOptions {
+        extensions?: string[];
+        jsx?: 'automatic' | 'transform';
+        target?: string;
+    }
+
+    export function register(options?: RegisterOptions): void;
+}
+
+declare global {
+    interface Window {
+        formData: () => any;
+        APP_TRANSLATIONS: any;
+        PREDEFINED_RULE_SETS: any;
+        APP_LANG: string;
+        jsyaml?: {
+            load(content: string): unknown;
+        };
+    }
+}
+
+export {};
