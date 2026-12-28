@@ -25,7 +25,8 @@ under strict TypeScript; tests and maintenance scripts are checked by
 - `npm run dev` — Wrangler local dev (Cloudflare entry)
 - `npm run dev:node` — esbuild bundle + Node server (default port 8787)
 - `npm run typecheck` — strict source check plus full test/script check
-- `npm test` — full Vitest suite; `npx vitest run test/<file>.test.ts` for one file
+- `npm test` — full Vitest suite plus Vercel source-loader smoke check; `npx vitest run test/<file>.test.ts` for one file
+- `npm run test:vercel` — verify `api/`'s `esbuild-register` fallback without `dist/`
 - `npm run build` — Vercel bundle into `dist/vercel/`
 - `npm run deploy` — `wrangler deploy`
 - `npm run check:clients` — client compatibility smoke check
@@ -102,6 +103,8 @@ and runtime/KV interfaces.
   provider tests on the same seam instead of hitting the network.
 - New group-policy behavior needs a unit test at the policy seam
   (see `test/provider-policy.test.ts`), not only end-to-end snapshots.
+- Vercel fallback loading is exercised by `npm run test:vercel`; keep the
+  `.js/.jsx` → `.ts/.tsx` resolution hook in `api/loadCreateApp.ts` covered.
 
 ## Local files (gitignored, never commit)
 

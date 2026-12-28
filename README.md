@@ -110,7 +110,7 @@ Cloudflare Workers uses the `SUBLINK_KV` binding from `wrangler.toml`. Node/Verc
 
 ```bash
 npm run typecheck   # strict src/api types + full test/script check
-npm test            # Vitest with the Workers pool (see vitest.config.ts)
+npm test            # Vitest + Vercel source-loader smoke check
 npm run build       # Vercel bundle into dist/vercel/
 npm run dev         # Wrangler local dev
 npm run dev:node    # esbuild bundle + Node server
