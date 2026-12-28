@@ -388,6 +388,7 @@ export class ClashConfigBuilder extends BaseConfigBuilder<ClashConfig, string> {
         return buildGroupPlan({
             proxyList,
             providerNodeNames: providerNames.length > 0 ? this.providerNodeNames : [],
+            hasProviderSources: providerNames.length > 0,
             translator: this.t,
             groupByCountry: this.groupByCountry,
             includeAutoSelect: this.shouldIncludeAutoSelectGroup(proxyList),
@@ -419,7 +420,8 @@ export class ClashConfigBuilder extends BaseConfigBuilder<ClashConfig, string> {
             if (!this.hasProxyGroup(group.name)) groups.push(group);
         }
 
-        if (!this.hasProxyGroup(plan.nodeSelect.name)) {
+        const nodeSelectIndex = findGroupIndexByName(groups, plan.nodeSelect.name);
+        if (nodeSelectIndex < 0) {
             const group = {
                 type: 'select',
                 name: plan.nodeSelect.name,
@@ -427,6 +429,11 @@ export class ClashConfigBuilder extends BaseConfigBuilder<ClashConfig, string> {
             };
             this.attachProviderUse(group, 'node-select', providerNames);
             groups.unshift(group);
+        } else if (this.groupByCountry) {
+            const existing = groups[nodeSelectIndex];
+            if (Array.isArray(existing.proxies)) {
+                existing.proxies = plan.nodeSelect.members;
+            }
         }
 
         if (this.groupByCountry && plan.manualSwitch && !this.hasProxyGroup(plan.manualSwitch.name)) {

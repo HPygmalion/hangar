@@ -3,6 +3,7 @@ declare module 'esbuild-register/dist/node' {
         extensions?: string[];
         jsx?: 'automatic' | 'transform';
         target?: string;
+        supported?: Record<string, boolean>;
     }
 
     export function register(options?: RegisterOptions): void;

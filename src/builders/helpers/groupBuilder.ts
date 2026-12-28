@@ -1,17 +1,17 @@
 import { DIRECT_DEFAULT_RULES, REJECT_ACTION_RULES } from '../../config/rules.js';
 import type { Translator } from '../../types/index.js';
 
-const normalize = (value: unknown): unknown => typeof value === 'string' ? value.trim() : value;
-
+// Group members are client identifiers: keep the original value so a reference
+// still matches a node whose name has leading or trailing whitespace. Country
+// detection normalizes names separately.
 export function uniqueNames(names: unknown[] = []): string[] {
     const seen = new Set<string>();
     const result: string[] = [];
     names.forEach(name => {
-        if (typeof name !== 'string') return;
-        const normalized = normalize(name) as string;
-        if (!normalized || seen.has(normalized)) return;
-        seen.add(normalized);
-        result.push(normalized);
+        if (typeof name !== 'string' || name.trim() === '') return;
+        if (seen.has(name)) return;
+        seen.add(name);
+        result.push(name);
     });
     return result;
 }

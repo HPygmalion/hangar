@@ -176,7 +176,13 @@ export function tryDecodeSubscriptionLines(
 
 export function groupProxiesByCountry(
 	proxies: unknown,
-	{ getName }: { getName?: (proxy: any) => unknown } = {}
+	{
+		getName,
+		preserveReferences = false
+	}: {
+		getName?: (proxy: any) => unknown;
+		preserveReferences?: boolean;
+	} = {}
 ): Record<string, CountryGroupInfo> {
 	const extractor = typeof getName === 'function'
 		? getName
@@ -220,6 +226,7 @@ export function groupProxiesByCountry(
 		if (!proxyName) {
 			return;
 		}
+		const reference = preserveReferences && typeof rawName === 'string' ? rawName : proxyName;
 		const countryInfo = parseCountryFromNodeName(proxyName);
 		if (!countryInfo) {
 			return;
@@ -228,7 +235,7 @@ export function groupProxiesByCountry(
 		if (!grouped[name]) {
 			grouped[name] = { ...countryInfo, proxies: [] };
 		}
-		grouped[name].proxies.push(proxyName);
+		grouped[name].proxies.push(reference);
 	});
 
 	return grouped;

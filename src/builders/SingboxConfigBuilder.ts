@@ -398,12 +398,20 @@ export class SingboxConfigBuilder extends BaseConfigBuilder<SingboxConfig, Singb
             });
         }
 
-        if (!this.hasOutboundTag(plan.nodeSelect.name)) {
+        const nodeSelectIndex = outbounds.findIndex(outbound =>
+            normalizeGroupName(outbound?.tag) === normalizeGroupName(plan.nodeSelect.name)
+        );
+        if (nodeSelectIndex < 0) {
             outbounds.unshift({
                 type: 'selector',
                 tag: plan.nodeSelect.name,
                 outbounds: plan.nodeSelect.members
             });
+        } else if (this.groupByCountry) {
+            const existing = outbounds[nodeSelectIndex];
+            if (Array.isArray(existing.outbounds)) {
+                existing.outbounds = plan.nodeSelect.members;
+            }
         }
 
         if (this.groupByCountry) {

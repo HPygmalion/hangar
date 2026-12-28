@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { SingboxConfigBuilder } from '../src/builders/SingboxConfigBuilder.js';
 import { ClashConfigBuilder } from '../src/builders/ClashConfigBuilder.js';
+import { createTranslator } from '../src/i18n/index.js';
 
 describe('Sing-Box JSON input parsing', () => {
     const sampleSingboxConfig = JSON.stringify({
@@ -227,5 +228,48 @@ describe('Sing-Box JSON input parsing', () => {
 
         const tuicProxy = proxies.find(p => p.tag === 'TUIC-Test');
         expect(tuicProxy.congestion_control).toBe('bbr');
+    });
+
+    it('keeps whitespace in a native outbound tag used by generated groups', async () => {
+        const input = JSON.stringify({
+            outbounds: [
+                {
+                    type: 'shadowsocks',
+                    tag: 'US Relay ',
+                    server: 'relay.example.com',
+                    server_port: 443,
+                    method: 'aes-128-gcm'
+                }
+            ]
+        });
+        const builder = new SingboxConfigBuilder(
+            input,
+            [],
+            [],
+            null,
+            'zh-CN',
+            'test-agent',
+            true,
+            false,
+            null,
+            null,
+            '1.14',
+            false
+        );
+        const config = await builder.build();
+        const t = createTranslator('zh-CN');
+        const actual = config.outbounds.find(outbound => outbound.type === 'shadowsocks');
+        const manual = config.outbounds.find(outbound => outbound.tag === t('outboundNames.Manual Switch'));
+        const country = config.outbounds.find(outbound => outbound.tag === '🇺🇸 United States');
+        const nodeSelect = config.outbounds.find(outbound => outbound.tag === t('outboundNames.Node Select'));
+
+        expect(actual?.tag).toBe('US Relay ');
+        expect(manual?.outbounds).toEqual(['US Relay ']);
+        expect(country?.outbounds).toEqual(['US Relay ']);
+        expect(nodeSelect?.outbounds).toEqual([
+            t('outboundNames.Manual Switch'),
+            '🇺🇸 United States',
+            'DIRECT'
+        ]);
     });
 });

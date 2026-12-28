@@ -163,4 +163,44 @@ describe('group provider scope and default members', () => {
         expect(findGroup(config, '🚀 节点选择').use).toBeUndefined();
         expect(findGroup(config, '🇯🇵 Japan').use).toEqual(providerNames);
     });
+
+    it('pure provider country mode creates manual switch even when provider names have no country', async () => {
+        const providerWithoutCountries = `
+proxies:
+  - name: Relay One
+    type: ss
+    server: relay1.example.com
+    port: 443
+    cipher: aes-128-gcm
+  - name: Relay Two
+    type: ss
+    server: relay2.example.com
+    port: 443
+    cipher: aes-128-gcm
+`;
+        fetchSubscriptionWithFormat.mockResolvedValue({
+            content: providerWithoutCountries,
+            format: 'clash',
+            url: SUB_URL
+        });
+        const builder = new ClashConfigBuilder(
+            SUB_URL,
+            [],
+            [],
+            null,
+            'zh-CN',
+            'test-agent',
+            true
+        );
+        const config = yaml.load(await builder.build());
+        const providerNames = Object.keys(config['proxy-providers'] || {});
+        const manualSwitch = findGroup(config, '🖐️ 手动切换');
+
+        expect(manualSwitch).toBeDefined();
+        expect(manualSwitch.use).toEqual(providerNames);
+        expect(manualSwitch.proxies ?? []).toEqual([]);
+        expect(findGroup(config, '🚀 节点选择').proxies).toContain('🖐️ 手动切换');
+        expect(findGroup(config, '🚀 节点选择').proxies).not.toContain('Relay One');
+        expect(findGroup(config, '🇺🇸 United States')).toBeUndefined();
+    });
 });

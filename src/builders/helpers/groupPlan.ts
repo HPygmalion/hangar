@@ -27,7 +27,8 @@ export function buildGroupPlan({
     includeAutoSelect = true,
     includeReject = true,
     outbounds = [],
-    customRules = []
+    customRules = [],
+    hasProviderSources = false
 }: {
     proxyList?: unknown[];
     providerNodeNames?: string[];
@@ -37,6 +38,7 @@ export function buildGroupPlan({
     includeReject?: boolean;
     outbounds?: string[];
     customRules?: GroupCustomRule[];
+    hasProviderSources?: boolean;
 } = {}): GroupPlan {
     if (!translator) {
         throw new Error('buildGroupPlan requires a translator function');
@@ -44,13 +46,18 @@ export function buildGroupPlan({
 
     const names = uniqueNames(proxyList);
     // Manual Switch is a country-mode group; flat mode never creates it.
-    const manualGroupName = groupByCountry && names.length > 0 ? translator('outboundNames.Manual Switch') : null;
+    const manualGroupName = groupByCountry && (names.length > 0 || hasProviderSources)
+        ? translator('outboundNames.Manual Switch')
+        : null;
 
     let countryGroups: CountryGroupPlan[] = [];
     const countryGroupNames: string[] = [];
 
     if (groupByCountry) {
-        const grouped = groupProxiesByCountry(names, { getName: name => name });
+        const grouped = groupProxiesByCountry(names, {
+            getName: name => name,
+            preserveReferences: true
+        });
         if (providerNodeNames.length > 0) {
             const providerGrouped = groupProxiesByCountry(providerNodeNames, { getName: (name: string) => name });
             Object.keys(providerGrouped).forEach(country => {

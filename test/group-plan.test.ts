@@ -71,4 +71,38 @@ describe('buildGroupPlan', () => {
         expect(plan.autoSelect).toBeNull();
         expect(plan.nodeSelect.members).not.toContain('⚡ 自动选择');
     });
+
+    it('creates manual switch for provider-only country mode', () => {
+        const plan = buildGroupPlan({
+            proxyList: [],
+            providerNodeNames: [],
+            hasProviderSources: true,
+            translator: t,
+            groupByCountry: true,
+            includeAutoSelect: false,
+            outbounds: [],
+            customRules: []
+        });
+
+        expect(plan.manualSwitch).toEqual({ name: '🖐️ 手动切换', members: [] });
+        expect(plan.nodeSelect.members).toContain('🖐️ 手动切换');
+    });
+
+    it('preserves exact node identifiers when grouping names with surrounding whitespace', () => {
+        const whitespaceProxies = ['US Relay ', 'US Relay'];
+        const plan = buildGroupPlan({
+            proxyList: whitespaceProxies,
+            translator: t,
+            groupByCountry: true,
+            includeAutoSelect: true,
+            includeReject: false,
+            outbounds: [],
+            customRules: []
+        });
+
+        expect(plan.manualSwitch?.members).toEqual(whitespaceProxies);
+        expect(plan.autoSelect?.members).toEqual(whitespaceProxies);
+        expect(plan.countryGroups.find(country => country.name === '🇺🇸 United States')?.proxies)
+            .toEqual(whitespaceProxies);
+    });
 });

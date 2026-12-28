@@ -47,7 +47,8 @@ async function loadCreateAppFromSource(): Promise<CreateAppFn> {
     register({
         extensions: ['.ts', '.tsx', '.jsx', '.js'],
         jsx: 'automatic',
-        target: 'es2020'
+        target: 'es2020',
+        supported: { 'dynamic-import': false }
     });
     registerTypeScriptSpecifierResolution();
 

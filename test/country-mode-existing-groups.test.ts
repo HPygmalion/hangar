@@ -1,0 +1,112 @@
+import { describe, expect, it } from 'vitest';
+import { yaml } from './helpers.js';
+import { ClashConfigBuilder } from '../src/builders/ClashConfigBuilder.js';
+import { SingboxConfigBuilder } from '../src/builders/SingboxConfigBuilder.js';
+import { SurgeConfigBuilder } from '../src/builders/SurgeConfigBuilder.js';
+import { CLASH_CONFIG, SING_BOX_CONFIG, SURGE_CONFIG } from '../src/config/index.js';
+import { createTranslator } from '../src/i18n/index.js';
+import { deepCopy } from '../src/utils.js';
+
+const input = 'ss://YWVzLTEyOC1nY206dGVzdA@example.com:443#JP-Node';
+const t = createTranslator('zh-CN');
+const nodeSelectName = t('outboundNames.Node Select');
+const autoSelectName = t('outboundNames.Auto Select');
+const manualSwitchName = t('outboundNames.Manual Switch');
+const japanName = '🇯🇵 Japan';
+
+describe('country mode updates an existing Node Select group', () => {
+    it('Clash: replaces members while preserving group settings', async () => {
+        const baseConfig = deepCopy(CLASH_CONFIG);
+        baseConfig['proxy-groups'] = [
+            {
+                name: nodeSelectName,
+                type: 'select',
+                proxies: ['DIRECT'],
+                marker: 'keep'
+            }
+        ];
+        const builder = new ClashConfigBuilder(
+            input,
+            'minimal',
+            [],
+            baseConfig,
+            'zh-CN',
+            'test-agent',
+            true
+        );
+        const config = yaml.load(await builder.build());
+        const nodeSelect = config['proxy-groups'].find(group => group.name === nodeSelectName);
+
+        expect(nodeSelect.proxies).toEqual([
+            autoSelectName,
+            manualSwitchName,
+            japanName,
+            'DIRECT',
+            'REJECT'
+        ]);
+        expect(nodeSelect.marker).toBe('keep');
+    });
+
+    it('Sing-box: replaces outbounds while preserving group settings', async () => {
+        const baseConfig = deepCopy(SING_BOX_CONFIG);
+        baseConfig.outbounds = [
+            { type: 'direct', tag: 'DIRECT' },
+            {
+                type: 'selector',
+                tag: nodeSelectName,
+                outbounds: ['DIRECT'],
+                marker: 'keep'
+            }
+        ];
+        const builder = new SingboxConfigBuilder(
+            input,
+            'minimal',
+            [],
+            baseConfig,
+            'zh-CN',
+            'test-agent',
+            true,
+            false,
+            null,
+            null,
+            '1.14',
+            true
+        );
+        const config = await builder.build();
+        const nodeSelect = config.outbounds.find(outbound => outbound.tag === nodeSelectName);
+
+        expect(nodeSelect?.outbounds).toEqual([
+            autoSelectName,
+            manualSwitchName,
+            japanName,
+            'DIRECT'
+        ]);
+        expect(nodeSelect?.marker).toBe('keep');
+    });
+
+    it('Surge: replaces an existing Node Select group line', async () => {
+        const baseConfig = deepCopy(SURGE_CONFIG);
+        baseConfig['proxy-groups'] = [`${nodeSelectName} = select, DIRECT`];
+        const builder = new SurgeConfigBuilder(
+            input,
+            'minimal',
+            [],
+            baseConfig,
+            'zh-CN',
+            'test-agent',
+            true,
+            true
+        );
+        const configText = await builder.build();
+        const nodeSelectLine = configText
+            .split('\n')
+            .find(line => line.startsWith(`${nodeSelectName} = `));
+
+        expect(nodeSelectLine).toBeDefined();
+        expect(nodeSelectLine).toContain(autoSelectName);
+        expect(nodeSelectLine).toContain(manualSwitchName);
+        expect(nodeSelectLine).toContain(japanName);
+        expect(nodeSelectLine).toContain('DIRECT');
+        expect(nodeSelectLine).toContain('REJECT');
+    });
+});

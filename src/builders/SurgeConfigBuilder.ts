@@ -274,7 +274,25 @@ export class SurgeConfigBuilder extends BaseConfigBuilder<SurgeConfig, string> {
                 ', url=http://www.gstatic.com/generate_204, interval=300'
             ));
         }
-        push(plan.nodeSelect.name, this.createProxyGroup(plan.nodeSelect.name, 'select', plan.nodeSelect.members));
+        if (!this.hasProxyGroup(plan.nodeSelect.name)) {
+            push(plan.nodeSelect.name, this.createProxyGroup(plan.nodeSelect.name, 'select', plan.nodeSelect.members));
+        } else if (this.groupByCountry) {
+            const nodeSelectIndex = groups.findIndex(group =>
+                this.getGroupName(group) === plan.nodeSelect.name
+            );
+            if (nodeSelectIndex >= 0) {
+                const existing = groups[nodeSelectIndex];
+                if (existing && typeof existing === 'object') {
+                    (existing as ClashProxyGroup).proxies = plan.nodeSelect.members;
+                } else {
+                    groups[nodeSelectIndex] = this.createProxyGroup(
+                        plan.nodeSelect.name,
+                        'select',
+                        plan.nodeSelect.members
+                    );
+                }
+            }
+        }
 
         if (this.groupByCountry) {
             if (plan.manualSwitch) {
