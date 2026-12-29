@@ -820,7 +820,7 @@ describe('Hangar review regressions', () => {
         const blockedOps = await app.fetch(new Request(`http://hangar.test/admin/api/sources/${pendingId}/operators`, {
             method: 'PUT',
             headers: { 'Content-Type': 'application/json', Cookie: cookie },
-            body: JSON.stringify({ operators: [] }),
+            body: JSON.stringify({ operators: [], expectedOpsVersion: 1 }),
         }), env);
         expect(blockedOps.status).toBe(409);
 
@@ -1567,7 +1567,7 @@ describe('Hangar fourth review regressions', () => {
         const pendingNodes = await makeNodes('JP', 1);
         const pendingJson = JSON.stringify(pendingNodes);
         await database.prepare(
-            `UPDATE sources SET status = 'pending_review', pending_ops_version = ops_version,
+            `UPDATE sources SET status = 'pending_review', pending_ops_version = ops_version, pending_content_version = content_version,
                pending_raw_nodes_json = ?, pending_nodes_json = ?, pending_snapshot_hash = 'pending-hash',
                pending_diff_summary = '{}' WHERE id = ?`
         ).bind(pendingJson, pendingJson, sourceId).run();
@@ -1666,7 +1666,7 @@ describe('Hangar fourth review regressions', () => {
         const pendingNodes = await makeNodes('JP', 1);
         const pendingJson = JSON.stringify(pendingNodes);
         await database.prepare(
-            `UPDATE sources SET status = 'pending_review', pending_ops_version = ops_version,
+            `UPDATE sources SET status = 'pending_review', pending_ops_version = ops_version, pending_content_version = content_version,
                pending_raw_nodes_json = NULL, pending_nodes_json = ?, pending_snapshot_hash = 'legacy-pending',
                pending_diff_summary = '{}' WHERE id = ?`
         ).bind(pendingJson, sourceId).run();
@@ -1694,7 +1694,7 @@ describe('Hangar fifth review regressions', () => {
         const pendingA = await makeNodes('JP', 1);
         const pendingAJson = JSON.stringify(pendingA);
         await database.prepare(
-            `UPDATE sources SET status = 'pending_review', pending_ops_version = ops_version,
+            `UPDATE sources SET status = 'pending_review', pending_ops_version = ops_version, pending_content_version = content_version,
                pending_raw_nodes_json = ?, pending_nodes_json = ?, pending_snapshot_hash = 'hash-A',
                pending_diff_summary = '{}' WHERE id = ?`
         ).bind(pendingAJson, pendingAJson, sourceId).run();
@@ -1747,7 +1747,7 @@ describe('Hangar fifth review regressions', () => {
         const pendingNodes = await makeNodes('JP', 1);
         const pendingJson = JSON.stringify(pendingNodes);
         await database.prepare(
-            `UPDATE sources SET status = 'pending_review', pending_ops_version = ops_version,
+            `UPDATE sources SET status = 'pending_review', pending_ops_version = ops_version, pending_content_version = content_version,
                pending_raw_nodes_json = ?, pending_nodes_json = ?, pending_snapshot_hash = 'accept-once',
                pending_diff_summary = '{}' WHERE id = ?`
         ).bind(pendingJson, pendingJson, sourceId).run();
@@ -1931,7 +1931,7 @@ describe('Hangar fifth review regressions', () => {
         const editHtml = await editPage.text();
         expect(editHtml).toContain('pin-rebind');
         expect(editHtml).toContain('建议重绑');
-        expect(editHtml).toContain('改用 HK-001');
+        expect(editHtml).toContain('候选：<strong>HK-001</strong>');
 
         const renamed = await normalizeProxies([{
             tag: 'HK-001', type: 'shadowsocks', server: 'other.example.com', server_port: 8443, method: 'aes-128-gcm', password: 'pw3',
@@ -2205,5 +2205,308 @@ describe('Hangar sixth review regressions', () => {
         expect(html).toContain('data-mobile-source=');
         expect(html).toContain('table.src-desktop{display:none}');
         expect(html).toContain('.src-mobile{display:block}');
+    });
+});
+
+describe('Hangar seventh review regressions', () => {
+    const ssLink = (server: string, name: string) => `ss://YWVzLTEyOC1nY206cHdkMQ==@${server}:443#${name}`;
+    const fourNodes = ['n1', 'n2', 'n3', 'n4'].map((server, index) => ssLink(`${server}.example.com`, `N${index + 1}`)).join('\n');
+    const fourNodesChanged = [ssLink('n1b.example.com', 'N1'), ...['n2', 'n3', 'n4'].map((server, index) => ssLink(`${server}.example.com`, `N${index + 2}`))].join('\n');
+
+    it('rejects an in-flight normal snapshot write after source payload changes', async () => {
+        await resetDb();
+        const database = db();
+        const app = createHangarApp();
+        const env = hangarEnv();
+        const cookie = await loginCookie(app);
+        const headers = { 'Content-Type': 'application/json', Cookie: cookie };
+        const created = await app.fetch(new Request('http://hangar.test/admin/api/sources', {
+            method: 'POST', headers,
+            body: JSON.stringify({ name: 'Payload guard', kind: 'self', payload: fourNodes, refreshMinutes: 0 }),
+        }), env);
+        expect(created.status).toBe(201);
+        const sourceId = Number(((await created.json()) as { source: { id: number } }).source.id);
+        let changed = false;
+        const racingDb = interceptFirst(database, 'snapshot_hash', async () => {
+            const res = await app.fetch(new Request(`http://hangar.test/admin/api/sources/${sourceId}`, {
+                method: 'PUT', headers, body: JSON.stringify({ version: 1, payload: fourNodesChanged }),
+            }), env);
+            expect(res.status).toBe(200);
+            changed = true;
+        });
+        await expect(refreshSource(racingDb, new CryptoBox(TEST_ENV.ENCRYPTION_KEY!), sourceId)).rejects.toThrow();
+        expect(changed).toBe(true);
+        let row = await database.prepare('SELECT * FROM sources WHERE id = ?').bind(sourceId).first<Row>();
+        expect(Number(row?.content_version)).toBe(2);
+        expect(Number(row?.snapshot_content_version)).toBe(1);
+        expect(String(row?.nodes_json ?? '')).toContain('n1.example.com');
+        expect(String(row?.nodes_json ?? '')).not.toContain('n1b.example.com');
+        expect(row?.claim_id).toBeNull();
+
+        const refreshed = await refreshSource(database, new CryptoBox(TEST_ENV.ENCRYPTION_KEY!), sourceId);
+        expect(refreshed.status).toBe('ok');
+        row = await database.prepare('SELECT * FROM sources WHERE id = ?').bind(sourceId).first<Row>();
+        expect(String(row?.nodes_json ?? '')).toContain('n1b.example.com');
+        expect(Number(row?.snapshot_content_version)).toBe(2);
+        expect(Number(row?.content_version)).toBe(2);
+    });
+
+    it('rejects an in-flight pending snapshot write after source payload changes', async () => {
+        await resetDb();
+        const database = db();
+        const app = createHangarApp();
+        const env = hangarEnv();
+        const cookie = await loginCookie(app);
+        const headers = { 'Content-Type': 'application/json', Cookie: cookie };
+        const created = await app.fetch(new Request('http://hangar.test/admin/api/sources', {
+            method: 'POST', headers,
+            body: JSON.stringify({ name: 'Pending payload guard', kind: 'self', payload: fourNodes, refreshMinutes: 0 }),
+        }), env);
+        expect(created.status).toBe(201);
+        const sourceId = Number(((await created.json()) as { source: { id: number } }).source.id);
+        const oneNode = ssLink('only.example.com', 'ONLY');
+        const twoNodes = [ssLink('two1.example.com', 'TWO1'), ssLink('two2.example.com', 'TWO2')].join('\n');
+        const firstChange = await app.fetch(new Request(`http://hangar.test/admin/api/sources/${sourceId}`, {
+            method: 'PUT', headers, body: JSON.stringify({ version: 1, payload: oneNode }),
+        }), env);
+        expect(firstChange.status).toBe(200);
+        let changed = false;
+        const racingDb = interceptFirst(database, 'pending_snapshot_hash', async () => {
+            const res = await app.fetch(new Request(`http://hangar.test/admin/api/sources/${sourceId}`, {
+                method: 'PUT', headers, body: JSON.stringify({ version: 2, payload: twoNodes }),
+            }), env);
+            expect(res.status).toBe(200);
+            changed = true;
+        });
+        await expect(refreshSource(racingDb, new CryptoBox(TEST_ENV.ENCRYPTION_KEY!), sourceId)).rejects.toThrow();
+        expect(changed).toBe(true);
+        const row = await database.prepare('SELECT * FROM sources WHERE id = ?').bind(sourceId).first<Row>();
+        expect(Number(row?.content_version)).toBe(3);
+        expect(Number(row?.snapshot_content_version)).toBe(1);
+        expect(row?.status).toBe('idle');
+        expect(row?.pending_snapshot_hash).toBeNull();
+        expect(row?.pending_content_version).toBeNull();
+        expect(String(row?.nodes_json ?? '')).toContain('n1.example.com');
+        expect(row?.claim_id).toBeNull();
+    });
+
+    it('rejects accepting a pending snapshot that belongs to an older payload version', async () => {
+        await resetDb();
+        const database = db();
+        const app = createHangarApp();
+        const env = hangarEnv();
+        const cookie = await loginCookie(app);
+        const headers = { 'Content-Type': 'application/json', Cookie: cookie };
+        const created = await app.fetch(new Request('http://hangar.test/admin/api/sources', {
+            method: 'POST', headers,
+            body: JSON.stringify({ name: 'Accept payload guard', kind: 'self', payload: fourNodes, refreshMinutes: 0 }),
+        }), env);
+        expect(created.status).toBe(201);
+        const sourceId = Number(((await created.json()) as { source: { id: number } }).source.id);
+        const oneNode = ssLink('only.example.com', 'ONLY');
+        await app.fetch(new Request(`http://hangar.test/admin/api/sources/${sourceId}`, {
+            method: 'PUT', headers, body: JSON.stringify({ version: 1, payload: oneNode }),
+        }), env);
+        const pendingResult = await refreshSource(database, new CryptoBox(TEST_ENV.ENCRYPTION_KEY!), sourceId);
+        expect(pendingResult.status).toBe('pending_review');
+        let row = await database.prepare('SELECT * FROM sources WHERE id = ?').bind(sourceId).first<Row>();
+        const pendingHash = String(row?.pending_snapshot_hash ?? '');
+        expect(Number(row?.pending_content_version)).toBe(2);
+        const twoNodes = [ssLink('two1.example.com', 'TWO1'), ssLink('two2.example.com', 'TWO2')].join('\n');
+        const secondChange = await app.fetch(new Request(`http://hangar.test/admin/api/sources/${sourceId}`, {
+            method: 'PUT', headers, body: JSON.stringify({ version: 2, payload: twoNodes }),
+        }), env);
+        expect(secondChange.status).toBe(200);
+        row = await database.prepare('SELECT * FROM sources WHERE id = ?').bind(sourceId).first<Row>();
+        expect(Number(row?.content_version)).toBe(3);
+        const accept = await app.fetch(new Request(`http://hangar.test/admin/api/sources/${sourceId}/accept-pending`, {
+            method: 'POST', headers, body: JSON.stringify({ expectedOpsVersion: 1, expectedSnapshotHash: pendingHash }),
+        }), env);
+        expect(accept.status).toBe(409);
+        row = await database.prepare('SELECT * FROM sources WHERE id = ?').bind(sourceId).first<Row>();
+        expect(row?.status).toBe('pending_review');
+        expect(Number(row?.node_count)).toBe(4);
+    });
+
+    it('requires expectedOpsVersion on operator saves so missing versions cannot clear rules', async () => {
+        await resetDb();
+        const database = db();
+        const app = createHangarApp();
+        const env = hangarEnv();
+        const cookie = await loginCookie(app);
+        const headers = { 'Content-Type': 'application/json', Cookie: cookie };
+        const created = await app.fetch(new Request('http://hangar.test/admin/api/sources', {
+            method: 'POST', headers,
+            body: JSON.stringify({ name: 'Ops version required', kind: 'self', payload: SELF_TEXT, refreshMinutes: 0 }),
+        }), env);
+        expect(created.status).toBe(201);
+        const sourceId = Number(((await created.json()) as { source: { id: number } }).source.id);
+        const opsOne = [{ op: 'rename_template', template: 'KEEP-{name}' }];
+        const saved = await app.fetch(new Request(`http://hangar.test/admin/api/sources/${sourceId}/operators`, {
+            method: 'PUT', headers, body: JSON.stringify({ operators: opsOne, expectedOpsVersion: 1 }),
+        }), env);
+        expect(saved.status).toBe(200);
+        const stale = await app.fetch(new Request(`http://hangar.test/admin/api/sources/${sourceId}/operators`, {
+            method: 'PUT', headers, body: JSON.stringify({ operators: [], expectedOpsVersion: 1 }),
+        }), env);
+        expect(stale.status).toBe(409);
+        const missing = await app.fetch(new Request(`http://hangar.test/admin/api/sources/${sourceId}/operators`, {
+            method: 'PUT', headers, body: JSON.stringify({ operators: [] }),
+        }), env);
+        expect(missing.status).toBe(400);
+        const nullVersion = await app.fetch(new Request(`http://hangar.test/admin/api/sources/${sourceId}/operators`, {
+            method: 'PUT', headers, body: JSON.stringify({ operators: [], expectedOpsVersion: null }),
+        }), env);
+        expect(nullVersion.status).toBe(400);
+        const row = await database.prepare('SELECT * FROM sources WHERE id = ?').bind(sourceId).first<Row>();
+        expect(Number(row?.ops_version)).toBe(2);
+        expect(String(row?.ops_json ?? '')).toContain('KEEP-{name}');
+    });
+
+    it('applies the large-change pending gate when re-enabling a source recomputed from raw nodes', async () => {
+        await resetDb();
+        const database = db();
+        const app = createHangarApp();
+        const env = hangarEnv();
+        const cookie = await loginCookie(app);
+        const headers = { 'Content-Type': 'application/json', Cookie: cookie };
+        const payload = [ssLink('h1.example.com', 'HK-1'), ssLink('j1.example.com', 'JP-1'), ssLink('j2.example.com', 'JP-2'), ssLink('j3.example.com', 'JP-3')].join('\n');
+        const created = await app.fetch(new Request('http://hangar.test/admin/api/sources', {
+            method: 'POST', headers,
+            body: JSON.stringify({ name: 'Reenable gate', kind: 'self', payload, refreshMinutes: 0 }),
+        }), env);
+        expect(created.status).toBe(201);
+        const sourceId = Number(((await created.json()) as { source: { id: number } }).source.id);
+        const templateId = await defaultTemplateId(database);
+        const createdOut = await app.fetch(new Request('http://hangar.test/admin/api/outputs', {
+            method: 'POST', headers,
+            body: JSON.stringify({
+                name: 'Reenable gate output', format: 'clash', selection: { sources: [sourceId], mode: 'all' },
+                policyTemplateId: templateId, quotaMode: 'none', userinfoMode: 'none',
+            }),
+        }), env);
+        expect(createdOut.status).toBe(201);
+        const token = String(((await createdOut.json()) as { token: string }).token);
+        const firstOps = await app.fetch(new Request(`http://hangar.test/admin/api/sources/${sourceId}/operators`, {
+            method: 'PUT', headers, body: JSON.stringify({ operators: [{ op: 'filter_include', pattern: 'HK' }], expectedOpsVersion: 1 }),
+        }), env);
+        expect(firstOps.status).toBe(200);
+        expect(await firstOps.json()).toMatchObject({ opsVersion: 2, refreshStatus: 'pending_review' });
+        let row = await database.prepare('SELECT * FROM sources WHERE id = ?').bind(sourceId).first<Row>();
+        const pendingHash = String(row?.pending_snapshot_hash ?? '');
+        const discard = await app.fetch(new Request(`http://hangar.test/admin/api/sources/${sourceId}/discard-pending`, {
+            method: 'POST', headers, body: JSON.stringify({ expectedOpsVersion: 2, expectedSnapshotHash: pendingHash }),
+        }), env);
+        expect(discard.status).toBe(200);
+        row = await database.prepare('SELECT * FROM sources WHERE id = ?').bind(sourceId).first<Row>();
+        expect(row?.status).toBe('idle');
+        expect(Number(row?.node_count)).toBe(4);
+
+        const disable = await app.fetch(new Request(`http://hangar.test/admin/api/sources/${sourceId}`, {
+            method: 'PUT', headers, body: JSON.stringify({ version: 1, enabled: false }),
+        }), env);
+        expect(disable.status).toBe(200);
+        const enable = await app.fetch(new Request(`http://hangar.test/admin/api/sources/${sourceId}`, {
+            method: 'PUT', headers, body: JSON.stringify({ version: 2, enabled: true }),
+        }), env);
+        expect(enable.status).toBe(200);
+        expect(((await enable.json()) as { source: { status: string; node_count: number } }).source).toMatchObject({ status: 'pending_review', node_count: 4 });
+        row = await database.prepare('SELECT * FROM sources WHERE id = ?').bind(sourceId).first<Row>();
+        expect(JSON.parse(String(row?.pending_nodes_json ?? '[]')).length).toBe(1);
+        expect(Number(row?.snapshot_ops_version)).toBe(1);
+        const oldPull = await handleSubPull(database, token, {});
+        expect(oldPull.status).toBe(200);
+        expect(oldPull.body).toContain('JP-1');
+
+        const newHash = String(row?.pending_snapshot_hash ?? '');
+        const accept = await app.fetch(new Request(`http://hangar.test/admin/api/sources/${sourceId}/accept-pending`, {
+            method: 'POST', headers, body: JSON.stringify({ expectedOpsVersion: 2, expectedSnapshotHash: newHash }),
+        }), env);
+        expect(accept.status).toBe(200);
+        const newPull = await handleSubPull(database, token, {});
+        expect(newPull.status).toBe(200);
+        expect(newPull.body).toContain('HK-1');
+        expect(newPull.body).not.toContain('JP-1');
+    });
+
+    it('recomputes historical raw snapshots even when ops and snapshot versions were both 1', async () => {
+        await resetDb();
+        const database = db();
+        const app = createHangarApp();
+        const env = hangarEnv();
+        const cookie = await loginCookie(app);
+        const headers = { 'Content-Type': 'application/json', Cookie: cookie };
+        const rawNodes = await makeNodes('HK', 2);
+        const oldNodes = await makeNodes('JP', 1);
+        const sourceId = await insertSourceRow(database, { name: 'Legacy raw mismatch', nodes: oldNodes, enabled: 0 });
+        await database.prepare("UPDATE sources SET raw_nodes_json = ?, ops_json = '[]', snapshot_ops_version = 1, snapshot_content_version = 1 WHERE id = ?")
+            .bind(JSON.stringify(rawNodes), sourceId).run();
+        const enable = await app.fetch(new Request(`http://hangar.test/admin/api/sources/${sourceId}`, {
+            method: 'PUT', headers, body: JSON.stringify({ version: 1, enabled: true }),
+        }), env);
+        expect(enable.status).toBe(200);
+        const enableBody = await enable.json() as { source: { status: string } };
+        expect(enableBody.source.status).toBe('pending_review');
+        let row = await database.prepare('SELECT * FROM sources WHERE id = ?').bind(sourceId).first<Row>();
+        expect(JSON.parse(String(row?.pending_nodes_json ?? '[]')).length).toBe(2);
+        expect(JSON.parse(String(row?.nodes_json ?? '[]')).length).toBe(1);
+        const accept = await app.fetch(new Request(`http://hangar.test/admin/api/sources/${sourceId}/accept-pending`, {
+            method: 'POST', headers,
+            body: JSON.stringify({ expectedOpsVersion: 1, expectedSnapshotHash: String(row?.pending_snapshot_hash ?? '') }),
+        }), env);
+        expect(accept.status).toBe(200);
+        row = await database.prepare('SELECT * FROM sources WHERE id = ?').bind(sourceId).first<Row>();
+        expect(Number(row?.node_count)).toBe(2);
+    });
+
+    it('backfills legacy pin metadata from raw names, matches by rawName+proto and updates the candidate pool from selected sources', async () => {
+        await resetDb();
+        const database = db();
+        const app = createHangarApp();
+        const env = hangarEnv();
+        const cookie = await loginCookie(app);
+        const longName = 'HK-RAW-' + 'VERYLONGNAME'.repeat(5);
+        const rawNode = (await normalizeProxies([{
+            tag: longName, type: 'shadowsocks', server: 'old.example.com', server_port: 443, method: 'aes-128-gcm', password: 'pw1',
+        }]))[0]!;
+        const processedNode = { ...rawNode, name: 'VIP-RENAMED' };
+        const sourceId = await insertSourceRow(database, { name: 'Backfill meta source', nodes: [processedNode] });
+        await database.prepare("UPDATE sources SET raw_nodes_json = ?, ops_json = '[{\"op\":\"rename_template\",\"template\":\"VIP-{name}\"}]' WHERE id = ?")
+            .bind(JSON.stringify([rawNode]), sourceId).run();
+        const secondNode = (await normalizeProxies([{
+            tag: 'SECOND', type: 'shadowsocks', server: 'second.example.com', server_port: 443, method: 'aes-128-gcm', password: 'pw2',
+        }]))[0]!;
+        const secondSourceId = await insertSourceRow(database, { name: 'Unselected candidate source', nodes: [secondNode] });
+        const token = randomToken('hgr_');
+        const output = await createTestOutput(database, token, { sourceIds: [sourceId], mode: 'pins', pins: [rawNode.nodeKey] });
+        const firstDetail = await app.fetch(new Request(`http://hangar.test/admin/api/outputs/${Number(output.id)}`, { headers: { Cookie: cookie } }), env);
+        expect(firstDetail.status).toBe(200);
+        const outputRow = await database.prepare('SELECT selection_json FROM outputs WHERE id = ?').bind(output.id).first<{ selection_json: string }>();
+        const stored = JSON.parse(String(outputRow?.selection_json ?? '{}')) as { pinMeta?: Record<string, { name: string }> };
+        expect(stored.pinMeta?.[rawNode.nodeKey]?.name).toBe(longName);
+
+        const replacement = (await normalizeProxies([{
+            tag: longName, type: 'shadowsocks', server: 'new.example.com', server_port: 8443, method: 'aes-128-gcm', password: 'pw2',
+        }]))[0]!;
+        const replacementProcessed = { ...replacement, name: `${longName}-VIP` };
+        await database.prepare('UPDATE sources SET nodes_json = ?, raw_nodes_json = ?, node_count = 1, snapshot_hash = ? WHERE id = ?')
+            .bind(JSON.stringify([replacementProcessed]), JSON.stringify([replacement]), 'replacement', sourceId).run();
+        const detail = await app.fetch(new Request(`http://hangar.test/admin/api/outputs/${Number(output.id)}`, { headers: { Cookie: cookie } }), env);
+        const detailData = await detail.json() as { stalePins: Array<{ meta: { name: string } | null; suggestions: Array<{ name: string; reason: string }> }> };
+        expect(detailData.stalePins[0]!.meta?.name).toBe(longName);
+        expect(detailData.stalePins[0]!.suggestions[0]).toMatchObject({ name: `${longName}-VIP`, reason: 'name_proto' });
+        const edit = await app.fetch(new Request(`http://hangar.test/admin/outputs/${Number(output.id)}/edit`, { headers: { Cookie: cookie } }), env);
+        const html = await edit.text();
+        expect(html).toContain('class="rebind-item"');
+        expect(html).toContain('class="rebind-info"');
+        expect(html).toContain(`<strong>${longName}-VIP</strong>`);
+        expect(html).toContain('>改用</button>');
+        expect(html).toContain('.rebind-info{');
+        expect(html).toContain('overflow-wrap:anywhere');
+        expect(html).toContain('function syncPinPool()');
+        const secondLabel = html.match(new RegExp(`<label[^>]*class="pin-node"[^>]*data-source-id="${secondSourceId}"[^>]*>`))?.[0] ?? '';
+        expect(secondLabel).toContain('display:none');
+        const firstLabel = html.match(new RegExp(`<label[^>]*class="pin-node"[^>]*data-source-id="${sourceId}"[^>]*>`))?.[0] ?? '';
+        expect(firstLabel).not.toContain('display:none');
     });
 });

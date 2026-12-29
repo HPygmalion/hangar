@@ -9,7 +9,7 @@ import { renderFromNodesAndTemplate, parseClashGroups, previewGroupPlan } from '
 import {
     assessOutputCache, buildPinMeta, diagnoseOutput, filterNodesForSelection, loadNodesForSelection, parseOutputSelection,
     positiveSafeInteger, preflightOutput, selectionSourceIds, stalePinDetails,
-    type OutputDerivedStatus, type OutputDiagnosis, type OutputSelection, type TemplateSpec,
+    type OutputDerivedStatus, type OutputDiagnosis, type OutputPinMeta, type OutputSelection, type TemplateSpec,
 } from './delivery.js';
 import { safeFetchText } from './safeFetch.js';
 import { applyOperators, validateOperators } from './operators.js';
@@ -21,7 +21,7 @@ import {
     deleteSourceAndInvalidateOutputs, ensureSeedTemplates, getOutputById, getPrevCache, getSource, getTemplate, listOutputs, listPulls, listSources, listTemplates,
     nowSeconds, reserveLoginAttempt, resetLoginFailures,
     saveSourceOperatorsAndClaim, templateReferenceCount, updateSource, updateTemplate, type Row,
-    updateOutputCas, updateSourceAndInvalidateOutputs,
+    updateOutputCas, updateOutputColumns, updateSourceAndInvalidateOutputs,
 } from './store.js';
 import { CLIENT_SCRIPT, CountryBadge, HangarLogo, Shell } from './ui.js';
 import type { D1DatabaseLike, HangarEnv, HangarSourceOperator, NormalizedNode, OutputFormat } from './types.js';
@@ -114,6 +114,77 @@ function canonicalSelectionKey(selection: OutputSelection): string {
         payload.excludeKeyword = selection.excludeKeyword ?? '';
     }
     return JSON.stringify(payload);
+}
+
+async function loadRawNodesForSources(db: D1DatabaseLike, sourceIds: number[]): Promise<NormalizedNode[]> {
+    const nodes: NormalizedNode[] = [];
+    for (const sourceId of new Set(sourceIds)) {
+        const source = await getSource(db, sourceId, true);
+        if (!source?.raw_nodes_json) continue;
+        try {
+            const parsed = JSON.parse(String(source.raw_nodes_json)) as NormalizedNode[];
+            if (Array.isArray(parsed)) nodes.push(...parsed);
+        } catch { /* ignore broken legacy raw snapshot */ }
+    }
+    return nodes;
+}
+
+async function loadRawNameMapForSources(db: D1DatabaseLike, sourceIds: number[]): Promise<Map<string, string>> {
+    const rawNames = new Map<string, string>();
+    for (const sourceId of new Set(sourceIds)) {
+        const source = await getSource(db, sourceId, true);
+        if (!source?.raw_nodes_json) continue;
+        try {
+            const parsed = JSON.parse(String(source.raw_nodes_json)) as NormalizedNode[];
+            if (!Array.isArray(parsed)) continue;
+            for (const node of parsed) if (node?.nodeKey && !rawNames.has(node.nodeKey)) rawNames.set(node.nodeKey, node.name);
+        } catch { /* ignore broken legacy raw snapshot */ }
+    }
+    return rawNames;
+}
+
+function pinMetaFromNode(node: NormalizedNode): OutputPinMeta {
+    return {
+        name: node.name,
+        country: node.country,
+        proto: String(node.proxy.type ?? ''),
+        matchIndex: node.matchIndex,
+    };
+}
+
+async function recoverOutputPinMeta(db: D1DatabaseLike, output: Row): Promise<OutputSelection> {
+    const selection = parseOutputSelection(output.selection_json);
+    if (selection.mode !== 'pins' || !Array.isArray(selection.pins) || selection.pins.length === 0) return selection;
+    const existing = selection.pinMeta ?? {};
+    const missing = selection.pins.filter(pin => !existing[pin]);
+    if (missing.length === 0) return selection;
+    const rawByKey = new Map<string, OutputPinMeta>();
+    const processedByKey = new Map<string, OutputPinMeta>();
+    for (const source of await listSources(db)) {
+        const full = await getSource(db, Number(source.id), true);
+        if (!full) continue;
+        for (const [column, target] of [['raw_nodes_json', rawByKey], ['nodes_json', processedByKey]] as const) {
+            if (!full[column]) continue;
+            try {
+                const nodes = JSON.parse(String(full[column])) as NormalizedNode[];
+                if (!Array.isArray(nodes)) continue;
+                for (const node of nodes) {
+                    if (node?.nodeKey && !target.has(node.nodeKey)) target.set(node.nodeKey, pinMetaFromNode(node));
+                }
+            } catch { /* ignore */ }
+        }
+    }
+    const recovered: Record<string, OutputPinMeta> = {};
+    for (const pin of missing) {
+        const meta = rawByKey.get(pin) ?? processedByKey.get(pin);
+        if (meta) recovered[pin] = meta;
+    }
+    if (Object.keys(recovered).length === 0) return selection;
+    const merged: OutputSelection = { ...selection, pinMeta: { ...existing, ...recovered } };
+    try {
+        await updateOutputColumns(db, Number(output.id), { selection_json: JSON.stringify(merged) });
+    } catch { /* still expose recovered metadata in this response */ }
+    return merged;
 }
 
 export type { OutputDerivedStatus } from './delivery.js';
@@ -308,19 +379,29 @@ export function createHangarApp(deps: { fetchText?: typeof safeFetchText } = {})
         const db = (c.env as HangarEnv).DB!;
         const output = await getOutputById(db, Number(c.req.param('id')));
         if (!output) return c.html(<Shell title="出口不存在" active="outputs"><h1>出口不存在</h1><p><a href="/admin/outputs">返回订阅出口</a></p></Shell>, 404);
+        const recoveredSelection = await recoverOutputPinMeta(db, output);
+        output.selection_json = JSON.stringify(recoveredSelection);
         const sources = await listSources(db);
         const templates = await listTemplates(db);
-        const allNodes: Array<{ sourceId: number; sourceName: string; name: string; country: string; nodeKey: string; proto: string }> = [];
+        const allNodes: Array<{ sourceId: number; sourceName: string; name: string; country: string; nodeKey: string; proto: string; matchIndex: string }> = [];
+        const enabledRebindNodes: Array<NormalizedNode & { rawName?: string }> = [];
         for (const source of sources) {
             if (Number(source.enabled) !== 1) continue;
             const full = await getSource(db, Number(source.id), true);
             const nodes = full?.nodes_json ? JSON.parse(String(full.nodes_json)) as NormalizedNode[] : [];
-            for (const node of nodes) allNodes.push({ sourceId: Number(source.id), sourceName: String(source.name), name: node.name, country: node.country, nodeKey: node.nodeKey, proto: String(node.proxy.type ?? '') });
+            const rawNames = new Map<string, string>();
+            if (full?.raw_nodes_json) {
+                try {
+                    const rawNodes = JSON.parse(String(full.raw_nodes_json)) as NormalizedNode[];
+                    if (Array.isArray(rawNodes)) for (const node of rawNodes) if (node?.nodeKey) rawNames.set(node.nodeKey, node.name);
+                } catch { /* ignore broken raw snapshot */ }
+            }
+            for (const node of nodes) {
+                allNodes.push({ sourceId: Number(source.id), sourceName: String(source.name), name: node.name, country: node.country, nodeKey: node.nodeKey, proto: String(node.proxy.type ?? ''), matchIndex: node.matchIndex });
+                enabledRebindNodes.push(rawNames.has(node.nodeKey) ? { ...node, rawName: rawNames.get(node.nodeKey) } : node);
+            }
         }
-        const outputSelection = parseOutputSelection(output.selection_json);
-        const rebindNodes = outputSelection.mode === 'pins'
-            ? await loadNodesForSelection(db, { sources: selectionSourceIds(outputSelection), mode: 'all' })
-            : [];
+        const rebindNodes = recoveredSelection.mode === 'pins' ? enabledRebindNodes : [];
         return c.html(renderOutputEditPage(output, sources, templates, allNodes, rebindNodes));
     });
 
@@ -489,16 +570,15 @@ export function createHangarApp(deps: { fetchText?: typeof safeFetchText } = {})
         }
         if (body.payload !== undefined && String(body.payload).trim()) {
             fields.payload_enc = await cryptoBox(c.env as HangarEnv).encrypt(String(body.payload).trim(), `source:${id}:${String(existing.kind)}`);
+            fields.content_version = Number(existing.content_version ?? 1) + 1;
         }
         const enabling = Number(existing.enabled) !== 1 && body.enabled === true;
         let expectedOpsGuard: number | undefined;
         if (enabling && existing.status !== 'pending_review') {
-            const opsJson = String(existing.ops_json ?? '[]').trim();
-            const hasOps = opsJson !== '' && opsJson !== '[]';
             const opsVersion = Number(existing.ops_version ?? 1);
             const snapshotVersion = Number(existing.snapshot_ops_version ?? opsVersion);
             const opsMismatch = snapshotVersion !== opsVersion;
-            if (existing.raw_nodes_json && (opsMismatch || hasOps)) {
+            if (existing.raw_nodes_json) {
                 const rebuilt = await rebuildSnapshotFieldsFromRaw(existing);
                 if ('message' in rebuilt) return jsonError(c, 409, rebuilt.message);
                 Object.assign(fields, rebuilt.fields);
@@ -537,6 +617,10 @@ export function createHangarApp(deps: { fetchText?: typeof safeFetchText } = {})
         const id = Number(c.req.param('id'));
         const body = await readJson<{ operators?: HangarSourceOperator[]; expectedOpsVersion?: number }>(c).catch(() => null);
         if (!body || !Array.isArray(body.operators)) return jsonError(c, 400, 'operators array is required');
+        const expectedOpsVersion = Number(body.expectedOpsVersion);
+        if (body.expectedOpsVersion === undefined || body.expectedOpsVersion === null || !Number.isInteger(expectedOpsVersion) || expectedOpsVersion < 1) {
+            return jsonError(c, 400, 'expectedOpsVersion is required');
+        }
         let operators: HangarSourceOperator[];
         try { operators = validateOperators(body.operators); } catch (error) {
             return jsonError(c, 400, error instanceof Error ? error.message : 'Invalid operators');
@@ -544,8 +628,6 @@ export function createHangarApp(deps: { fetchText?: typeof safeFetchText } = {})
         const source = await getSource(db, id, true);
         if (!source) return jsonError(c, 404, 'Source not found');
         if (source.status === 'pending_review') return jsonError(c, 409, '该源有待确认快照，请先接受或丢弃再修改处理规则');
-        const expectedOpsVersion = body.expectedOpsVersion === undefined ? Number(source.ops_version ?? 1) : Number(body.expectedOpsVersion);
-        if (!Number.isInteger(expectedOpsVersion) || expectedOpsVersion < 1) return jsonError(c, 400, 'expectedOpsVersion must be a positive integer');
         if (expectedOpsVersion !== Number(source.ops_version ?? 0)) {
             return jsonError(c, 409, 'Operators changed elsewhere, reload before saving');
         }
@@ -748,7 +830,8 @@ export function createHangarApp(deps: { fetchText?: typeof safeFetchText } = {})
         const tokenHash = await sha256Hex(token);
         let storedSelection: OutputSelection = { ...selection };
         if (storedSelection.mode === 'pins') {
-            storedSelection.pinMeta = buildPinMeta(Array.isArray(storedSelection.pins) ? storedSelection.pins : [], selectedNodes);
+            const rawNodes = await loadRawNodesForSources(db, selectedSourceIds);
+            storedSelection.pinMeta = buildPinMeta(Array.isArray(storedSelection.pins) ? storedSelection.pins : [], selectedNodes, undefined, rawNodes);
         } else {
             delete storedSelection.pinMeta;
         }
@@ -767,6 +850,8 @@ export function createHangarApp(deps: { fetchText?: typeof safeFetchText } = {})
         const db = (c.env as HangarEnv).DB!;
         const output = await getOutputById(db, Number(c.req.param('id')));
         if (!output) return jsonError(c, 404, 'Output not found');
+        const recoveredSelection = await recoverOutputPinMeta(db, output);
+        output.selection_json = JSON.stringify(recoveredSelection);
         const { token_hash, prev_token_hash, rendered_cache, ...safe } = output as Row & { token_hash?: string; prev_token_hash?: string; rendered_cache?: string };
         void token_hash; void prev_token_hash; void rendered_cache;
         let stalePins: Array<Record<string, unknown>> = [];
@@ -774,7 +859,9 @@ export function createHangarApp(deps: { fetchText?: typeof safeFetchText } = {})
             const selection = parseOutputSelection(output.selection_json);
             if (selection.mode === 'pins' && Array.isArray(selection.pins)) {
                 const nodes = await loadNodesForSelection(db, { sources: selection.sources ?? [], mode: 'all' });
-                stalePins = stalePinDetails(selection, nodes) as unknown as Array<Record<string, unknown>>;
+                const rawNames = await loadRawNameMapForSources(db, selectionSourceIds(selection));
+                const candidates = nodes.map(node => rawNames.has(node.nodeKey) ? { ...node, rawName: rawNames.get(node.nodeKey) } : node);
+                stalePins = stalePinDetails(selection, candidates) as unknown as Array<Record<string, unknown>>;
             }
         } catch { stalePins = []; }
         return c.json({ output: safe, stalePins });
@@ -871,10 +958,12 @@ export function createHangarApp(deps: { fetchText?: typeof safeFetchText } = {})
         if (body.selection !== undefined) {
             persistedSelection = { ...nextSelection };
             if (persistedSelection.mode === 'pins') {
+                const rawNodes = await loadRawNodesForSources(db, nextSourceIds);
                 persistedSelection.pinMeta = buildPinMeta(
                     Array.isArray(persistedSelection.pins) ? persistedSelection.pins : [],
                     nextSelectedNodes,
-                    existingSelection.pinMeta
+                    existingSelection.pinMeta,
+                    rawNodes
                 );
             } else {
                 delete persistedSelection.pinMeta;
@@ -1439,7 +1528,7 @@ function renderSourceDetailPage(source: Row) {
             <script dangerouslySetInnerHTML={{ __html: CLIENT_SCRIPT + `
 const id=${Number(source.id)};
 document.querySelectorAll('.seg-tab').forEach(b=>b.onclick=()=>{document.querySelectorAll('.seg-tab').forEach(x=>x.classList.toggle('on',x===b));document.querySelectorAll('.seg-panel').forEach(p=>p.classList.toggle('on',p.dataset.tab===b.dataset.tab))});
-async function saveConn(){const m=document.getElementById('connMsg');try{const j=await api('/admin/api/sources/'+id,{method:'PUT',body:JSON.stringify({version:Number(document.getElementById('srcVersion').value||1),name:document.getElementById('editName').value,refreshMinutes:Number(document.getElementById('editRefresh').value||0),enabled:document.getElementById('editEnabled').value==='1'})});document.getElementById('srcVersion').value=String(j.source.version);m.innerHTML='<span class=ok>已保存</span>'}catch(e){m.innerHTML='<span class=err>'+esc(e.message)+'</span>'}}
+async function saveConn(){const m=document.getElementById('connMsg');try{const j=await api('/admin/api/sources/'+id,{method:'PUT',body:JSON.stringify({version:Number(document.getElementById('srcVersion').value||1),name:document.getElementById('editName').value,refreshMinutes:Number(document.getElementById('editRefresh').value||0),enabled:document.getElementById('editEnabled').value==='1'})});document.getElementById('srcVersion').value=String(j.source.version);if(j.source.status==='pending_review'){m.innerHTML='<span class=warn>已保存；算子重算差异过大，待确认快照</span>';setTimeout(()=>location.reload(),1000)}else m.innerHTML='<span class=ok>已保存</span>'}catch(e){m.innerHTML='<span class=err>'+esc(e.message)+'</span>'}}
 document.getElementById('saveConnBtn').onclick=saveConn;
 document.getElementById('refreshBtn').onclick=async()=>{try{const j=await api('/admin/api/sources/'+id+'/refresh',{method:'POST',body:'{}'});location.reload()}catch(e){alert(e.message)}};
 const opLabels={filter_exclude:'排除节点',filter_include:'只保留匹配',regex_replace:'替换名称',rename_template:'模板改名',region_badge:'添加地区标识',remove_flag:'去除国旗',sort:'排序',dedupe:'去重'};
@@ -1752,12 +1841,13 @@ document.getElementById('copyUrlBtn').onclick=async()=>{try{await navigator.clip
     );
 }
 
-function renderOutputEditPage(output: Row, sources: Row[], templates: Row[], allNodes: Array<{ sourceId: number; sourceName: string; name: string; country: string; nodeKey: string; proto: string }>, rebindNodes: NormalizedNode[] = []) {
+function renderOutputEditPage(output: Row, sources: Row[], templates: Row[], allNodes: Array<{ sourceId: number; sourceName: string; name: string; country: string; nodeKey: string; proto: string; matchIndex?: string }>, rebindNodes: Array<NormalizedNode & { rawName?: string }> = []) {
     const selection = parseOutputSelection(output.selection_json);
     const selectedSources = new Set((selection.sources ?? []).map(Number));
     const pins = new Set(selection.pins ?? []);
     const mode = selection.mode ?? 'all';
     const stalePinList = stalePinDetails(selection, rebindNodes);
+    const nodeSourceIds = new Map(allNodes.map(node => [node.nodeKey, node.sourceId]));
     const initialGiB = output.quota_limit_bytes ? String(Number(output.quota_limit_bytes) / 1073741824) : '';
     const gib = output.quota_limit_bytes ? initialGiB : '50';
     return (
@@ -1793,7 +1883,7 @@ function renderOutputEditPage(output: Row, sources: Row[], templates: Row[], all
                     <label style="color:var(--ink)"><input type="radio" name="selMode" value="pins" checked={mode === 'pins'} style="width:auto" /> 手动选择</label>
                     <div>
                         {allNodes.map(node => (
-                            <label style="color:var(--ink);display:block" data-source-id={String(node.sourceId)}>
+                            <label class="pin-node" style={`color:var(--ink);display:${selectedSources.has(node.sourceId) ? 'block' : 'none'}`} data-source-id={String(node.sourceId)}>
                                 <input type="checkbox" class="pin-check" value={node.nodeKey} checked={pins.has(node.nodeKey)} style="width:auto" />{' '}
                                 <span class="badge">{node.country}</span> {node.name} <span class="sub">{node.proto} · {node.sourceName}</span>
                             </label>
@@ -1809,11 +1899,21 @@ function renderOutputEditPage(output: Row, sources: Row[], templates: Row[], all
                                     <label style="color:var(--ink);display:block">
                                         <input type="checkbox" class="pin-check-stale" value={detail.pin} checked style="width:auto" />{' '}
                                         <span class="warn">已失效</span>{' '}
-                                        {detail.meta ? <span>{detail.meta.name} <span class="sub">· {detail.meta.proto} · {detail.meta.country}</span></span> : <span class="mono">{detail.pin.slice(0, 12)}…</span>}
+                                        {detail.meta ? <span class="pin-stale-meta">{detail.meta.name} <span class="sub">· {detail.meta.proto} · {detail.meta.country}</span></span> : <span class="mono">{detail.pin.slice(0, 12)}…</span>}
                                     </label>
                                     {detail.suggestions.length > 0 && (
-                                        <div class="sub" style="margin:2px 0 0 24px">建议重绑（人工确认，保存后生效）：
-                                            {detail.suggestions.map(s => <button type="button" class="btn small ghost pin-rebind" data-stale={detail.pin} data-target={s.nodeKey} style="margin:4px 6px 0 0">改用 {s.name} · {s.proto}{s.reason === 'match_index' ? '（同协议/服务器/端口）' : '（同名同协议）'}</button>)}
+                                        <div class="rebind-list">
+                                            <div class="rebind-title">建议重绑（人工确认，保存后生效）：</div>
+                                            {detail.suggestions.map(s => {
+                                                const targetSourceId = nodeSourceIds.get(s.nodeKey);
+                                                const targetVisible = targetSourceId !== undefined && selectedSources.has(targetSourceId);
+                                                return (
+                                                    <div class="rebind-item" data-source-id={targetSourceId === undefined ? '' : String(targetSourceId)} style={targetVisible ? undefined : 'display:none'}>
+                                                        <span class="rebind-info">候选：<strong>{s.name}</strong> · {s.proto}{s.reason === 'match_index' ? '（同协议/服务器/端口）' : '（同名同协议）'}</span>
+                                                        <button type="button" class="btn small ghost pin-rebind" data-stale={detail.pin} data-target={s.nodeKey}>改用</button>
+                                                    </div>
+                                                );
+                                            })}
                                         </div>
                                     )}
                                     {detail.meta && detail.suggestions.length === 0 && <p class="sub" style="margin:2px 0 0 24px">未找到匹配的现有节点，可手动勾选上方节点。</p>}
@@ -1861,9 +1961,10 @@ const airportEnabledIds=new Set(${JSON.stringify(sources.filter(s => s.kind === 
 const initialQuotaMode=${JSON.stringify(String(output.quota_mode))};const initialQuotaGiB=${JSON.stringify(initialGiB)};
 document.querySelectorAll('[data-edit-tab]').forEach(b=>b.onclick=()=>{document.querySelectorAll('[data-edit-tab]').forEach(x=>x.classList.toggle('on',x===b));document.querySelectorAll('[data-edit-panel]').forEach(p=>p.classList.toggle('on',p.dataset.editPanel===b.dataset.editTab))});
 function syncUserinfo(resetMode){const selected=new Set([...document.querySelectorAll('.src-check:checked')].map(x=>x.value));const sel=document.getElementById('userinfoSource');const current=sel.value;let valid=false;[...sel.options].forEach(o=>{if(!o.value)return;const keep=selected.has(o.value)&&airportEnabledIds.has(Number(o.value));o.hidden=!keep;o.disabled=!keep;if(keep&&o.value===current)valid=true});if(current&&!valid){sel.value='';if(resetMode)document.getElementById('userinfoMode').value='none'}}
-document.querySelectorAll('.src-check').forEach(x=>x.onchange=()=>{if(!x.checked){document.querySelectorAll('.pin-check').forEach(p=>{const label=p.closest('label');if(label&&label.dataset.sourceId===x.value)p.checked=false})}syncUserinfo(true)});
+function syncPinPool(){const selected=new Set([...document.querySelectorAll('.src-check:checked')].map(x=>x.value));document.querySelectorAll('.pin-node').forEach(l=>{const on=selected.has(l.dataset.sourceId);l.style.display=on?'block':'none';if(!on){const cb=l.querySelector('.pin-check');if(cb)cb.checked=false}});document.querySelectorAll('.rebind-item').forEach(i=>{i.style.display=(i.dataset.sourceId&&selected.has(i.dataset.sourceId))?'flex':'none'})}
+document.querySelectorAll('.src-check').forEach(x=>x.onchange=()=>{if(!x.checked){document.querySelectorAll('.pin-check').forEach(p=>{const label=p.closest('label');if(label&&label.dataset.sourceId===x.value)p.checked=false})}syncPinPool();syncUserinfo(true)});
 document.getElementById('userinfoMode').onchange=()=>syncUserinfo(false);
-syncUserinfo(false);
+syncPinPool();syncUserinfo(false);
 let dirty=false;document.querySelectorAll('input,select,textarea').forEach(el=>el.addEventListener('input',()=>{dirty=true}));document.querySelectorAll('input,select,textarea').forEach(el=>el.addEventListener('change',()=>{dirty=true}));
 window.addEventListener('beforeunload',e=>{if(dirty){e.preventDefault();e.returnValue=''}});
 document.getElementById('saveOutBtn').onclick=async()=>{const m=document.getElementById('editMsg');try{

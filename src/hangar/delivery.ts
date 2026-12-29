@@ -79,12 +79,15 @@ export function filterNodesForSelection<T extends Pick<NormalizedNode, 'name' | 
 export function buildPinMeta(
     pins: string[],
     nodes: NormalizedNode[],
-    existing?: Record<string, OutputPinMeta>
+    existing?: Record<string, OutputPinMeta>,
+    rawNodes: NormalizedNode[] = []
 ): Record<string, OutputPinMeta> {
     const byKey = new Map(nodes.map(node => [node.nodeKey, node]));
+    const rawByKey = new Map(rawNodes.map(node => [node.nodeKey, node]));
     const result: Record<string, OutputPinMeta> = {};
     for (const pin of [...new Set(pins)]) {
-        const node = byKey.get(pin);
+        const rawNode = rawByKey.get(pin);
+        const node = rawNode ?? byKey.get(pin);
         if (node) {
             result[pin] = {
                 name: node.name,
@@ -99,7 +102,7 @@ export function buildPinMeta(
     return result;
 }
 
-export function stalePinDetails(selection: OutputSelection, currentNodes: NormalizedNode[]): StalePinDetail[] {
+export function stalePinDetails(selection: OutputSelection, currentNodes: Array<NormalizedNode & { rawName?: string }>): StalePinDetail[] {
     if (selection.mode !== 'pins' || !Array.isArray(selection.pins)) return [];
     const currentKeys = new Set(currentNodes.map(node => node.nodeKey));
     const activeValid = new Set(selection.pins.filter(pin => currentKeys.has(pin)));
@@ -112,7 +115,8 @@ export function stalePinDetails(selection: OutputSelection, currentNodes: Normal
                 if (activeValid.has(node.nodeKey)) continue;
                 const proto = String(node.proxy.type ?? '');
                 const byMatchIndex = Boolean(meta.matchIndex && node.matchIndex === meta.matchIndex);
-                const byNameProto = Boolean(meta.name && node.name === meta.name && (!meta.proto || proto === meta.proto));
+                const byNameProto = Boolean(meta.name && (!meta.proto || proto === meta.proto)
+                    && (node.name === meta.name || node.rawName === meta.name));
                 if (!byMatchIndex && !byNameProto) continue;
                 suggestions.push({
                     nodeKey: node.nodeKey,

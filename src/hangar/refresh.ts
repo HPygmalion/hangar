@@ -84,7 +84,7 @@ export interface RefreshResult {
     diff?: ReturnType<typeof diffSummary>;
 }
 
-export async function rebuildSnapshotFieldsFromRaw(source: Row): Promise<{ ok: true; fields: Record<string, unknown> } | { ok: false; message: string }> {
+export async function rebuildSnapshotFieldsFromRaw(source: Row): Promise<{ ok: true; pending: boolean; fields: Record<string, unknown> } | { ok: false; message: string }> {
     if (!source.raw_nodes_json) return { ok: false, message: '该源缺少原始节点快照，无法应用新算子，请先刷新源' };
     let rawNodes: NormalizedNode[];
     try {
@@ -117,8 +117,43 @@ export async function rebuildSnapshotFieldsFromRaw(source: Row): Promise<{ ok: t
     }
     const opsVersion = Number(source.ops_version ?? 1);
     const snapshotHash = await sha256Hex(`${nodesJson}|${opsVersion}`);
+    const oldNodes: NormalizedNode[] = source.nodes_json ? JSON.parse(String(source.nodes_json)) as NormalizedNode[] : [];
+    if (oldNodes.length > 0) {
+        const diff = diffSummary(oldNodes.map(n => n.nodeKey), processed.map(n => n.nodeKey));
+        if (diff.droppedRatio > 0.5 || diff.changedRatio > 0.5) {
+            const diffSummaryJson = JSON.stringify({
+                oldCount: oldNodes.length,
+                newCount: processed.length,
+                dropped: diff.dropped,
+                added: diff.added,
+                droppedRatio: diff.droppedRatio,
+                changedRatio: diff.changedRatio,
+            });
+            const pendingRowBytes = textBytes(source.raw_nodes_json) + textBytes(source.nodes_json)
+                + rawBytes + processedBytes + metadataBytes + textBytes(diffSummaryJson);
+            if (pendingRowBytes > HANGAR_LIMITS.maxSourceRowBytes) {
+                return { ok: false, message: 'Pending source row would exceed the size limit' };
+            }
+            const snapshotContentVersion = Number(source.snapshot_content_version ?? source.content_version ?? 1);
+            return {
+                ok: true,
+                pending: true,
+                fields: {
+                    status: 'pending_review',
+                    last_status: 'pending_review',
+                    pending_ops_version: opsVersion,
+                    pending_content_version: snapshotContentVersion,
+                    pending_raw_nodes_json: String(source.raw_nodes_json),
+                    pending_nodes_json: nodesJson,
+                    pending_snapshot_hash: snapshotHash,
+                    pending_diff_summary: diffSummaryJson,
+                },
+            };
+        }
+    }
     return {
         ok: true,
+        pending: false,
         fields: {
             nodes_json: nodesJson,
             node_count: processed.length,
@@ -162,6 +197,7 @@ export async function refreshSource(
     try {
         const source = await getSource(db, sourceId, true);
         if (!source?.payload_enc) return await fail('parse_error', 'Source has no payload');
+        const contentVersion = Number(source.content_version ?? 1);
         const kind = String(source.kind);
         const payload = await cryptoBox.decrypt(String(source.payload_enc), `source:${sourceId}:${kind}`);
         let text = payload;
@@ -231,14 +267,15 @@ export async function refreshSource(
                     last_error: null,
                     last_fetch_at: now,
                     pending_ops_version: opsVersion,
+                    pending_content_version: contentVersion,
                     pending_raw_nodes_json: rawNodesJson,
                     pending_nodes_json: nodesJson,
                     pending_snapshot_hash: snapshotHash,
                     pending_diff_summary: diffSummaryJson,
-                }, claimId, { refreshDueBase: now });
+                }, claimId, { refreshDueBase: now, expectedContentVersion: contentVersion });
                 if (!wrotePending) {
                     await releaseClaim(db, sourceId, claimId);
-                    throw new ConflictError('Refresh claim lost before pending snapshot was saved');
+                    throw new ConflictError('Refresh claim lost or source content changed before pending snapshot was saved');
                 }
                 await releaseClaim(db, sourceId, claimId);
                 return { status: 'pending_review', sourceId, nodeCount: Number(source.node_count ?? oldNodes.length), snapshotHash, diff };
@@ -259,18 +296,20 @@ export async function refreshSource(
             node_count: processed.length,
             snapshot_hash: snapshotHash,
             snapshot_ops_version: opsVersion,
+            snapshot_content_version: contentVersion,
             pending_ops_version: null,
+            pending_content_version: null,
             pending_raw_nodes_json: null,
             pending_nodes_json: null,
             pending_snapshot_hash: null,
             pending_diff_summary: null,
         };
         const wroteSnapshot = snapshotChanged
-            ? await updateSourceWithClaimAndInvalidateOutputs(db, sourceId, snapshotFields, claimId, { refreshDueBase: now })
-            : await updateSource(db, sourceId, snapshotFields, claimId, { refreshDueBase: now });
+            ? await updateSourceWithClaimAndInvalidateOutputs(db, sourceId, snapshotFields, claimId, { refreshDueBase: now, expectedContentVersion: contentVersion })
+            : await updateSource(db, sourceId, snapshotFields, claimId, { refreshDueBase: now, expectedContentVersion: contentVersion });
         if (!wroteSnapshot) {
             await releaseClaim(db, sourceId, claimId);
-            throw new ConflictError('Refresh claim lost before snapshot was saved');
+            throw new ConflictError('Refresh claim lost or source content changed before snapshot was saved');
         }
         await releaseClaim(db, sourceId, claimId);
         return { status: 'ok', sourceId, nodeCount: processed.length, snapshotHash };
@@ -291,9 +330,11 @@ export async function acceptPendingSource(db: D1DatabaseLike, sourceId: number, 
            node_count = json_array_length(pending_nodes_json),
            snapshot_hash = pending_snapshot_hash,
            snapshot_ops_version = ?,
-           status = 'idle', pending_ops_version = NULL, pending_raw_nodes_json = NULL, pending_nodes_json = NULL,
+           snapshot_content_version = pending_content_version,
+           status = 'idle', pending_ops_version = NULL, pending_content_version = NULL, pending_raw_nodes_json = NULL, pending_nodes_json = NULL,
            pending_snapshot_hash = NULL, pending_diff_summary = NULL, mutation_token = ?, updated_at = ?
-         WHERE id = ? AND status = 'pending_review' AND ops_version = ? AND pending_ops_version = ? AND pending_snapshot_hash = ?
+         WHERE id = ? AND status = 'pending_review' AND ops_version = ? AND pending_ops_version = ?
+           AND pending_snapshot_hash = ? AND pending_content_version = content_version
          RETURNING id`
     ).bind(expectedOpsVersion, token, now, sourceId, expectedOpsVersion, expectedOpsVersion, expectedSnapshotHash)];
     statements.push(...outputInvalidationStatementsForSource(db, sourceId, {
@@ -306,7 +347,7 @@ export async function acceptPendingSource(db: D1DatabaseLike, sourceId: number, 
 export async function discardPendingSource(db: D1DatabaseLike, sourceId: number, expectedOpsVersion: number, expectedSnapshotHash: string): Promise<boolean> {
     const now = nowSeconds();
     const row = await db.prepare(
-        `UPDATE sources SET status = 'idle', pending_ops_version = NULL, pending_raw_nodes_json = NULL,
+        `UPDATE sources SET status = 'idle', pending_ops_version = NULL, pending_content_version = NULL, pending_raw_nodes_json = NULL,
            pending_nodes_json = NULL, pending_snapshot_hash = NULL, pending_diff_summary = NULL,
            mutation_token = ?, updated_at = ?
          WHERE id = ? AND status = 'pending_review' AND ops_version = ? AND pending_ops_version = ? AND pending_snapshot_hash = ?
