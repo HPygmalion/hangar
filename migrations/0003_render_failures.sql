@@ -1,0 +1,1 @@
+ALTER TABLE outputs ADD COLUMN render_failures INTEGER NOT NULL DEFAULT 0;

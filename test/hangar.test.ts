@@ -89,6 +89,17 @@ async function defaultTemplateId(database: D1DatabaseLike): Promise<number> {
     return Number(row.id);
 }
 
+function shanghaiDateOffsetHour(dayOffset: number, hour: number): number {
+    const formatter = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit' });
+    const values: Record<string, string> = {};
+    for (const part of formatter.formatToParts(new Date())) {
+        if (part.type !== 'literal') values[part.type] = part.value;
+    }
+    return Math.floor(Date.UTC(
+        Number(values.year), Number(values.month) - 1, Number(values.day) + dayOffset, hour - 8, 10, 0
+    ) / 1000);
+}
+
 async function createTestOutput(database: D1DatabaseLike, token: string, input: {
     sourceIds: number[];
     mode?: string;
@@ -97,6 +108,7 @@ async function createTestOutput(database: D1DatabaseLike, token: string, input: 
     policyTemplateId?: number | null;
     quotaMode?: string;
     quotaLimit?: number | null;
+    quotaLimitBytes?: number | null;
     userinfoMode?: string;
     userinfoSourceId?: number | null;
 }): Promise<Row> {
@@ -111,7 +123,7 @@ async function createTestOutput(database: D1DatabaseLike, token: string, input: 
         quotaMode: input.quotaMode ?? 'none',
         quotaPeriod: 'monthly',
         quotaLimit: input.quotaLimit ?? null,
-        quotaLimitBytes: null,
+        quotaLimitBytes: input.quotaLimitBytes ?? null,
         userinfoMode: input.userinfoMode ?? 'none',
         userinfoSourceId: input.userinfoSourceId ?? null,
     });
@@ -340,7 +352,7 @@ describe('Hangar app + D1 gateway', () => {
                 }),
             }), env);
             expect(res.status).toBe(201);
-            return res.json() as Promise<{ token: string; url: string; output: { id: number } }>;
+            return res.json() as Promise<{ token: string; url: string; output: { id: number; version: number } }>;
         };
 
         const clashOut = await createOut('clash');
@@ -372,7 +384,9 @@ describe('Hangar app + D1 gateway', () => {
         expect(third.status).toBe(403);
 
         // rotation: old token returns 410 within grace window
-        const regenRes = await app.fetch(new Request(`http://hangar.test/admin/api/outputs/${clashOut.output.id}/regenerate-token`, { method: 'POST', headers, body: '{}' }), env);
+        const regenRes = await app.fetch(new Request(`http://hangar.test/admin/api/outputs/${clashOut.output.id}/regenerate-token`, {
+            method: 'POST', headers, body: JSON.stringify({ version: clashOut.output.version }),
+        }), env);
         expect(regenRes.status).toBe(200);
         const rotated = await handleSubPull(db(), clashOut.token, {});
         expect(rotated.status).toBe(410);
@@ -490,6 +504,11 @@ describe('Hangar review regressions', () => {
             method: 'POST', headers: { Cookie: cookie },
         }), env);
         expect(await smallTest.json()).toMatchObject({ status: 503, reason: 'missing_policy_template' });
+        const smallPreview = await app.fetch(new Request(`http://hangar.test/admin/api/outputs/${Number(smallOutput.id)}/preview`, {
+            method: 'POST', headers: { Cookie: cookie },
+        }), env);
+        expect(smallPreview.status).toBe(503);
+        expect(await smallPreview.json()).toMatchObject({ status: 503, reason: 'missing_policy_template', detail: '策略模板缺失' });
     });
 
     it('pinned userinfo requires a selected enabled airport and the wizard does not auto-bind one', async () => {
@@ -606,10 +625,13 @@ describe('Hangar review regressions', () => {
             updateTemplate(database, Number(rowA.id), { name: 'Concurrent A', is_default: true }, Number(rowA.version)),
             updateTemplate(database, Number(rowB.id), { name: 'Concurrent B', is_default: true }, Number(rowB.version)),
         ]);
-        expect(updatedA).not.toBeNull();
-        expect(updatedB).not.toBeNull();
+        expect([updatedA, updatedB].filter(Boolean)).toHaveLength(1);
         defaults = await database.prepare('SELECT id FROM policy_templates WHERE is_default = 1').all<{ id: number }>();
         expect(defaults.results).toHaveLength(1);
+        const winnerId = Number(defaults.results[0]?.id);
+        const loserId = winnerId === Number(rowA.id) ? Number(rowB.id) : Number(rowA.id);
+        const loser = await database.prepare('SELECT version FROM policy_templates WHERE id = ?').bind(loserId).first<{ version: number }>();
+        expect(Number(loser?.version)).toBeGreaterThan(Number(loserId === Number(rowA.id) ? rowA.version : rowB.version));
     });
 
     it('render claims and previous-cache rotation are fenced by config version and render sequence', async () => {
@@ -631,7 +653,7 @@ describe('Hangar review regressions', () => {
         expect(await claimRenderAndRotatePrev(database, outputId, 1, 9, now, 'new-key')).toBeNull();
         expect(String((await getPrevCache(database, outputId))?.rendered_cache)).toBe('ANCIENT');
 
-        expect(await claimRenderAndRotatePrev(database, outputId, 1, 0, now, 'new-key')).toBe(1);
+        expect(await claimRenderAndRotatePrev(database, outputId, 1, 0, now, 'new-key')).toEqual({ renderSeq: 1, renderFailures: 0 });
         expect(String((await getPrevCache(database, outputId))?.rendered_cache)).toBe('CURRENT');
         expect(await updateOutputRenderCas(database, outputId, { cache_state: 'clean' }, 1, 2)).toBe(false);
         expect(await updateOutputRenderCas(database, outputId, { cache_state: 'clean', render_seq: 0 }, 1, 1)).toBe(true);
@@ -659,7 +681,7 @@ describe('Hangar review regressions', () => {
         expect(pulled.body).not.toContain('OLD-CACHE');
         const row = await database.prepare('SELECT * FROM outputs WHERE id = ?').bind(outputId).first<Row>();
         expect(Number(row?.version)).toBe(2);
-        expect(Number(row?.render_seq)).toBe(0);
+        expect(Number(row?.render_seq)).toBe(2);
     });
 
     it('a template invalidation during render makes the commit retry with the fresh template', async () => {
@@ -679,7 +701,7 @@ describe('Hangar review regressions', () => {
         expect(pulled.status).toBe(200);
         expect(pulled.body).toContain('FreshRule');
         const row = await database.prepare('SELECT * FROM outputs WHERE id = ?').bind(outputId).first<Row>();
-        expect(Number(row?.render_seq)).toBe(0);
+        expect(Number(row?.render_seq)).toBe(2);
         expect(String(row?.cache_state)).toBe('clean');
     });
 
@@ -694,7 +716,7 @@ describe('Hangar review regressions', () => {
         await database.prepare("UPDATE outputs SET cache_state = 'dirty', render_seq = 5 WHERE id = ?").bind(outputId).run();
         expect((await handleSubPull(database, token, {})).status).toBe(200);
         let row = await database.prepare('SELECT * FROM outputs WHERE id = ?').bind(outputId).first<Row>();
-        expect(Number(row?.render_seq)).toBe(0);
+        expect(Number(row?.render_seq)).toBe(6);
 
         await database.prepare(
             "UPDATE outputs SET cache_state = 'dirty', cache_key = 'stale-key', rendered_cache = 'CURRENT-GOOD', render_seq = 0 WHERE id = ?"
@@ -749,15 +771,21 @@ describe('Hangar review regressions', () => {
         }), env);
         expect(blockedOps.status).toBe(409);
 
-        const autoAt = Math.floor(new Date(2026, 5, 1, 5, 10, 0).getTime() / 1000);
-        const manualAt = Math.floor(new Date(2026, 5, 1, 7, 10, 0).getTime() / 1000);
+        const autoAt = shanghaiDateOffsetHour(0, 5);
+        const manualAt = shanghaiDateOffsetHour(0, 7);
+        const disabledAt = shanghaiDateOffsetHour(0, 8);
+        const yesterdayAt = shanghaiDateOffsetHour(-1, 9);
         await insertSourceRow(database, { name: 'Auto schedule', refreshMinutes: 60, nextDueAt: autoAt, lastFetchAt: autoAt });
         await insertSourceRow(database, { name: 'Manual schedule', refreshMinutes: 0, nextDueAt: manualAt, lastFetchAt: manualAt });
+        await insertSourceRow(database, { name: 'Disabled schedule', enabled: 0, refreshMinutes: 60, nextDueAt: disabledAt, lastFetchAt: disabledAt });
+        await insertSourceRow(database, { name: 'Yesterday schedule', refreshMinutes: 60, nextDueAt: yesterdayAt, lastFetchAt: yesterdayAt });
         const sourcesPage = await app.fetch(new Request('http://hangar.test/admin/sources', { headers: { Cookie: cookie } }), env);
         const sourcesHtml = await sourcesPage.text();
         const hourTag = (hour: number) => sourcesHtml.match(new RegExp(`<span[^>]*title="${hour}:00"[^>]*>`))?.[0] ?? '';
         expect(hourTag(5)).toContain('#2A3137');
         expect(hourTag(7)).not.toContain('#2A3137');
+        expect(hourTag(8)).not.toContain('#2A3137');
+        expect(hourTag(9)).not.toContain('#2A3137');
     });
 
     it('template preview uses the submitted draft instead of the stored template', async () => {
@@ -780,5 +808,372 @@ describe('Hangar review regressions', () => {
         expect(res.status).toBe(200);
         const preview = await res.json() as { groups: Array<{ name: string }> };
         expect(preview.groups.some(group => group.name.includes('DraftRule'))).toBe(true);
+    });
+});
+
+describe('Hangar third review regressions', () => {
+    it('validates pull quota as a positive integer on create/edit and fails closed for legacy invalid limits', async () => {
+        await resetDb();
+        const database = db();
+        const app = createHangarApp();
+        const env = hangarEnv();
+        const cookie = await loginCookie(app);
+        const sourceId = await insertSourceRow(database, { name: 'Quota source', nodes: await makeNodes('HK', 1) });
+        const templateId = await defaultTemplateId(database);
+        const headers = { 'Content-Type': 'application/json', Cookie: cookie };
+        const postOutput = (quotaLimit: unknown) => app.fetch(new Request('http://hangar.test/admin/api/outputs', {
+            method: 'POST', headers,
+            body: JSON.stringify({
+                name: 'Quota validation', format: 'clash',
+                selection: { sources: [sourceId], mode: 'all' }, policyTemplateId: templateId,
+                quotaMode: 'pulls', quotaLimit,
+            }),
+        }), env);
+
+        for (const invalid of [0.5, 0, -1, 1.5, 'abc', true]) {
+            expect((await postOutput(invalid)).status, `create ${String(invalid)}`).toBe(400);
+        }
+        const createdRes = await postOutput(2);
+        expect(createdRes.status).toBe(201);
+        const created = await createdRes.json() as { token: string; output: { id: number; version: number } };
+        const outputId = Number(created.output.id);
+        const putOutput = (body: Record<string, unknown>) => app.fetch(new Request(`http://hangar.test/admin/api/outputs/${outputId}`, {
+            method: 'PUT', headers, body: JSON.stringify(body),
+        }), env);
+
+        for (const invalid of [0.5, 0, -2, 2.2, null]) {
+            expect((await putOutput({ version: 1, quotaMode: 'pulls', quotaLimit: invalid })).status, `edit ${String(invalid)}`).toBe(400);
+            const row = await database.prepare('SELECT version, quota_limit FROM outputs WHERE id = ?').bind(outputId).first<Row>();
+            expect(Number(row?.version)).toBe(1);
+            expect(Number(row?.quota_limit)).toBe(2);
+        }
+
+        await database.prepare("UPDATE outputs SET quota_limit = 0.5 WHERE id = ?").bind(outputId).run();
+        const legacyRow = await database.prepare('SELECT * FROM outputs WHERE id = ?').bind(outputId).first<Row>();
+        const diagnosis = await deriveOutputStatus(database, legacyRow!);
+        expect(diagnosis).toMatchObject({ status: 'misconfigured', reason: 'invalid_quota_limit', httpStatus: 503 });
+        const testRes = await app.fetch(new Request(`http://hangar.test/admin/api/outputs/${outputId}/test-pull`, {
+            method: 'POST', headers,
+        }), env);
+        expect(await testRes.json()).toMatchObject({ status: 503, reason: 'invalid_quota_limit' });
+        const blockedPull = await handleSubPull(database, created.token, {});
+        expect(blockedPull.status).toBe(503);
+        const usageBefore = await database.prepare('SELECT COALESCE(SUM(ok_count), 0) AS n FROM output_quota_usage WHERE output_id = ?')
+            .bind(outputId).first<{ n: number }>();
+        expect(Number(usageBefore?.n ?? 0)).toBe(0);
+
+        const repaired = await putOutput({ version: 1, quotaMode: 'pulls', quotaLimit: 1 });
+        expect(repaired.status).toBe(200);
+        const pulled = await handleSubPull(database, created.token, {});
+        expect(pulled.status).toBe(200);
+        const usageAfter = await database.prepare('SELECT COALESCE(SUM(ok_count), 0) AS n FROM output_quota_usage WHERE output_id = ?')
+            .bind(outputId).first<{ n: number }>();
+        expect(Number(usageAfter?.n ?? 0)).toBe(1);
+
+        const airportId = await insertSourceRow(database, { name: 'Airport quota', kind: 'airport', nodes: await makeNodes('JP', 1) });
+        const invalidUpstreamCreate = await app.fetch(new Request('http://hangar.test/admin/api/outputs', {
+            method: 'POST', headers,
+            body: JSON.stringify({
+                name: 'Upstream invalid', format: 'clash', selection: { sources: [airportId], mode: 'all' },
+                policyTemplateId: templateId, quotaMode: 'upstream', quotaLimitBytes: 0.5,
+                userinfoMode: 'pinned', userinfoSourceId: airportId,
+            }),
+        }), env);
+        expect(invalidUpstreamCreate.status).toBe(400);
+        const legacyUpstreamToken = randomToken('hgr_');
+        const legacyUpstream = await createTestOutput(database, legacyUpstreamToken, {
+            sourceIds: [airportId], quotaMode: 'upstream', quotaLimitBytes: 0.5,
+            userinfoMode: 'pinned', userinfoSourceId: airportId,
+        });
+        const legacyUpstreamRow = await database.prepare('SELECT * FROM outputs WHERE id = ?').bind(legacyUpstream.id).first<Row>();
+        expect(await deriveOutputStatus(database, legacyUpstreamRow!)).toMatchObject({
+            status: 'misconfigured', reason: 'invalid_quota_limit_bytes', httpStatus: 503,
+        });
+        expect((await handleSubPull(database, legacyUpstreamToken, {})).status).toBe(503);
+    });
+
+    it('rejects keeping old-source pins after actively switching sources', async () => {
+        await resetDb();
+        const database = db();
+        const app = createHangarApp();
+        const env = hangarEnv();
+        const cookie = await loginCookie(app);
+        const sourceA = await insertSourceRow(database, { name: 'Source A', nodes: await makeNodes('HK', 1) });
+        const sourceB = await insertSourceRow(database, { name: 'Source B', nodes: await makeNodes('JP', 1) });
+        const nodeA = (await database.prepare('SELECT nodes_json FROM sources WHERE id = ?').bind(sourceA).first<{ nodes_json: string }>())!;
+        const nodeB = (await database.prepare('SELECT nodes_json FROM sources WHERE id = ?').bind(sourceB).first<{ nodes_json: string }>())!;
+        const pinA = (JSON.parse(nodeA.nodes_json) as NormalizedNode[])[0]!.nodeKey;
+        const pinB = (JSON.parse(nodeB.nodes_json) as NormalizedNode[])[0]!.nodeKey;
+        const token = randomToken('hgr_');
+        const output = await createTestOutput(database, token, { sourceIds: [sourceA], mode: 'pins', pins: [pinA] });
+        const putSelection = (selection: Record<string, unknown>) => app.fetch(new Request(`http://hangar.test/admin/api/outputs/${Number(output.id)}`, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json', Cookie: cookie },
+            body: JSON.stringify({ version: Number(output.version), selection }),
+        }), env);
+
+        const switchedWithOldPin = await putSelection({ sources: [sourceB], mode: 'pins', pins: [pinA] });
+        expect(switchedWithOldPin.status).toBe(400);
+        const unchanged = await database.prepare('SELECT selection_json FROM outputs WHERE id = ?').bind(output.id).first<{ selection_json: string }>();
+        expect(JSON.parse(String(unchanged?.selection_json ?? '{}')).sources).toEqual([sourceA]);
+        const validSwitch = await putSelection({ sources: [sourceB], mode: 'pins', pins: [pinB] });
+        expect(validSwitch.status).toBe(200);
+        const pulled = await handleSubPull(database, token, {});
+        expect(pulled.status).toBe(200);
+        expect(pulled.body).toContain('JP-001');
+    });
+
+    it('keeps render_seq monotonic and tracks consecutive failures separately', async () => {
+        await resetDb();
+        const database = db();
+        const sourceId = await insertSourceRow(database, { name: 'Seq source', nodes: await makeNodes('HK', 1) });
+        const token = randomToken('hgr_');
+        const output = await createTestOutput(database, token, { sourceIds: [sourceId] });
+        const outputId = Number(output.id);
+        const now = Math.floor(Date.now() / 1000);
+
+        const first = await claimRenderAndRotatePrev(database, outputId, 1, 0, now, 'key-1');
+        expect(first).toEqual({ renderSeq: 1, renderFailures: 0 });
+        expect(await updateOutputRenderCas(database, outputId, {
+            cache_state: 'dirty', render_failures: 1, render_started_at: null, render_backoff_until: now + 30,
+        }, 1, 1)).toBe(true);
+        const second = await claimRenderAndRotatePrev(database, outputId, 1, 1, now + 31, 'key-2');
+        expect(second).toEqual({ renderSeq: 2, renderFailures: 1 });
+        expect(await updateOutputRenderCas(database, outputId, {
+            cache_state: 'clean', cache_key: 'key-2', rendered_cache: 'V2',
+            render_failures: 0, render_started_at: null, render_backoff_until: null,
+        }, 2, 1)).toBe(true);
+        let row = await database.prepare('SELECT * FROM outputs WHERE id = ?').bind(outputId).first<Row>();
+        expect(Number(row?.render_seq)).toBe(2);
+        expect(Number(row?.render_failures)).toBe(0);
+
+        await database.prepare("UPDATE outputs SET cache_state = 'dirty', cache_key = 'stale' WHERE id = ?").bind(outputId).run();
+        const third = await claimRenderAndRotatePrev(database, outputId, 1, 2, now + 32, 'key-3');
+        expect(third).toEqual({ renderSeq: 3, renderFailures: 0 });
+        expect(await updateOutputRenderCas(database, outputId, { cache_state: 'clean' }, 1, 1)).toBe(false);
+        expect(await updateOutputRenderCas(database, outputId, { cache_state: 'clean' }, 2, 1)).toBe(false);
+        expect(await updateOutputRenderCas(database, outputId, { cache_state: 'clean', cache_key: 'key-3' }, 3, 1)).toBe(true);
+        row = await database.prepare('SELECT * FROM outputs WHERE id = ?').bind(outputId).first<Row>();
+        expect(Number(row?.render_seq)).toBe(3);
+    });
+
+    it('reports backoff with no cache consistently in test-pull and real delivery, then retries after backoff', async () => {
+        await resetDb();
+        const database = db();
+        const app = createHangarApp();
+        const env = hangarEnv();
+        const cookie = await loginCookie(app);
+        const sourceId = await insertSourceRow(database, { name: 'Backoff source', nodes: await makeNodes('HK', 1) });
+        const templateId = await defaultTemplateId(database);
+        const token = randomToken('hgr_');
+        const output = await createTestOutput(database, token, {
+            sourceIds: [sourceId], policyTemplateId: templateId, quotaMode: 'pulls', quotaLimit: 3,
+        });
+        const outputId = Number(output.id);
+        await database.prepare("UPDATE policy_templates SET custom_rules_json = 'not-json' WHERE id = ?").bind(templateId).run();
+
+        const first = await handleSubPull(database, token, {});
+        expect(first.status).toBe(503);
+        let row = await database.prepare('SELECT * FROM outputs WHERE id = ?').bind(outputId).first<Row>();
+        expect(String(row?.cache_state)).toBe('dirty');
+        expect(Number(row?.render_seq)).toBe(1);
+        expect(Number(row?.render_failures)).toBe(1);
+        expect(Number(row?.render_backoff_until)).toBeGreaterThan(Math.floor(Date.now() / 1000));
+        expect(row?.rendered_cache).toBeNull();
+
+        const diagnosis = await deriveOutputStatus(database, row!);
+        expect(diagnosis).toMatchObject({ status: 'unavailable', reason: 'render_backoff', httpStatus: 503 });
+        const testRes = await app.fetch(new Request(`http://hangar.test/admin/api/outputs/${outputId}/test-pull`, {
+            method: 'POST', headers: { Cookie: cookie },
+        }), env);
+        expect(await testRes.json()).toMatchObject({ status: 503, reason: 'render_backoff' });
+        const second = await handleSubPull(database, token, {});
+        expect(second.status).toBe(503);
+        row = await database.prepare('SELECT * FROM outputs WHERE id = ?').bind(outputId).first<Row>();
+        expect(Number(row?.render_seq)).toBe(1);
+        expect(Number(row?.render_failures)).toBe(1);
+        const usage = await database.prepare('SELECT COALESCE(SUM(ok_count), 0) AS n FROM output_quota_usage WHERE output_id = ?')
+            .bind(outputId).first<{ n: number }>();
+        expect(Number(usage?.n ?? 0)).toBe(0);
+
+        await database.prepare('UPDATE outputs SET render_backoff_until = 0 WHERE id = ?').bind(outputId).run();
+        await database.prepare("UPDATE policy_templates SET custom_rules_json = '[]' WHERE id = ?").bind(templateId).run();
+        const recovered = await handleSubPull(database, token, {});
+        expect(recovered.status).toBe(200);
+        row = await database.prepare('SELECT * FROM outputs WHERE id = ?').bind(outputId).first<Row>();
+        expect(Number(row?.render_seq)).toBe(2);
+        expect(Number(row?.render_failures)).toBe(0);
+    });
+
+    it('bumps the demoted default template version so an old page cannot reclaim default', async () => {
+        await resetDb();
+        const database = db();
+        const initial = await database.prepare('SELECT * FROM policy_templates ORDER BY id ASC').all<Row>();
+        const firstDefault = initial.results.find(row => Number(row.is_default) === 1)!;
+        const other = initial.results.find(row => Number(row.is_default) !== 1)!;
+        const switched = await updateTemplate(database, Number(other.id), {
+            name: String(other.name), is_default: true, base_preset: String(other.base_preset),
+            group_by_country: Number(other.group_by_country) === 1, auto_select: Number(other.auto_select) === 1,
+            custom_rules_json: String(other.custom_rules_json),
+        }, Number(other.version));
+        expect(switched).not.toBeNull();
+        const demoted = await database.prepare('SELECT * FROM policy_templates WHERE id = ?').bind(firstDefault.id).first<Row>();
+        expect(Number(demoted?.is_default)).toBe(0);
+        expect(Number(demoted?.version)).toBe(Number(firstDefault.version) + 1);
+        const stale = await updateTemplate(database, Number(firstDefault.id), {
+            name: String(firstDefault.name), is_default: true, base_preset: String(firstDefault.base_preset),
+            group_by_country: Number(firstDefault.group_by_country) === 1, auto_select: Number(firstDefault.auto_select) === 1,
+            custom_rules_json: String(firstDefault.custom_rules_json),
+        }, Number(firstDefault.version));
+        expect(stale).toBeNull();
+        const defaults = await database.prepare('SELECT id FROM policy_templates WHERE is_default = 1').all<{ id: number }>();
+        expect(defaults.results.map(row => Number(row.id))).toEqual([Number(other.id)]);
+        const currentDefault = await database.prepare('SELECT version FROM policy_templates WHERE id = ?').bind(other.id).first<{ version: number }>();
+        const created = await createTemplate(database, { name: 'New default', is_default: true });
+        const demotedCurrent = await database.prepare('SELECT is_default, version FROM policy_templates WHERE id = ?').bind(other.id).first<Row>();
+        expect(Number(demotedCurrent?.is_default)).toBe(0);
+        expect(Number(demotedCurrent?.version)).toBe(Number(currentDefault?.version) + 1);
+        expect(Number(created.is_default)).toBe(1);
+    });
+
+    it('alerts admins and records pulls when upstream soft-limit data is abnormal but fails open', async () => {
+        await resetDb();
+        const database = db();
+        const app = createHangarApp();
+        const env = hangarEnv();
+        const cookie = await loginCookie(app);
+        const sourceId = await insertSourceRow(database, { name: 'AirportSoft', kind: 'airport', nodes: await makeNodes('HK', 1) });
+        const now = Math.floor(Date.now() / 1000);
+        await database.prepare('UPDATE sources SET traffic_json = ?, traffic_at = ?, traffic_stale_at = ? WHERE id = ?')
+            .bind(JSON.stringify({ upload: 10, download: 20, total: 100 }), now, now, sourceId).run();
+        const token = randomToken('hgr_');
+        const output = await createTestOutput(database, token, {
+            sourceIds: [sourceId], quotaMode: 'upstream', quotaLimitBytes: 100,
+            userinfoMode: 'pinned', userinfoSourceId: sourceId,
+        });
+        const outputId = Number(output.id);
+
+        const pulled = await handleSubPull(database, token, {});
+        expect(pulled.status).toBe(200);
+        const pull = await database.prepare('SELECT * FROM pulls WHERE output_id = ? ORDER BY id DESC LIMIT 1').bind(outputId).first<Row>();
+        expect(String(pull?.status)).toBe('ok');
+        expect(String(pull?.internal_reason)).toContain('soft_limit_fail_open:traffic_stale');
+        expect(String(pull?.internal_reason)).toContain('AirportSoft');
+        const row = await database.prepare('SELECT * FROM outputs WHERE id = ?').bind(outputId).first<Row>();
+        const diagnosis = await deriveOutputStatus(database, row!);
+        expect(diagnosis.alerts.join(' ')).toContain('上游软限未生效');
+        const overviewRes = await app.fetch(new Request('http://hangar.test/admin/api/overview', { headers: { Cookie: cookie } }), env);
+        expect(await overviewRes.json()).toMatchObject({ outputAlerts: 1 });
+        const adminRes = await app.fetch(new Request('http://hangar.test/admin', { headers: { Cookie: cookie } }), env);
+        expect(await adminRes.text()).toContain('软限告警');
+        const outputsRes = await app.fetch(new Request('http://hangar.test/admin/outputs', { headers: { Cookie: cookie } }), env);
+        expect(await outputsRes.text()).toContain('告警');
+
+        await database.prepare('UPDATE sources SET traffic_stale_at = NULL, traffic_json = ? WHERE id = ?')
+            .bind(JSON.stringify({ upload: 100, download: 0, total: 200 }), sourceId).run();
+        const blocked = await handleSubPull(database, token, {});
+        expect(blocked.status).toBe(403);
+        expect(blocked.body).not.toContain('AirportSoft');
+        const blockedPull = await database.prepare('SELECT * FROM pulls WHERE output_id = ? ORDER BY id DESC LIMIT 1').bind(outputId).first<Row>();
+        expect(String(blockedPull?.status)).toBe('blocked');
+        expect(String(blockedPull?.internal_reason)).toContain('AirportSoft');
+    });
+
+    it('uses version CAS for token rotation and blocks stale rotations', async () => {
+        await resetDb();
+        const database = db();
+        const app = createHangarApp();
+        const env = hangarEnv();
+        const cookie = await loginCookie(app);
+        const sourceId = await insertSourceRow(database, { name: 'Rotate source', nodes: await makeNodes('HK', 1) });
+        const token = randomToken('hgr_');
+        const output = await createTestOutput(database, token, { sourceIds: [sourceId] });
+        const outputId = Number(output.id);
+        const headers = { 'Content-Type': 'application/json', Cookie: cookie };
+        const rotate = (version: number) => app.fetch(new Request(`http://hangar.test/admin/api/outputs/${outputId}/regenerate-token`, {
+            method: 'POST', headers, body: JSON.stringify({ version }),
+        }), env);
+
+        const rotated = await Promise.all([rotate(1), rotate(1)]);
+        const codes = rotated.map(res => res.status).sort((a, b) => a - b);
+        expect(codes).toEqual([200, 409]);
+        expect((await handleSubPull(database, token, {})).status).toBe(410);
+        const edited = await app.fetch(new Request(`http://hangar.test/admin/api/outputs/${outputId}`, {
+            method: 'PUT', headers, body: JSON.stringify({ version: 2, name: 'Rotated output' }),
+        }), env);
+        expect(edited.status).toBe(200);
+        expect((await rotate(2)).status).toBe(409);
+        expect((await rotate(3)).status).toBe(200);
+    });
+
+    it('fences final quota consumption against a concurrent config change and retries with fresh config', async () => {
+        await resetDb();
+        const database = db();
+        const hkSourceId = await insertSourceRow(database, { name: 'Race HK', nodes: await makeNodes('HK', 1) });
+        const jpSourceId = await insertSourceRow(database, { name: 'Race JP', nodes: await makeNodes('JP', 1) });
+        const token = randomToken('hgr_');
+        const output = await createTestOutput(database, token, {
+            sourceIds: [hkSourceId], quotaMode: 'pulls', quotaLimit: 5,
+        });
+        const outputId = Number(output.id);
+        const racingDb = interceptFirst(database, 'INSERT INTO output_quota_usage', async () => {
+            await database.prepare('UPDATE outputs SET selection_json = ?, version = version + 1, quota_limit = 1, cache_state = ?, cache_key = NULL WHERE id = ?')
+                .bind(JSON.stringify({ sources: [jpSourceId], mode: 'all' }), 'dirty', outputId).run();
+        });
+        const pulled = await handleSubPull(racingDb, token, {});
+        expect(pulled.status).toBe(200);
+        expect(pulled.body).toContain('JP-001');
+        expect(pulled.body).not.toContain('HK-001');
+        const row = await database.prepare('SELECT * FROM outputs WHERE id = ?').bind(outputId).first<Row>();
+        expect(Number(row?.version)).toBe(2);
+        expect(Number(row?.quota_limit)).toBe(1);
+        const usage = await database.prepare('SELECT COALESCE(SUM(ok_count), 0) AS n FROM output_quota_usage WHERE output_id = ?')
+            .bind(outputId).first<{ n: number }>();
+        expect(Number(usage?.n ?? 0)).toBe(1);
+    });
+
+    it('fences non-quota delivery against a concurrent config change at the final touch', async () => {
+        await resetDb();
+        const database = db();
+        const hkSourceId = await insertSourceRow(database, { name: 'Touch HK', nodes: await makeNodes('HK', 1) });
+        const jpSourceId = await insertSourceRow(database, { name: 'Touch JP', nodes: await makeNodes('JP', 1) });
+        const token = randomToken('hgr_');
+        const output = await createTestOutput(database, token, { sourceIds: [hkSourceId] });
+        const outputId = Number(output.id);
+        const racingDb = interceptFirst(database, 'UPDATE outputs SET last_pull_at = ?', async () => {
+            await database.prepare('UPDATE outputs SET selection_json = ?, version = version + 1, cache_state = ?, cache_key = NULL WHERE id = ?')
+                .bind(JSON.stringify({ sources: [jpSourceId], mode: 'all' }), 'dirty', outputId).run();
+        });
+        const pulled = await handleSubPull(racingDb, token, {});
+        expect(pulled.status).toBe(200);
+        expect(pulled.body).toContain('JP-001');
+        expect(pulled.body).not.toContain('HK-001');
+        const row = await database.prepare('SELECT * FROM outputs WHERE id = ?').bind(outputId).first<Row>();
+        expect(Number(row?.version)).toBe(2);
+        expect(Number(row?.render_seq)).toBe(2);
+    });
+
+    it('rejects an old token when rotation occurs before final quota consumption', async () => {
+        await resetDb();
+        const database = db();
+        const sourceId = await insertSourceRow(database, { name: 'Rotate race', nodes: await makeNodes('HK', 1) });
+        const token = randomToken('hgr_');
+        const output = await createTestOutput(database, token, {
+            sourceIds: [sourceId], quotaMode: 'pulls', quotaLimit: 5,
+        });
+        const outputId = Number(output.id);
+        const racingDb = interceptFirst(database, 'INSERT INTO output_quota_usage', async () => {
+            await database.prepare(
+                `UPDATE outputs SET prev_token_hash = token_hash, prev_token_expires_at = ?, token_hash = ?, token_hint = 'zzzz',
+                   version = version + 1 WHERE id = ?`
+            ).bind(Math.floor(Date.now() / 1000) + 3600, 'rotated-token-hash', outputId).run();
+        });
+        const pulled = await handleSubPull(racingDb, token, {});
+        expect(pulled.status).toBe(410);
+        const usage = await database.prepare('SELECT COALESCE(SUM(ok_count), 0) AS n FROM output_quota_usage WHERE output_id = ?')
+            .bind(outputId).first<{ n: number }>();
+        expect(Number(usage?.n ?? 0)).toBe(0);
+        const row = await database.prepare('SELECT * FROM outputs WHERE id = ?').bind(outputId).first<Row>();
+        expect(Number(row?.version)).toBe(2);
     });
 });

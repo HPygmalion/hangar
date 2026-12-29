@@ -1,12 +1,15 @@
-import { sha256Hex } from './crypto.js';
 import { HANGAR_LIMITS } from '../config/hangarLimits.js';
+import { sha256Hex } from './crypto.js';
+import {
+    assessOutputCache, backoffSeconds, MAX_PULL_ATTEMPTS, preflightOutput,
+} from './delivery.js';
 import { renderFromNodesAndTemplate } from './render.js';
 import {
-    claimRenderAndRotatePrev, getOutputByPrevTokenHash, getOutputByTokenHash, getPrevCache, getSource, getTemplate,
-    nowSeconds, periodKeyFor, quotaCount, recordPull, tryConsumeQuota,
-    updateOutputColumns, updateOutputRenderCas, type Row,
+    claimRenderAndRotatePrev, getOutputByPrevTokenHash, getOutputByTokenHash, getPrevCache, getSource,
+    nowSeconds, periodKeyFor, recordPull, recoverStaleRender, touchOutputLastPullCas,
+    tryConsumeQuotaFenced, updateOutputRenderCas,
 } from './store.js';
-import type { D1DatabaseLike, NormalizedNode, OutputFormat, TrafficInfo } from './types.js';
+import type { D1DatabaseLike, OutputFormat, TrafficInfo } from './types.js';
 
 export interface PullMeta {
     ua?: string;
@@ -21,18 +24,11 @@ export interface GatewayResult {
     subscriptionUserinfo?: string;
 }
 
-const RENDER_LEASE_SECONDS = 120;
-const MAX_PULL_ATTEMPTS = 3;
-
 function byteLength(text: string): number {
     return new TextEncoder().encode(text).byteLength;
 }
 
-function backoffSeconds(seq: number): number {
-    return Math.min(30 * 2 ** Math.max(0, seq - 1), 3600);
-}
-
-async function userinfoHeader(db: D1DatabaseLike, output: Row): Promise<string | undefined> {
+async function userinfoHeader(db: D1DatabaseLike, output: Record<string, unknown>): Promise<string | undefined> {
     const mode = String(output.userinfo_mode ?? 'none');
     if (mode === 'none') return undefined;
     const format = (traffic: TrafficInfo) => [
@@ -59,29 +55,6 @@ async function userinfoHeader(db: D1DatabaseLike, output: Row): Promise<string |
     return undefined;
 }
 
-async function loadSelectedNodes(db: D1DatabaseLike, output: Row): Promise<{ nodes: NormalizedNode[]; snapshotPart: string }> {
-    let selection: { sources?: number[]; mode?: string; pins?: string[]; keyword?: string; excludeKeyword?: string } = {};
-    try { selection = JSON.parse(String(output.selection_json ?? '{}')); } catch { selection = {}; }
-    const sourceIds = Array.isArray(selection.sources) ? selection.sources.map(Number) : [];
-    const nodes: NormalizedNode[] = [];
-    const hashes: string[] = [];
-    for (const sourceId of sourceIds) {
-        const source = await getSource(db, sourceId, true);
-        if (!source || Number(source.enabled) !== 1 || !source.nodes_json) continue;
-        hashes.push(`${sourceId}:${String(source.snapshot_hash ?? source.updated_at ?? '')}`);
-        nodes.push(...(JSON.parse(String(source.nodes_json)) as NormalizedNode[]));
-    }
-    let selected = nodes;
-    if (selection.mode === 'pins' && Array.isArray(selection.pins)) {
-        const pins = new Set(selection.pins);
-        selected = nodes.filter(node => pins.has(node.nodeKey));
-    } else if (selection.mode === 'filter') {
-        if (selection.keyword) selected = selected.filter(node => node.name.includes(selection.keyword!));
-        if (selection.excludeKeyword) selected = selected.filter(node => !node.name.includes(selection.excludeKeyword!));
-    }
-    return { nodes: selected, snapshotPart: hashes.join('|') };
-}
-
 function textResult(status: number, body: string, cachePath = 'none'): GatewayResult {
     return { status, body, contentType: 'text/plain; charset=utf-8', cachePath };
 }
@@ -103,154 +76,163 @@ async function handleSubPullAttempt(db: D1DatabaseLike, token: string, meta: Pul
         return textResult(404, '404 subscription not found', 'none');
     }
     const outputId = Number(output.id);
-    if (Number(output.enabled) !== 1) {
-        await recordPull(db, { outputId, status: 'blocked', internalReason: 'disabled', publicMsg: 'Subscription disabled', ua: meta.ua, ip: meta.ip });
-        return textResult(403, '403 subscription disabled', 'none');
-    }
+    const version = Number(output.version ?? 1);
     const format = String(output.format) as OutputFormat;
-
-    // Soft (upstream) quota pre-check: only when a valid pinned source has
-    // fresh traffic numbers; missing/stale data fails open with a record.
-    if (String(output.quota_mode) === 'upstream' && output.quota_limit_bytes && output.userinfo_source_id) {
-        const source = await getSource(db, Number(output.userinfo_source_id), true);
-        let traffic: TrafficInfo | null = null;
-        try { traffic = source?.traffic_json ? JSON.parse(String(source.traffic_json)) as TrafficInfo : null; } catch { traffic = null; }
-        const used = (traffic?.upload ?? 0) + (traffic?.download ?? 0);
-        if (source && Number(source.enabled) === 1 && traffic && !source.traffic_stale_at && used >= Number(output.quota_limit_bytes)) {
-            await recordPull(db, { outputId, status: 'blocked', internalReason: `upstream_quota_exceeded source=${String(source.name)}`, publicMsg: 'Subscription quota exceeded', ua: meta.ua, ip: meta.ip });
-            return textResult(403, '403 subscription quota exceeded', 'none');
-        }
+    const preflight = await preflightOutput(db, output, now);
+    if (preflight.kind === 'blocked') {
+        await recordPull(db, {
+            outputId,
+            status: preflight.httpStatus === 403 ? 'blocked' : 'error',
+            internalReason: preflight.internalReason,
+            publicMsg: preflight.publicMsg,
+            ua: meta.ua,
+            ip: meta.ip,
+        });
+        return textResult(preflight.httpStatus, preflight.publicBody, 'none');
     }
 
-    const periodKey = periodKeyFor(String(output.quota_period ?? 'monthly'));
-    if (String(output.quota_mode) === 'pulls' && output.quota_limit) {
-        const count = await quotaCount(db, outputId, periodKey);
-        if (count >= Number(output.quota_limit)) {
-            await recordPull(db, { outputId, status: 'blocked', internalReason: 'pull_quota_exceeded', publicMsg: 'Subscription quota exceeded', ua: meta.ua, ip: meta.ip });
-            return textResult(403, '403 subscription quota exceeded', 'none');
-        }
-    }
-
-    const { nodes, snapshotPart } = await loadSelectedNodes(db, output);
-    if (nodes.length > HANGAR_LIMITS.maxOutputNodes) {
-        await recordPull(db, { outputId, status: 'error', internalReason: `output_node_limit_exceeded:${nodes.length}`, publicMsg: 'Subscription exceeds node limit', ua: meta.ua, ip: meta.ip });
-        return textResult(503, '503 subscription exceeds node limit', 'none');
-    }
-    if (nodes.length === 0) {
-        await recordPull(db, { outputId, status: 'error', internalReason: 'no_nodes', publicMsg: 'No nodes available', ua: meta.ua, ip: meta.ip });
-        return textResult(503, '503 no nodes available', 'none');
-    }
-    let templatePart = '';
-    let template: { base_preset: string; group_by_country: boolean; auto_select: boolean; custom_rules_json: string } | null = null;
-    if (format !== 'v2ray') {
-        const templateRow = output.policy_template_id ? await getTemplate(db, Number(output.policy_template_id)) : null;
-        if (!templateRow) {
-            await recordPull(db, { outputId, status: 'error', internalReason: 'missing_policy_template', publicMsg: 'Subscription is misconfigured', ua: meta.ua, ip: meta.ip });
-            return textResult(503, '503 subscription misconfigured', 'none');
-        }
-        template = {
-            base_preset: String(templateRow.base_preset ?? 'balanced'),
-            group_by_country: Number(templateRow.group_by_country ?? 1) === 1,
-            auto_select: Number(templateRow.auto_select ?? 1) === 1,
-            custom_rules_json: String(templateRow.custom_rules_json ?? '[]'),
-        };
-        templatePart = `${templateRow.id}:${templateRow.version}:${template.base_preset}:${template.group_by_country}:${template.auto_select}:${template.custom_rules_json}`;
-    }
-    const cacheKey = await sha256Hex(`${format}|${templatePart}|${String(output.selection_json)}|${snapshotPart}`);
-
+    const retryFresh = (): Promise<GatewayResult> | null => attempt < MAX_PULL_ATTEMPTS
+        ? handleSubPullAttempt(db, token, meta, attempt + 1)
+        : null;
+    const prevRow = await getPrevCache(db, outputId);
+    const cache = assessOutputCache(output, preflight.cacheKey!, now, prevRow);
+    const seq = Number(output.render_seq ?? 0);
     let body: string | null = null;
     let cachePath = 'none';
-    const state = String(output.cache_state ?? 'dirty');
-    if (state === 'clean' && output.cache_key === cacheKey && typeof output.rendered_cache === 'string' && output.rendered_cache.length > 0) {
-        body = output.rendered_cache;
+
+    if (cache.cacheHit) {
+        body = cache.currentBody;
         cachePath = 'hit';
-    } else {
-        const prev = await getPrevCache(db, outputId);
-        const prevBody = typeof prev?.rendered_cache === 'string' && prev.rendered_cache.length > 0 ? String(prev.rendered_cache) : null;
-        const lastGoodBody = typeof output.rendered_cache === 'string' && output.rendered_cache.length > 0 ? String(output.rendered_cache) : prevBody;
-        const retryFresh = () => attempt < MAX_PULL_ATTEMPTS
-            ? handleSubPullAttempt(db, token, meta, attempt + 1)
-            : null;
-        const startedAt = Number(output.render_started_at ?? 0);
-        const seq = Number(output.render_seq ?? 0);
-        const backoffUntil = Number(output.render_backoff_until ?? 0);
-        const renderingStale = state === 'rendering' && (startedAt === 0 || now - startedAt > RENDER_LEASE_SECONDS);
-        const inferredBackoffUntil = renderingStale && startedAt > 0 && seq > 0 ? startedAt + backoffSeconds(seq) : 0;
-        const inBackoff = backoffUntil > now || inferredBackoffUntil > now || (state === 'rendering' && !renderingStale);
-        if (!inBackoff && nodes.length > 0 && (template || format === 'v2ray')) {
-            // Persist the render attempt BEFORE rendering so a hard kill can
-            // be inferred (and backed off) by the next request.
-            const claimedSeq = await claimRenderAndRotatePrev(db, outputId, Number(output.version ?? 1), seq, now, cacheKey);
-            if (claimedSeq !== null) {
-                try {
-                    const rendered = await renderFromNodesAndTemplate(nodes, template ?? { base_preset: 'minimal', group_by_country: false, auto_select: false, custom_rules_json: '[]' }, format);
-                    const bytes = byteLength(rendered);
-                    if (bytes > HANGAR_LIMITS.maxRenderedCacheBytes) throw new Error('Rendered cache exceeds the size limit');
-                    const committed = await updateOutputRenderCas(db, outputId, {
-                        rendered_cache: rendered,
-                        cache_bytes: bytes,
-                        cache_key: cacheKey,
-                        cache_state: 'clean',
-                        cache_rendered_at: now,
-                        render_started_at: null,
-                        render_backoff_until: null,
-                        render_seq: 0,
-                    }, claimedSeq, Number(output.version ?? 1));
-                    if (!committed) {
-                        const retried = retryFresh();
-                        if (retried) return retried;
-                        await recordPull(db, { outputId, status: 'error', internalReason: 'render_cas_conflict', publicMsg: 'Subscription changed during render', ua: meta.ua, ip: meta.ip });
-                        return textResult(503, '503 subscription changed, retry', 'none');
-                    } else {
-                        body = rendered;
-                        cachePath = 'lazy';
-                    }
-                } catch (error) {
-                    const failed = await updateOutputRenderCas(db, outputId, {
-                        cache_state: 'dirty',
-                        render_backoff_until: now + backoffSeconds(claimedSeq),
-                        render_started_at: null,
-                    }, claimedSeq, Number(output.version ?? 1));
-                    if (!failed) {
-                        const retried = retryFresh();
-                        if (retried) return retried;
-                        await recordPull(db, { outputId, status: 'error', internalReason: 'render_cas_conflict', publicMsg: 'Subscription changed during render', ua: meta.ua, ip: meta.ip });
-                        return textResult(503, '503 subscription changed, retry', 'none');
-                    }
-                    body = lastGoodBody;
-                    cachePath = lastGoodBody ? 'prev' : 'none';
-                    if (!body) {
-                        await recordPull(db, { outputId, status: 'error', internalReason: error instanceof Error ? error.message.slice(0, 300) : 'render_failed', publicMsg: 'Subscription render failed', ua: meta.ua, ip: meta.ip });
-                        return textResult(503, '503 subscription unavailable', 'none');
-                    }
-                }
-            } else {
+    } else if (cache.renderingStale) {
+        const failuresAfter = Number(output.render_failures ?? 0) + 1;
+        const recovered = await recoverStaleRender(db, outputId, version, seq, now + backoffSeconds(failuresAfter));
+        if (!recovered) {
+            const retried = retryFresh();
+            if (retried) return retried;
+            await recordPull(db, { outputId, status: 'error', internalReason: 'render_claim_conflict', publicMsg: 'Subscription changed during render', ua: meta.ua, ip: meta.ip });
+            return textResult(503, '503 subscription changed, retry', 'none');
+        }
+        const retried = retryFresh();
+        if (retried) return retried;
+        if (cache.lastGoodBody) {
+            body = cache.lastGoodBody;
+            cachePath = 'prev';
+        } else {
+            await recordPull(db, { outputId, status: 'error', internalReason: 'render_backoff', publicMsg: 'No cached subscription', ua: meta.ua, ip: meta.ip });
+            return textResult(503, '503 subscription unavailable', 'none');
+        }
+    } else if (cache.canAttemptRender) {
+        const claim = await claimRenderAndRotatePrev(db, outputId, version, seq, now, preflight.cacheKey!);
+        if (!claim) {
+            const retried = retryFresh();
+            if (retried) return retried;
+            await recordPull(db, { outputId, status: 'error', internalReason: 'render_claim_conflict', publicMsg: 'Subscription changed during render', ua: meta.ua, ip: meta.ip });
+            return textResult(503, '503 subscription changed, retry', 'none');
+        }
+        try {
+            const renderTemplate = preflight.template ?? {
+                base_preset: 'minimal', group_by_country: false, auto_select: false, custom_rules_json: '[]',
+            };
+            const rendered = await renderFromNodesAndTemplate(preflight.nodes, renderTemplate, format);
+            const bytes = byteLength(rendered);
+            if (bytes > HANGAR_LIMITS.maxRenderedCacheBytes) throw new Error('Rendered cache exceeds the size limit');
+            const committed = await updateOutputRenderCas(db, outputId, {
+                rendered_cache: rendered,
+                cache_bytes: bytes,
+                cache_key: preflight.cacheKey,
+                cache_state: 'clean',
+                cache_rendered_at: now,
+                render_started_at: null,
+                render_backoff_until: null,
+                render_failures: 0,
+            }, claim.renderSeq, version);
+            if (!committed) {
                 const retried = retryFresh();
                 if (retried) return retried;
-                await recordPull(db, { outputId, status: 'error', internalReason: 'render_claim_conflict', publicMsg: 'Subscription changed during render', ua: meta.ua, ip: meta.ip });
+                await recordPull(db, { outputId, status: 'error', internalReason: 'render_cas_conflict', publicMsg: 'Subscription changed during render', ua: meta.ua, ip: meta.ip });
                 return textResult(503, '503 subscription changed, retry', 'none');
             }
-        } else {
-            body = prevBody;
-            cachePath = prevBody ? 'prev' : 'none';
+            body = rendered;
+            cachePath = 'lazy';
+        } catch (error) {
+            const failuresAfter = claim.renderFailures + 1;
+            const failed = await updateOutputRenderCas(db, outputId, {
+                cache_state: 'dirty',
+                render_backoff_until: now + backoffSeconds(failuresAfter),
+                render_started_at: null,
+                render_failures: failuresAfter,
+            }, claim.renderSeq, version);
+            if (!failed) {
+                const retried = retryFresh();
+                if (retried) return retried;
+                await recordPull(db, { outputId, status: 'error', internalReason: 'render_cas_conflict', publicMsg: 'Subscription changed during render', ua: meta.ua, ip: meta.ip });
+                return textResult(503, '503 subscription changed, retry', 'none');
+            }
+            body = cache.lastGoodBody;
+            cachePath = body ? 'prev' : 'none';
+            if (!body) {
+                await recordPull(db, {
+                    outputId, status: 'error',
+                    internalReason: error instanceof Error ? error.message.slice(0, 300) : 'render_failed',
+                    publicMsg: 'Subscription render failed', ua: meta.ua, ip: meta.ip,
+                });
+                return textResult(503, '503 subscription unavailable', 'none');
+            }
         }
+    } else {
+        body = cache.lastGoodBody;
+        cachePath = body ? 'prev' : 'none';
         if (!body) {
-            await recordPull(db, { outputId, status: 'error', internalReason: nodes.length === 0 ? 'no_nodes' : 'no_cache', publicMsg: 'No nodes available', ua: meta.ua, ip: meta.ip });
-            return textResult(503, '503 no nodes available', 'none');
+            await recordPull(db, {
+                outputId, status: 'error', internalReason: cache.deliveryReason,
+                publicMsg: 'No cached subscription', ua: meta.ua, ip: meta.ip,
+            });
+            return textResult(503, '503 subscription unavailable', 'none');
         }
+    }
+
+    if (!body) {
+        await recordPull(db, { outputId, status: 'error', internalReason: 'no_cache', publicMsg: 'No cached subscription', ua: meta.ua, ip: meta.ip });
+        return textResult(503, '503 subscription unavailable', 'none');
     }
 
     const userinfo = await userinfoHeader(db, output).catch(() => undefined);
-    if (String(output.quota_mode) === 'pulls' && output.quota_limit) {
-        const consumed = await tryConsumeQuota(db, outputId, periodKey, Number(output.quota_limit));
-        if (!consumed) {
+    const periodKey = periodKeyFor(String(output.quota_period ?? 'monthly'));
+    if (String(output.quota_mode) === 'pulls') {
+        const limit = preflight.pullQuotaLimit;
+        if (!limit) {
+            await recordPull(db, { outputId, status: 'error', internalReason: 'invalid_quota_limit', publicMsg: 'Subscription is misconfigured', ua: meta.ua, ip: meta.ip });
+            return textResult(503, '503 subscription misconfigured', 'none');
+        }
+        const consumed = await tryConsumeQuotaFenced(db, outputId, periodKey, limit, version, tokenHash);
+        if (consumed === 'conflict') {
+            const retried = retryFresh();
+            if (retried) return retried;
+            await recordPull(db, { outputId, status: 'error', internalReason: 'pull_config_changed', publicMsg: 'Subscription changed during pull', ua: meta.ua, ip: meta.ip });
+            return textResult(503, '503 subscription changed, retry', 'none');
+        }
+        if (consumed === 'exhausted') {
             await recordPull(db, { outputId, status: 'blocked', internalReason: 'pull_quota_exceeded_race', publicMsg: 'Subscription quota exceeded', ua: meta.ua, ip: meta.ip });
             return textResult(403, '403 subscription quota exceeded', 'none');
         }
+        try { await touchOutputLastPullCas(db, outputId, version, tokenHash, now); } catch { /* quota already consumed; last_pull_at is non-critical */ }
+    } else {
+        const touched = await touchOutputLastPullCas(db, outputId, version, tokenHash, now);
+        if (!touched) {
+            const retried = retryFresh();
+            if (retried) return retried;
+            await recordPull(db, { outputId, status: 'error', internalReason: 'pull_config_changed', publicMsg: 'Subscription changed during pull', ua: meta.ua, ip: meta.ip });
+            return textResult(503, '503 subscription changed, retry', 'none');
+        }
     }
 
-    try { await recordPull(db, { outputId, status: 'ok', cachePath, bytes: byteLength(body), ua: meta.ua, ip: meta.ip }); } catch { /* quota already consumed; delivery must not depend on logging */ }
-    try { await updateOutputColumns(db, outputId, { last_pull_at: now }); } catch { /* non-critical */ }
-    const contentType = format === 'clash' ? 'text/yaml; charset=utf-8' : format === 'singbox' ? 'application/json; charset=utf-8' : 'text/plain; charset=utf-8';
+    try {
+        await recordPull(db, {
+            outputId, status: 'ok', cachePath, bytes: byteLength(body),
+            internalReason: preflight.pullInternalReason ?? null, ua: meta.ua, ip: meta.ip,
+        });
+    } catch { /* quota already consumed; delivery must not depend on logging */ }
+    const contentType = format === 'clash' ? 'text/yaml; charset=utf-8'
+        : format === 'singbox' ? 'application/json; charset=utf-8' : 'text/plain; charset=utf-8';
     return { status: 200, body, contentType, cachePath, subscriptionUserinfo: userinfo };
 }

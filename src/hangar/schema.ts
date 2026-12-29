@@ -62,6 +62,7 @@ CREATE TABLE IF NOT EXISTS outputs (
   cache_state TEXT NOT NULL DEFAULT 'dirty' CHECK (cache_state IN ('clean','dirty','rendering')),
   cache_key TEXT,
   render_seq INTEGER NOT NULL DEFAULT 0,
+  render_failures INTEGER NOT NULL DEFAULT 0,
   render_started_at INTEGER,
   render_backoff_until INTEGER,
   rendered_cache TEXT,

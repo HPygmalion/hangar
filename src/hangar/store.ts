@@ -145,10 +145,10 @@ export async function createTemplate(db: D1DatabaseLike, input: PolicyTemplateIn
     const results = await db.batch([
         insert,
         db.prepare(
-            `UPDATE policy_templates SET is_default = 0
+            `UPDATE policy_templates SET is_default = 0, version = version + 1, updated_at = ?
              WHERE id != last_insert_rowid()
                AND EXISTS (SELECT 1 FROM policy_templates WHERE id = last_insert_rowid() AND is_default = 1)`
-        ),
+        ).bind(now),
     ]);
     const row = results[0]?.results[0];
     if (!row) throw new Error('Failed to create template');
@@ -173,10 +173,10 @@ export async function updateTemplate(db: D1DatabaseLike, id: number, input: Poli
     const results = await db.batch([
         update,
         db.prepare(
-            `UPDATE policy_templates SET is_default = 0
-             WHERE id != ? AND changes() > 0
+            `UPDATE policy_templates SET is_default = 0, version = version + 1, updated_at = ?
+             WHERE id != ?
                AND EXISTS (SELECT 1 FROM policy_templates WHERE id = ? AND version = ? AND is_default = 1)`
-        ).bind(id, id, expectedVersion + 1),
+        ).bind(now, id, id, expectedVersion + 1),
     ]);
     const updated = results[0]?.results[0];
     if (!updated) return null;
@@ -244,8 +244,9 @@ export async function getOutputByPrevTokenHash(db: D1DatabaseLike, tokenHash: st
 export async function listOutputs(db: D1DatabaseLike): Promise<Row[]> {
     return all(db, `SELECT o.id, o.name, o.token_hint, o.prev_token_expires_at, o.format, o.selection_json, o.policy_template_id,
         t.name AS template_name, o.enabled, o.quota_mode, o.quota_period, o.quota_limit, o.quota_limit_bytes, o.userinfo_mode,
-        o.userinfo_source_id, o.cache_state, o.cache_key, o.render_seq, o.render_started_at, o.render_backoff_until,
-        o.cache_bytes, o.cache_rendered_at, o.last_pull_at, o.version, o.created_at, o.updated_at
+        o.userinfo_source_id, o.cache_state, o.cache_key, o.render_seq, o.render_failures, o.render_started_at, o.render_backoff_until,
+        o.cache_bytes, o.cache_rendered_at, o.last_pull_at, o.version, o.created_at, o.updated_at,
+        CASE WHEN o.rendered_cache IS NOT NULL AND length(o.rendered_cache) > 0 THEN 1 ELSE 0 END AS has_rendered_cache
         FROM outputs o LEFT JOIN policy_templates t ON t.id = o.policy_template_id ORDER BY o.id ASC`);
 }
 
@@ -274,18 +275,19 @@ export async function claimRenderAndRotatePrev(
     expectedSeq: number,
     now: number,
     cacheKey: string
-): Promise<number | null> {
+): Promise<{ renderSeq: number; renderFailures: number } | null> {
     const results = await db.batch([
         db.prepare(
             `UPDATE outputs SET cache_state = 'rendering', render_seq = render_seq + 1, render_started_at = ?, render_backoff_until = NULL
-             WHERE id = ? AND version = ? AND render_seq = ? AND (cache_state != 'clean' OR cache_key IS NULL OR cache_key != ?)
-             RETURNING render_seq`
+             WHERE id = ? AND version = ? AND render_seq = ? AND cache_state != 'rendering'
+               AND (cache_state != 'clean' OR cache_key IS NULL OR cache_key != ?)
+             RETURNING render_seq, render_failures`
         ).bind(now, id, configVersion, expectedSeq, cacheKey),
         db.prepare(
             `INSERT INTO output_cache_prev (output_id, cache_key, rendered_cache, cache_bytes, rendered_at)
              SELECT id, cache_key, rendered_cache, cache_bytes, COALESCE(cache_rendered_at, ?)
              FROM outputs
-             WHERE id = ? AND version = ? AND render_seq = ? AND cache_state = 'rendering' AND changes() > 0
+             WHERE id = ? AND version = ? AND render_seq = ? AND cache_state = 'rendering'
                AND rendered_cache IS NOT NULL AND length(rendered_cache) > 0
              ON CONFLICT(output_id) DO UPDATE SET
                cache_key = excluded.cache_key,
@@ -294,8 +296,10 @@ export async function claimRenderAndRotatePrev(
                rendered_at = excluded.rendered_at`
         ).bind(now, id, configVersion, expectedSeq + 1),
     ]);
-    const claimed = results[0]?.results[0] as { render_seq?: number } | undefined;
-    return claimed?.render_seq ? Number(claimed.render_seq) : null;
+    const claimed = results[0]?.results[0] as { render_seq?: number; render_failures?: number } | undefined;
+    const renderSeq = Number(claimed?.render_seq ?? 0);
+    if (!renderSeq) return null;
+    return { renderSeq, renderFailures: Number(claimed?.render_failures ?? 0) };
 }
 
 export async function updateOutputRenderCas(db: D1DatabaseLike, id: number, fields: Record<string, unknown>, renderSeq: number, configVersion: number): Promise<boolean> {
@@ -309,6 +313,22 @@ export async function updateOutputRenderCas(db: D1DatabaseLike, id: number, fiel
     )
         .bind(...entries.map(([, value]) => value), nowSeconds(), id, renderSeq, configVersion)
         .first<Row>();
+    return Boolean(row);
+}
+
+export async function recoverStaleRender(
+    db: D1DatabaseLike,
+    id: number,
+    configVersion: number,
+    renderSeq: number,
+    backoffUntil: number
+): Promise<boolean> {
+    const row = await db.prepare(
+        `UPDATE outputs SET cache_state = 'dirty', render_started_at = NULL,
+           render_failures = render_failures + 1, render_backoff_until = ?
+         WHERE id = ? AND version = ? AND render_seq = ? AND cache_state = 'rendering'
+         RETURNING id`
+    ).bind(backoffUntil, id, configVersion, renderSeq).first<Row>();
     return Boolean(row);
 }
 
@@ -343,6 +363,59 @@ export async function tryConsumeQuota(db: D1DatabaseLike, outputId: number, peri
         'UPDATE output_quota_usage SET ok_count = ok_count + 1, updated_at = ? WHERE output_id = ? AND period_key = ? AND ok_count < ? RETURNING ok_count'
     ).bind(now, outputId, periodKey, limit)
         .first<Row>();
+    return Boolean(row);
+}
+
+export async function tryConsumeQuotaFenced(
+    db: D1DatabaseLike,
+    outputId: number,
+    periodKey: string,
+    limit: number,
+    expectedVersion: number,
+    tokenHash: string
+): Promise<'ok' | 'exhausted' | 'conflict'> {
+    const now = nowSeconds();
+    const row = await db.prepare(
+        `INSERT INTO output_quota_usage (output_id, period_key, ok_count, updated_at)
+         SELECT id, ?, 1, ?
+         FROM outputs
+         WHERE id = ? AND version = ? AND token_hash = ? AND enabled = 1
+           AND quota_mode = 'pulls' AND quota_limit = ? AND quota_limit > 0
+         ON CONFLICT(output_id, period_key) DO UPDATE SET
+           ok_count = output_quota_usage.ok_count + 1,
+           updated_at = excluded.updated_at
+         WHERE output_quota_usage.ok_count < (
+           SELECT quota_limit FROM outputs
+           WHERE id = excluded.output_id AND version = ? AND token_hash = ? AND enabled = 1
+             AND quota_mode = 'pulls' AND quota_limit = ?
+         )
+         RETURNING ok_count`
+    ).bind(periodKey, now, outputId, expectedVersion, tokenHash, limit, expectedVersion, tokenHash, limit).first<Row>();
+    if (row) return 'ok';
+    const current = await getOutputById(db, outputId);
+    if (!current
+        || Number(current.version) !== expectedVersion
+        || String(current.token_hash) !== tokenHash
+        || Number(current.enabled) !== 1
+        || String(current.quota_mode) !== 'pulls'
+        || Number(current.quota_limit) !== limit) {
+        return 'conflict';
+    }
+    return 'exhausted';
+}
+
+export async function touchOutputLastPullCas(
+    db: D1DatabaseLike,
+    id: number,
+    expectedVersion: number,
+    tokenHash: string,
+    now: number
+): Promise<boolean> {
+    const row = await db.prepare(
+        `UPDATE outputs SET last_pull_at = ?, updated_at = ?
+         WHERE id = ? AND version = ? AND token_hash = ? AND enabled = 1
+         RETURNING id`
+    ).bind(now, now, id, expectedVersion, tokenHash).first<Row>();
     return Boolean(row);
 }
 
