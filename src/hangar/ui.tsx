@@ -15,7 +15,7 @@ a{color:var(--ink)}a:hover{color:#000}button:hover,a:hover{filter:brightness(.96
 table.t{width:100%;border-collapse:collapse;background:var(--card);border:1px solid var(--line);border-radius:10px;overflow:hidden}
 table.t th{background:var(--head);text-align:left;font-weight:600;padding:9px 12px;border-bottom:1px solid var(--line);font-size:13px}
 table.t td{padding:9px 12px;border-bottom:1px solid var(--line);vertical-align:top}table.t tr:last-child td{border-bottom:none}
-.btn{display:inline-block;background:var(--dark);color:#fff;border:0;border-radius:6px;padding:8px 14px;font-size:14px;cursor:pointer;text-decoration:none}
+.btn{display:inline-block;background:var(--dark);color:#fff;border:0;border-radius:6px;padding:8px 14px;font-size:14px;cursor:pointer;text-decoration:none;white-space:nowrap}
 .btn.yellow{background:var(--yellow);color:var(--ink);font-weight:700}.btn.ghost{background:transparent;color:var(--ink);border:1px solid var(--edge)}.btn.danger{background:var(--err);color:#fff}.btn.small{padding:4px 10px;font-size:13px}
 input,select,textarea{width:100%;padding:8px 10px;border:1px solid var(--edge);border-radius:6px;font:inherit;background:#fff;color:var(--ink)}
 label{display:block;font-size:13px;color:var(--sub);margin:10px 0 4px}.row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}.row>*{flex:1}

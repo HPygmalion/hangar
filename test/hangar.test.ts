@@ -196,6 +196,19 @@ describe('Hangar app + D1 gateway', () => {
         const detail = await app.fetch(new Request(`http://hangar.test/admin/sources/${added.source.id}`, { headers: { Cookie: cookie } }), env);
         expect(detail.status).toBe(200);
         assertScriptsCompile(await detail.text(), '/admin/sources/:id');
+        const templatesRes2 = await app.fetch(new Request('http://hangar.test/admin/api/templates', { headers: { Cookie: cookie } }), env);
+        const templates = await templatesRes2.json() as { templates: Array<{ id: number }> };
+        const createdOut = await app.fetch(new Request('http://hangar.test/admin/api/outputs', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Cookie: cookie },
+            body: JSON.stringify({ name: 'Edit-Check', format: 'clash', selection: { sources: [added.source.id], mode: 'all' }, policyTemplateId: templates.templates[0]?.id, quotaMode: 'none' }),
+        }), env);
+        const created = await createdOut.json() as { output: { id: number } };
+        const editPage = await app.fetch(new Request(`http://hangar.test/admin/outputs/${created.output.id}/edit`, { headers: { Cookie: cookie } }), env);
+        expect(editPage.status).toBe(200);
+        const editHtml = await editPage.text();
+        expect(editHtml).toContain('编辑出口');
+        assertScriptsCompile(editHtml, '/admin/outputs/:id/edit');
     });
 
     it('login, add self source, create output, pull formats, quota and rotation work end to end', async () => {

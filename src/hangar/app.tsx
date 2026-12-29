@@ -238,6 +238,21 @@ export function createHangarApp(deps: { fetchText?: typeof safeFetchText } = {})
         return c.html(renderNewOutputPage(sources, templates));
     });
 
+    app.get('/admin/outputs/:id/edit', async (c) => {
+        const db = (c.env as HangarEnv).DB!;
+        const output = await getOutputById(db, Number(c.req.param('id')));
+        if (!output) return c.html(<Shell title="出口不存在" active="outputs"><h1>出口不存在</h1><p><a href="/admin/outputs">返回订阅出口</a></p></Shell>, 404);
+        const sources = await listSources(db);
+        const templates = await listTemplates(db);
+        const allNodes: Array<{ sourceId: number; sourceName: string; name: string; country: string; nodeKey: string; proto: string }> = [];
+        for (const source of sources) {
+            const full = await getSource(db, Number(source.id), true);
+            const nodes = full?.nodes_json ? JSON.parse(String(full.nodes_json)) as NormalizedNode[] : [];
+            for (const node of nodes) allNodes.push({ sourceId: Number(source.id), sourceName: String(source.name), name: node.name, country: node.country, nodeKey: node.nodeKey, proto: String(node.proxy.type ?? '') });
+        }
+        return c.html(renderOutputEditPage(output, sources, templates, allNodes));
+    });
+
     app.get('/admin/pulls', async (c) => {
         const db = (c.env as HangarEnv).DB!;
         const filter = c.req.query('status') ?? 'all';
@@ -779,7 +794,7 @@ function renderSourcesPage(sources: Row[], budget: number) {
                             <td class="num">{Number(source.node_count ?? 0)} 个</td>
                             <td>{trafficText(source)}{source.traffic_stale_at ? <div class="warn">用量已过期，保留上次值</div> : null}</td>
                             <td>{Number(source.refresh_minutes ?? 0) > 0 ? `每 ${Number(source.refresh_minutes)} 分钟` : '仅手动'}<div class="sub">下次 {fmtTime(source.next_due_at)}</div></td>
-                            <td><button class="btn small ghost refresh-btn" data-id={String(source.id)} type="button">刷新</button></td>
+                            <td style="white-space:nowrap"><a class="btn small ghost" href={`/admin/sources/${source.id}`}>编辑</a>{' '}<button class="btn small ghost refresh-btn" data-id={String(source.id)} type="button">刷新</button>{' '}<button class="btn small danger src-del" data-id={String(source.id)} type="button">删除</button></td>
                         </tr>
                     ))}
                     {sources.length === 0 && <tr><td colspan={6} class="sub">还没有订阅源，先在上方添加。</td></tr>}
@@ -788,6 +803,7 @@ function renderSourcesPage(sources: Row[], budget: number) {
             <script dangerouslySetInnerHTML={{ __html: CLIENT_SCRIPT + `
 document.getElementById('addSourceBtn').onclick=async()=>{const m=document.getElementById('srcMsg');try{const j=await api('/admin/api/sources',{method:'POST',body:JSON.stringify({name:document.getElementById('srcName').value,kind:document.getElementById('srcKind').value,payload:document.getElementById('srcPayload').value,refreshMinutes:Number(document.getElementById('srcRefresh').value||0)})});m.innerHTML='<span class=ok>已保存，刷新结果：'+esc(j.refresh.status)+(j.refresh.nodeCount!==undefined?'，'+j.refresh.nodeCount+' 个节点':'')+(j.refresh.error?'，'+esc(j.refresh.error):'')+'</span>'+(j.overBudget?' <span class=warn>今日预计 '+j.dailyBudget+' 次，已超 24 次预算，将顺延。</span>':'');setTimeout(()=>location.reload(),900)}catch(e){m.innerHTML='<span class=err>'+esc(e.message)+'</span>'}};
 document.querySelectorAll('.refresh-btn').forEach(b=>b.onclick=async()=>{b.disabled=true;try{const j=await api('/admin/api/sources/'+b.dataset.id+'/refresh',{method:'POST',body:'{}'});location.reload()}catch(e){alert(e.message);b.disabled=false}});
+document.querySelectorAll('.src-del').forEach(b=>b.onclick=async()=>{if(!confirm('确定删除这个订阅源？其节点将不再进入任何出口。'))return;try{await api('/admin/api/sources/'+b.dataset.id,{method:'DELETE'});location.reload()}catch(e){alert(e.message)}});
 `}} />
         </Shell>
     );
@@ -933,6 +949,7 @@ function renderOutputsPage(outputs: Row[]) {
                             <td>{fmtTime(output.last_pull_at)}</td>
                             <td>…{String(output.token_hint ?? '')}
                                 <div style="margin-top:6px">
+                                    <a class="btn small ghost" href={`/admin/outputs/${output.id}/edit`}>编辑</a>{' '}
                                     <button class="btn small ghost out-act" data-act="preview" data-id={String(output.id)} type="button">预览配置</button>{' '}
                                     <button class="btn small ghost out-act" data-act="test-pull" data-id={String(output.id)} type="button">测试拉取</button>{' '}
                                     <button class="btn small ghost out-act" data-act="regenerate-token" data-id={String(output.id)} type="button">重新生成链接</button>{' '}
@@ -1030,6 +1047,86 @@ const j=await api('/admin/api/outputs',{method:'POST',body:JSON.stringify(body)}
 document.getElementById('newUrl').textContent=new URL(j.url,location.origin).href;gotoStep(4);
 }catch(e){m.innerHTML='<span class=err>'+esc(e.message)+'</span>'}};
 document.getElementById('copyUrlBtn').onclick=async()=>{try{await navigator.clipboard.writeText(document.getElementById('newUrl').textContent);document.getElementById('copyUrlBtn').textContent='已复制'}catch{document.getElementById('copyUrlBtn').textContent='请手动复制'}};
+`}} />
+        </Shell>
+    );
+}
+
+function renderOutputEditPage(output: Row, sources: Row[], templates: Row[], allNodes: Array<{ sourceId: number; sourceName: string; name: string; country: string; nodeKey: string; proto: string }>) {
+    let selection: { sources?: number[]; mode?: string; pins?: string[]; keyword?: string; excludeKeyword?: string } = {};
+    try { selection = JSON.parse(String(output.selection_json ?? '{}')); } catch { selection = {}; }
+    const selectedSources = new Set((selection.sources ?? []).map(Number));
+    const pins = new Set(selection.pins ?? []);
+    const mode = selection.mode ?? 'all';
+    const gib = output.quota_limit_bytes ? (Number(output.quota_limit_bytes) / 1073741824).toFixed(2) : '50';
+    return (
+        <Shell title="编辑出口" active="outputs">
+            <p><a href="/admin/outputs">← 返回订阅出口</a></p>
+            <h1>编辑出口</h1>
+            <p class="lead">格式 {String(output.format)} 创建后不可修改；其余项保存后会在下次拉取时更新。Token 不在此页更换，需要时到出口列表点“重新生成链接”。</p>
+            <div class="card">
+                <input type="hidden" id="outId" value={String(output.id)} />
+                <input type="hidden" id="outVersion" value={String(output.version)} />
+                <label>出口名称</label><input id="outName" value={String(output.name)} />
+                <label>启用状态</label>
+                <select id="outEnabled"><option value="1" selected={Number(output.enabled) === 1}>启用</option><option value="0" selected={Number(output.enabled) !== 1}>停用</option></select>
+                <label>策略模板</label>
+                <select id="outTemplate">{templates.map(t => <option value={String(t.id)} selected={Number(output.policy_template_id) === Number(t.id)}>{String(t.name)}</option>)}</select>
+                <h3>订阅源</h3>
+                {sources.map(source => <label style="color:var(--ink)"><input type="checkbox" class="src-check" value={String(source.id)} checked={selectedSources.has(Number(source.id))} style="width:auto" /> {String(source.name)} <span class="sub">{Number(source.node_count ?? 0)} 个节点</span></label>)}
+                <h3>选节点</h3>
+                <label style="color:var(--ink)"><input type="radio" name="selMode" value="all" checked={mode === 'all'} style="width:auto" /> 全部节点</label>
+                <label style="color:var(--ink)"><input type="radio" name="selMode" value="filter" checked={mode === 'filter'} style="width:auto" /> 按名称筛选</label>
+                <div class="row">
+                    <div><label>名称包含</label><input id="kwInclude" value={String(selection.keyword ?? '')} /></div>
+                    <div><label>名称不包含</label><input id="kwExclude" value={String(selection.excludeKeyword ?? '')} /></div>
+                </div>
+                <label style="color:var(--ink)"><input type="radio" name="selMode" value="pins" checked={mode === 'pins'} style="width:auto" /> 手动选择</label>
+                <div>
+                    {allNodes.map(node => (
+                        <label style="color:var(--ink);display:block">
+                            <input type="checkbox" class="pin-check" value={node.nodeKey} checked={pins.has(node.nodeKey)} style="width:auto" />{' '}
+                            <span class="badge">{node.country}</span> {node.name} <span class="sub">{node.proto} · {node.sourceName}</span>
+                        </label>
+                    ))}
+                    {allNodes.length === 0 && <p class="sub">暂无可选节点。</p>}
+                </div>
+                <h3>用量与配额</h3>
+                <div class="row">
+                    <div><label>限额方式</label>
+                        <select id="quotaMode">
+                            <option value="none" selected={String(output.quota_mode) === 'none'}>不限制</option>
+                            <option value="pulls" selected={String(output.quota_mode) === 'pulls'}>限制拉取次数</option>
+                            <option value="upstream" selected={String(output.quota_mode) === 'upstream'}>跟随机场用量</option>
+                        </select></div>
+                    <div><label>周期</label><select id="quotaPeriod"><option value="monthly" selected={String(output.quota_period) === 'monthly'}>每月</option><option value="total" selected={String(output.quota_period) === 'total'}>总量</option></select></div>
+                    <div><label>次数上限</label><input id="quotaLimit" type="number" value={output.quota_limit ? String(output.quota_limit) : '100'} /></div>
+                    <div><label>用量上限（GiB）</label><input id="quotaGiB" type="number" value={gib} /></div>
+                </div>
+                <div class="row">
+                    <div><label>客户端显示谁的用量</label>
+                        <select id="userinfoMode">
+                            <option value="none" selected={String(output.userinfo_mode) === 'none'}>不显示</option>
+                            <option value="pinned" selected={String(output.userinfo_mode) === 'pinned'}>固定源</option>
+                            <option value="auto" selected={String(output.userinfo_mode) === 'auto'}>自动第一个</option>
+                        </select></div>
+                    <div><label>绑定用量源</label>
+                        <select id="userinfoSource"><option value="">不绑定</option>{sources.filter(s => s.kind === 'airport').map(s => <option value={String(s.id)} selected={Number(output.userinfo_source_id) === Number(s.id)}>{String(s.name)}</option>)}</select></div>
+                </div>
+                <p id="editMsg"></p>
+                <p><button class="btn yellow" id="saveOutBtn" type="button">保存修改</button> <a class="btn ghost" href="/admin/outputs">取消</a></p>
+            </div>
+            <script dangerouslySetInnerHTML={{ __html: CLIENT_SCRIPT + `
+document.getElementById('saveOutBtn').onclick=async()=>{const m=document.getElementById('editMsg');try{
+const mode=document.querySelector('input[name=selMode]:checked').value;
+const selection={sources:[...document.querySelectorAll('.src-check:checked')].map(x=>Number(x.value)),mode};
+if(mode==='pins')selection.pins=[...document.querySelectorAll('.pin-check:checked')].map(x=>x.value);
+if(mode==='filter'){selection.keyword=document.getElementById('kwInclude').value.trim();selection.excludeKeyword=document.getElementById('kwExclude').value.trim()}
+const quotaMode=document.getElementById('quotaMode').value;const gib=Number(document.getElementById('quotaGiB').value||0);
+const body={version:Number(document.getElementById('outVersion').value||1),name:document.getElementById('outName').value.trim(),enabled:document.getElementById('outEnabled').value==='1',selection,policyTemplateId:document.getElementById('outTemplate').value?Number(document.getElementById('outTemplate').value):null,quotaMode,quotaPeriod:document.getElementById('quotaPeriod').value,quotaLimit:quotaMode==='pulls'?Number(document.getElementById('quotaLimit').value||0):null,quotaLimitBytes:quotaMode==='upstream'?Math.floor(gib*1073741824):null,userinfoMode:document.getElementById('userinfoMode').value,userinfoSourceId:document.getElementById('userinfoSource').value?Number(document.getElementById('userinfoSource').value):null};
+await api('/admin/api/outputs/'+document.getElementById('outId').value,{method:'PUT',body:JSON.stringify(body)});
+location.href='/admin/outputs';
+}catch(e){m.innerHTML='<span class=err>'+esc(e.message)+'</span>'}};
 `}} />
         </Shell>
     );
