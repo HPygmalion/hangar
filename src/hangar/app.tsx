@@ -81,9 +81,46 @@ function dailyBudget(sources: Row[]): number {
     }, 0);
 }
 
-async function loadNodesForSelection(db: D1DatabaseLike, selection: { sources?: number[]; mode?: string; pins?: string[]; keyword?: string; excludeKeyword?: string }): Promise<NormalizedNode[]> {
+interface OutputSelection {
+    sources?: Array<number | string>;
+    mode?: string;
+    pins?: string[];
+    keyword?: string;
+    excludeKeyword?: string;
+}
+
+function parseOutputSelection(raw: unknown): OutputSelection {
+    try {
+        const parsed = JSON.parse(String(raw ?? '{}')) as OutputSelection;
+        return parsed && typeof parsed === 'object' ? parsed : {};
+    } catch {
+        return {};
+    }
+}
+
+function selectionSourceIds(selection: OutputSelection): number[] {
+    return Array.isArray(selection.sources) ? selection.sources.map(Number) : [];
+}
+
+async function validatePinnedUserinfoSource(
+    db: D1DatabaseLike,
+    mode: string,
+    sourceId: number | null,
+    selectedSourceIds: number[]
+): Promise<string | null> {
+    if (mode !== 'pinned') return null;
+    if (!sourceId) return 'Pinned userinfo requires an enabled airport source';
+    if (!selectedSourceIds.includes(sourceId)) return 'Pinned userinfo source must be one of the selected sources';
+    const bound = await getSource(db, sourceId, true);
+    if (!bound || Number(bound.enabled) !== 1 || String(bound.kind) !== 'airport') {
+        return 'Pinned userinfo source must be an enabled airport source';
+    }
+    return null;
+}
+
+async function loadNodesForSelection(db: D1DatabaseLike, selection: OutputSelection): Promise<NormalizedNode[]> {
     const nodes: NormalizedNode[] = [];
-    for (const sourceId of (selection.sources ?? []).map(Number)) {
+    for (const sourceId of selectionSourceIds(selection)) {
         const source = await getSource(db, sourceId, true);
         if (!source || Number(source.enabled) !== 1 || !source.nodes_json) continue;
         nodes.push(...(JSON.parse(String(source.nodes_json)) as NormalizedNode[]));
@@ -100,7 +137,7 @@ async function loadNodesForSelection(db: D1DatabaseLike, selection: { sources?: 
     return result;
 }
 
-export type OutputDerivedStatus = 'ok' | 'disabled' | 'quota_exceeded' | 'no_nodes' | 'prev_cache';
+export type OutputDerivedStatus = 'ok' | 'disabled' | 'quota_exceeded' | 'no_nodes' | 'prev_cache' | 'over_limit' | 'misconfigured';
 
 export async function deriveOutputStatus(db: D1DatabaseLike, output: Row): Promise<{ status: OutputDerivedStatus; nodeCount: number; detail: string }> {
     if (Number(output.enabled) !== 1) return { status: 'disabled', nodeCount: 0, detail: '已停用' };
@@ -121,6 +158,10 @@ export async function deriveOutputStatus(db: D1DatabaseLike, output: Row): Promi
     try { selection = JSON.parse(String(output.selection_json ?? '{}')); } catch { selection = {}; }
     const nodes = await loadNodesForSelection(db, selection);
     if (nodes.length === 0) return { status: 'no_nodes', nodeCount: 0, detail: '无可用节点（来源停用或选择为空）' };
+    if (nodes.length > HANGAR_LIMITS.maxOutputNodes) return { status: 'over_limit', nodeCount: nodes.length, detail: `节点数 ${nodes.length} 超过上限 ${HANGAR_LIMITS.maxOutputNodes}` };
+    if (String(output.format) !== 'v2ray' && (!output.policy_template_id || !(await getTemplate(db, Number(output.policy_template_id))))) {
+        return { status: 'misconfigured', nodeCount: nodes.length, detail: '策略模板缺失' };
+    }
     if (String(output.cache_state ?? '') !== 'clean') return { status: 'prev_cache', nodeCount: nodes.length, detail: '缓存待更新，下次拉取将重新生成' };
     return { status: 'ok', nodeCount: nodes.length, detail: '正常' };
 }
@@ -229,7 +270,7 @@ export function createHangarApp(deps: { fetchText?: typeof safeFetchText } = {})
         const statuses = new Map<number, Awaited<ReturnType<typeof deriveOutputStatus>>>();
         for (const output of outputs) statuses.set(Number(output.id), await deriveOutputStatus(db, output));
         const pending = sources.filter(s => s.status === 'pending_review');
-        const stopped = outputs.filter(o => ['disabled', 'quota_exceeded', 'no_nodes'].includes(statuses.get(Number(o.id))?.status ?? 'ok'));
+        const stopped = outputs.filter(o => ['disabled', 'quota_exceeded', 'no_nodes', 'over_limit', 'misconfigured'].includes(statuses.get(Number(o.id))?.status ?? 'ok'));
         const stale = sources.filter(s => s.traffic_stale_at);
         const totalNodes = sources.reduce((sum, s) => sum + Number(s.node_count ?? 0), 0);
         const budget = dailyBudget(sources);
@@ -301,7 +342,7 @@ export function createHangarApp(deps: { fetchText?: typeof safeFetchText } = {})
         let stoppedOutputs = 0;
         for (const output of outputs) {
             const derived = await deriveOutputStatus(db, output);
-            if (['disabled', 'quota_exceeded', 'no_nodes'].includes(derived.status)) stoppedOutputs += 1;
+            if (['disabled', 'quota_exceeded', 'no_nodes', 'over_limit', 'misconfigured'].includes(derived.status)) stoppedOutputs += 1;
         }
         return c.json({
             sources: sources.length,
@@ -370,7 +411,10 @@ export function createHangarApp(deps: { fetchText?: typeof safeFetchText } = {})
         if (body.refreshMinutes !== undefined) {
             const minutes = Math.max(0, Math.floor(Number(body.refreshMinutes) || 0));
             fields.refresh_minutes = minutes;
-            fields.next_due_at = minutes > 0 ? nowSeconds() + minutes * 60 : null;
+            const existing = await getSource(db, id, true);
+            if (minutes !== Number(existing?.refresh_minutes ?? 0)) {
+                fields.next_due_at = minutes > 0 ? nowSeconds() + minutes * 60 : null;
+            }
         }
         if (body.payload !== undefined && String(body.payload).trim()) {
             const source = await getSource(db, id, true);
@@ -537,8 +581,11 @@ export function createHangarApp(deps: { fetchText?: typeof safeFetchText } = {})
         const format = String(body.format ?? '');
         if (!name) return jsonError(c, 400, 'name is required');
         if (!['clash', 'singbox', 'surge', 'v2ray'].includes(format)) return jsonError(c, 400, 'format must be clash, singbox, surge or v2ray');
-        const selection = (body.selection ?? {}) as { sources?: number[]; mode?: string };
-        if (!Array.isArray(selection.sources) || selection.sources.length === 0) return jsonError(c, 400, 'selection.sources is required');
+        const selection = (body.selection ?? {}) as OutputSelection;
+        const selectedSourceIds = selectionSourceIds(selection);
+        if (selectedSourceIds.length === 0 || !selectedSourceIds.every(id => Number.isInteger(id) && id > 0)) {
+            return jsonError(c, 400, 'selection.sources is required');
+        }
         const policyTemplateId = body.policyTemplateId === undefined || body.policyTemplateId === null ? null : Number(body.policyTemplateId);
         if (format !== 'v2ray') {
             if (!policyTemplateId) return jsonError(c, 400, 'policyTemplateId is required for this format');
@@ -554,7 +601,9 @@ export function createHangarApp(deps: { fetchText?: typeof safeFetchText } = {})
         if (quotaMode === 'upstream' && (userinfoMode !== 'pinned' || !userinfoSourceId)) {
             return jsonError(c, 400, 'Upstream quota requires pinned userinfo source');
         }
-        const selectedNodes = await loadNodesForSelection(db, selection as { sources?: number[]; mode?: string; pins?: string[]; keyword?: string; excludeKeyword?: string });
+        const pinnedError = await validatePinnedUserinfoSource(db, userinfoMode, userinfoSourceId, selectedSourceIds);
+        if (pinnedError) return jsonError(c, 400, pinnedError);
+        const selectedNodes = await loadNodesForSelection(db, selection);
         if (selectedNodes.length === 0) return jsonError(c, 400, 'Selection matches zero nodes');
         if (selectedNodes.length > HANGAR_LIMITS.maxOutputNodes) {
             return jsonError(c, 400, `Output selection exceeds the ${HANGAR_LIMITS.maxOutputNodes}-node limit`, { count: selectedNodes.length });
@@ -604,6 +653,12 @@ export function createHangarApp(deps: { fetchText?: typeof safeFetchText } = {})
         const nextUserinfoMode = body.userinfoMode !== undefined ? String(body.userinfoMode) : String(existing.userinfo_mode);
         const nextSource = body.userinfoSourceId !== undefined ? (body.userinfoSourceId ? Number(body.userinfoSourceId) : null) : (existing.userinfo_source_id ? Number(existing.userinfo_source_id) : null);
         if (!['pinned', 'auto', 'none'].includes(nextUserinfoMode)) return jsonError(c, 400, 'Invalid userinfoMode');
+        const existingSelection = parseOutputSelection(existing.selection_json);
+        const selectionChanged = body.selection !== undefined;
+        const nextSelection = selectionChanged ? (body.selection as OutputSelection) : existingSelection;
+        if (!nextSelection || typeof nextSelection !== 'object') return jsonError(c, 400, 'Invalid selection');
+        const nextSourceIds = selectionSourceIds(nextSelection);
+        const userinfoChanged = body.userinfoMode !== undefined || body.userinfoSourceId !== undefined;
         if (nextQuotaMode === 'pulls') {
             const nextLimit = body.quotaLimit !== undefined ? Number(body.quotaLimit) : Number(existing.quota_limit ?? 0);
             if (!Number.isFinite(nextLimit) || nextLimit <= 0) return jsonError(c, 400, 'quotaLimit must be positive');
@@ -616,6 +671,10 @@ export function createHangarApp(deps: { fetchText?: typeof safeFetchText } = {})
                 return jsonError(c, 409, 'Upstream quota is enabled: turn off the soft limit before changing its traffic source');
             }
         }
+        if (selectionChanged || userinfoChanged || body.quotaMode !== undefined) {
+            const pinnedError = await validatePinnedUserinfoSource(db, nextUserinfoMode, nextSource, nextSourceIds);
+            if (pinnedError) return jsonError(c, 400, pinnedError);
+        }
         if (String(existing.format) !== 'v2ray') {
             const nextTemplateId = body.policyTemplateId !== undefined
                 ? (body.policyTemplateId ? Number(body.policyTemplateId) : null)
@@ -624,14 +683,19 @@ export function createHangarApp(deps: { fetchText?: typeof safeFetchText } = {})
                 return jsonError(c, 400, 'policyTemplateId is required for this format');
             }
         }
-        if (body.selection !== undefined) {
-            const nextSelection = body.selection as { sources?: number[]; mode?: string; pins?: string[]; keyword?: string; excludeKeyword?: string };
+        if (selectionChanged) {
+            if (nextSourceIds.length === 0 || !nextSourceIds.every(id => Number.isInteger(id) && id > 0)) {
+                return jsonError(c, 400, 'Selection must include at least one source');
+            }
             const selectedNodes = await loadNodesForSelection(db, nextSelection);
             if (selectedNodes.length > HANGAR_LIMITS.maxOutputNodes) {
                 return jsonError(c, 400, `Output selection exceeds the ${HANGAR_LIMITS.maxOutputNodes}-node limit`, { count: selectedNodes.length });
             }
             if (selectedNodes.length === 0) {
-                const retainedStalePins = nextSelection.mode === 'pins' && Array.isArray(nextSelection.pins) && nextSelection.pins.length > 0;
+                const existingPins = existingSelection.mode === 'pins' && Array.isArray(existingSelection.pins) ? existingSelection.pins : [];
+                const nextPins = Array.isArray(nextSelection.pins) ? nextSelection.pins : [];
+                const retainedStalePins = nextSelection.mode === 'pins' && nextPins.length > 0
+                    && nextPins.every(pin => existingPins.includes(pin));
                 if (!retainedStalePins) return jsonError(c, 400, 'Selection matches zero nodes');
             }
         }
@@ -710,6 +774,8 @@ export function createHangarApp(deps: { fetchText?: typeof safeFetchText } = {})
         if (derived.status === 'disabled') return c.json({ status: 403, reason: 'disabled', publicMsg: 'Subscription disabled', internalReason: 'disabled' });
         if (derived.status === 'quota_exceeded') return c.json({ status: 403, reason: 'quota_exceeded', publicMsg: 'Subscription quota exceeded', internalReason: derived.detail });
         if (derived.status === 'no_nodes') return c.json({ status: 503, reason: 'no_nodes', publicMsg: 'No nodes available', internalReason: 'selection matched zero enabled nodes' });
+        if (derived.status === 'over_limit') return c.json({ status: 503, reason: 'over_limit', publicMsg: 'Subscription exceeds node limit', internalReason: derived.detail });
+        if (derived.status === 'misconfigured') return c.json({ status: 503, reason: 'missing_policy_template', publicMsg: 'Subscription is misconfigured', internalReason: derived.detail });
         if (String(output.format) !== 'v2ray' && output.policy_template_id && !(await getTemplate(db, Number(output.policy_template_id)))) {
             return c.json({ status: 503, reason: 'missing_policy_template', publicMsg: 'Subscription is misconfigured', internalReason: 'policy template missing' });
         }
@@ -815,6 +881,7 @@ async function renderOverview(c: Context<AppEnv>, data: {
 function renderSourcesPage(sources: Row[], budget: number) {
     const usedHours = new Set<number>();
     for (const source of sources) {
+        if (!(Number(source.refresh_minutes ?? 0) > 0)) continue;
         if (Number(source.next_due_at ?? 0) > 0) usedHours.add(new Date(Number(source.next_due_at) * 1000).getHours());
         if (Number(source.last_fetch_at ?? 0) > 0) usedHours.add(new Date(Number(source.last_fetch_at) * 1000).getHours());
     }
@@ -906,18 +973,18 @@ function renderSourceDetailPage(source: Row) {
                 </div>
                 <div class="card">
                     <h3 style="margin-top:0">处理规则（从上到下依次执行）</h3>
-                    <p class="sub">只在刷新或保存时计算，不影响客户端拉取速度。正则非法会在保存时被拦下。</p>
+                    <p class="sub">只在刷新或保存时计算，不影响客户端拉取速度。正则非法会在保存时被拦下。{isPending && <span class="warn">有待确认快照时先接受或丢弃，再改处理规则。</span>}</p>
                     <div class="row" style="margin-bottom:8px">
-                        <button class="btn small ghost preset-op" data-op="exclude" type="button">排除节点</button>
-                        <button class="btn small ghost preset-op" data-op="include" type="button">只保留匹配</button>
-                        <button class="btn small ghost preset-op" data-op="replace" type="button">替换名称</button>
-                        <button class="btn small ghost preset-op" data-op="badge" type="button">添加地区标识</button>
-                        <button class="btn small ghost preset-op" data-op="sort" type="button">按名称排序</button>
-                        <button class="btn small ghost preset-op" data-op="dedupe" type="button">去重</button>
+                        <button class="btn small ghost preset-op" data-op="exclude" type="button" disabled={isPending}>排除节点</button>
+                        <button class="btn small ghost preset-op" data-op="include" type="button" disabled={isPending}>只保留匹配</button>
+                        <button class="btn small ghost preset-op" data-op="replace" type="button" disabled={isPending}>替换名称</button>
+                        <button class="btn small ghost preset-op" data-op="badge" type="button" disabled={isPending}>添加地区标识</button>
+                        <button class="btn small ghost preset-op" data-op="sort" type="button" disabled={isPending}>按名称排序</button>
+                        <button class="btn small ghost preset-op" data-op="dedupe" type="button" disabled={isPending}>去重</button>
                     </div>
-                    <textarea id="opsJson" rows={10}>{String(source.ops_json ?? '[]')}</textarea>
+                    <textarea id="opsJson" rows={10} disabled={isPending}>{String(source.ops_json ?? '[]')}</textarea>
                     <div class="row" style="margin-top:10px">
-                        <button class="btn" id="saveOpsBtn" type="button">保存规则并重算</button>
+                        <button class="btn" id="saveOpsBtn" type="button" disabled={isPending}>保存规则并重算</button>
                     </div>
                     <p id="opsMsg"></p>
                 </div>
@@ -935,7 +1002,7 @@ async function saveConn(){const m=document.getElementById('connMsg');try{await a
 document.getElementById('saveConnBtn').onclick=saveConn;
 document.getElementById('refreshBtn').onclick=async()=>{try{const j=await api('/admin/api/sources/'+id+'/refresh',{method:'POST',body:'{}'});location.reload()}catch(e){alert(e.message)}};
 const presets={exclude:{op:'filter_exclude',pattern:'官网|剩余流量|过期'},include:{op:'filter_include',value:''},replace:{op:'regex_replace',pattern:'\\\\s*·\\\\s*IEPL|\\\\s*\\\\d+\\\\.\\\\d+x',replacement:''},badge:{op:'region_badge'},sort:{op:'sort',field:'name',order:'asc'},dedupe:{op:'dedupe'}};
-document.querySelectorAll('.preset-op').forEach(b=>b.onclick=()=>{const ta=document.getElementById('opsJson');let arr=[];try{arr=JSON.parse(ta.value||'[]')}catch{arr=[]}arr.push(presets[b.dataset.op]);ta.value=JSON.stringify(arr,null,2)});
+document.querySelectorAll('.preset-op').forEach(b=>b.onclick=()=>{const ta=document.getElementById('opsJson');if(ta.disabled)return;let arr=[];try{arr=JSON.parse(ta.value||'[]')}catch{arr=[]}arr.push(presets[b.dataset.op]);ta.value=JSON.stringify(arr,null,2)});
 document.getElementById('saveOpsBtn').onclick=async()=>{const m=document.getElementById('opsMsg');try{const ops=JSON.parse(document.getElementById('opsJson').value||'[]');const j=await api('/admin/api/sources/'+id+'/operators',{method:'PUT',body:JSON.stringify({operators:ops})});m.innerHTML='<span class=ok>规则已保存（版本 '+j.opsVersion+'），重算：'+esc(j.refreshStatus)+'</span>';setTimeout(()=>location.reload(),700)}catch(e){m.innerHTML='<span class=err>'+esc(e.message)+'</span>'}};
 const acceptBtn=document.getElementById('acceptBtn');if(acceptBtn)acceptBtn.onclick=async()=>{try{await api('/admin/api/sources/'+id+'/accept-pending',{method:'POST',body:'{}'});location.reload()}catch(e){alert(e.message)}};
 const discardBtn=document.getElementById('discardBtn');if(discardBtn)discardBtn.onclick=async()=>{try{await api('/admin/api/sources/'+id+'/discard-pending',{method:'POST',body:'{}'});location.reload()}catch(e){alert(e.message)}};
@@ -1087,18 +1154,22 @@ function renderNewOutputPage(sources: Row[], templates: Row[]) {
                 <h3 style="margin-top:0">出口已创建</h3>
                 <p class="warn">现在复制链接，离开后不再显示。</p>
                 <p class="mono" id="newUrl" style="background:#F6F7F8;border:1px solid #D5DADD;border-radius:8px;padding:12px;user-select:all"></p>
-                <p><button class="btn" id="copyUrlBtn" type="button">复制链接</button> <a class="btn ghost" href="/admin/outputs">我已保存，返回列表</a></p>
+                <p><button class="btn" id="copyUrlBtn" type="button">复制链接</button> <a class="btn ghost" id="savedLinkBtn" href="/admin/outputs">我已保存，返回列表</a></p>
             </div>
             <script dangerouslySetInnerHTML={{ __html: CLIENT_SCRIPT + `
 function gotoStep(n){document.querySelectorAll('.step').forEach(s=>s.classList.toggle('on',s.dataset.step===String(n)));document.querySelectorAll('[data-dot]').forEach(d=>d.classList.toggle('on',Number(d.dataset.dot)<=n))}
 document.querySelectorAll('[data-back]').forEach(b=>b.onclick=()=>gotoStep(Number(b.dataset.back)));
-async function loadNodes(){const ids=[...document.querySelectorAll('.src-check:checked')].map(x=>Number(x.value));const j=await api('/admin/api/nodes');const pool=j.nodes.filter(n=>ids.includes(n.sourceId));const box=document.getElementById('nodePool');if(!pool.length){box.innerHTML='<span class=sub>暂无可选节点</span>';return}box.innerHTML=pool.map((n,i)=>'<label style="color:var(--ink);display:block"><input type=checkbox class=pin-check value="'+esc(n.nodeKey)+'" style="width:auto" /> <span class=badge>'+esc(n.country)+'</span> '+esc(n.name)+' <span class=sub>'+esc(n.proto)+' · '+esc(n.sourceName)+'</span></label>').join('')}
-document.querySelectorAll('.src-check').forEach(x=>x.onchange=loadNodes);loadNodes();
+const airportEnabledIds=new Set(${JSON.stringify(sources.filter(s => s.kind === 'airport' && Number(s.enabled) === 1).map(s => Number(s.id)))});
+let nodeLoadSeq=0;
+async function loadNodes(){const seq=++nodeLoadSeq;const prevChecked=new Set([...document.querySelectorAll('.pin-check:checked')].map(x=>x.value));const ids=[...document.querySelectorAll('.src-check:checked')].map(x=>Number(x.value));const j=await api('/admin/api/nodes');if(seq!==nodeLoadSeq)return;const pool=j.nodes.filter(n=>ids.includes(n.sourceId));const box=document.getElementById('nodePool');if(!pool.length){box.innerHTML='<span class=sub>暂无可选节点</span>';return}box.innerHTML=pool.map((n,i)=>'<label style="color:var(--ink);display:block"><input type=checkbox class=pin-check value="'+esc(n.nodeKey)+'"'+(prevChecked.has(n.nodeKey)?' checked':'')+' style="width:auto" /> <span class=badge>'+esc(n.country)+'</span> '+esc(n.name)+' <span class=sub>'+esc(n.proto)+' · '+esc(n.sourceName)+'</span></label>').join('')}
+function syncUserinfo(resetMode){const selected=new Set([...document.querySelectorAll('.src-check:checked')].map(x=>x.value));const sel=document.getElementById('userinfoSource');const current=sel.value;let valid=false;[...sel.options].forEach(o=>{if(!o.value)return;const keep=selected.has(o.value)&&airportEnabledIds.has(Number(o.value));o.hidden=!keep;o.disabled=!keep;if(keep&&o.value===current)valid=true});if(current&&!valid){sel.value='';if(resetMode)document.getElementById('userinfoMode').value='none'}}
+document.querySelectorAll('.src-check').forEach(x=>x.onchange=()=>{loadNodes();syncUserinfo(true)});
+loadNodes();syncUserinfo(false);
 function syncNewOutputFields(){const f=document.getElementById('outFormat').value;const tpl=document.getElementById('outTemplate');tpl.disabled=f==='v2ray';tpl.closest('div')?.querySelector('label')&&(tpl.previousElementSibling&&(tpl.previousElementSibling.style.opacity=f==='v2ray'?'0.5':'1'));
 const q=document.getElementById('quotaMode').value;const showPulls=q==='pulls',showUp=q==='upstream';document.getElementById('quotaLimit').closest('div').style.display=showPulls?'':'none';document.getElementById('quotaPeriod').closest('div').style.display=showPulls?'':'none';document.getElementById('quotaGiB').closest('div').style.display=showUp?'':'none'}
 document.getElementById('outFormat').onchange=syncNewOutputFields;document.getElementById('quotaMode').onchange=syncNewOutputFields;syncNewOutputFields();
-const firstAirport=document.querySelector('#userinfoSource option[value]:not([value=""])');if(firstAirport){document.getElementById('userinfoMode').value='pinned';document.getElementById('userinfoSource').value=firstAirport.value}
-window.addEventListener('beforeunload',e=>{if(document.querySelector('.step[data-step="4"]')?.classList.contains('on')){e.preventDefault()}});
+let linkSaved=false;document.getElementById('savedLinkBtn').onclick=()=>{linkSaved=true};
+window.addEventListener('beforeunload',e=>{if(!linkSaved&&document.querySelector('.step[data-step="4"]')?.classList.contains('on')){e.preventDefault()}});
 document.getElementById('toStep2').onclick=()=>{if(!document.querySelector('.src-check:checked')){alert('至少选择一个订阅源');return}gotoStep(2)};
 document.getElementById('toStep3').onclick=()=>{if(!document.getElementById('outName').value.trim()){alert('请填写出口名称');return}gotoStep(3)};
 document.getElementById('createOutBtn').onclick=async()=>{const m=document.getElementById('outMsg');try{
@@ -1196,6 +1267,11 @@ function renderOutputEditPage(output: Row, sources: Row[], templates: Row[], all
                 <p><button class="btn yellow" id="saveOutBtn" type="button">保存修改</button> <a class="btn ghost" href="/admin/outputs">取消</a></p>
             </div>
             <script dangerouslySetInnerHTML={{ __html: CLIENT_SCRIPT + `
+const airportEnabledIds=new Set(${JSON.stringify(sources.filter(s => s.kind === 'airport' && Number(s.enabled) === 1).map(s => Number(s.id)))});
+function syncUserinfo(resetMode){const selected=new Set([...document.querySelectorAll('.src-check:checked')].map(x=>x.value));const sel=document.getElementById('userinfoSource');const current=sel.value;let valid=false;[...sel.options].forEach(o=>{if(!o.value)return;const keep=selected.has(o.value)&&airportEnabledIds.has(Number(o.value));o.hidden=!keep;o.disabled=!keep;if(keep&&o.value===current)valid=true});if(current&&!valid){sel.value='';if(resetMode)document.getElementById('userinfoMode').value='none'}}
+document.querySelectorAll('.src-check').forEach(x=>x.onchange=()=>syncUserinfo(true));
+document.getElementById('userinfoMode').onchange=()=>syncUserinfo(false);
+syncUserinfo(false);
 let dirty=false;document.querySelectorAll('input,select,textarea').forEach(el=>el.addEventListener('input',()=>{dirty=true}));document.querySelectorAll('input,select,textarea').forEach(el=>el.addEventListener('change',()=>{dirty=true}));
 window.addEventListener('beforeunload',e=>{if(dirty){e.preventDefault();e.returnValue=''}});
 document.getElementById('saveOutBtn').onclick=async()=>{const m=document.getElementById('editMsg');try{

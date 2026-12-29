@@ -2,8 +2,8 @@ import { sha256Hex } from './crypto.js';
 import { HANGAR_LIMITS } from '../config/hangarLimits.js';
 import { renderFromNodesAndTemplate } from './render.js';
 import {
-    getOutputByPrevTokenHash, getOutputByTokenHash, getPrevCache, getSource, getTemplate,
-    nowSeconds, periodKeyFor, quotaCount, recordPull, setPrevCache, tryConsumeQuota,
+    claimRenderAndRotatePrev, getOutputByPrevTokenHash, getOutputByTokenHash, getPrevCache, getSource, getTemplate,
+    nowSeconds, periodKeyFor, quotaCount, recordPull, tryConsumeQuota,
     updateOutputColumns, updateOutputRenderCas, type Row,
 } from './store.js';
 import type { D1DatabaseLike, NormalizedNode, OutputFormat, TrafficInfo } from './types.js';
@@ -22,6 +22,7 @@ export interface GatewayResult {
 }
 
 const RENDER_LEASE_SECONDS = 120;
+const MAX_PULL_ATTEMPTS = 3;
 
 function byteLength(text: string): number {
     return new TextEncoder().encode(text).byteLength;
@@ -86,6 +87,10 @@ function textResult(status: number, body: string, cachePath = 'none'): GatewayRe
 }
 
 export async function handleSubPull(db: D1DatabaseLike, token: string, meta: PullMeta = {}): Promise<GatewayResult> {
+    return handleSubPullAttempt(db, token, meta, 1);
+}
+
+async function handleSubPullAttempt(db: D1DatabaseLike, token: string, meta: PullMeta, attempt: number): Promise<GatewayResult> {
     const now = nowSeconds();
     const tokenHash = await sha256Hex(token);
     const output = await getOutputByTokenHash(db, tokenHash);
@@ -131,6 +136,10 @@ export async function handleSubPull(db: D1DatabaseLike, token: string, meta: Pul
         await recordPull(db, { outputId, status: 'error', internalReason: `output_node_limit_exceeded:${nodes.length}`, publicMsg: 'Subscription exceeds node limit', ua: meta.ua, ip: meta.ip });
         return textResult(503, '503 subscription exceeds node limit', 'none');
     }
+    if (nodes.length === 0) {
+        await recordPull(db, { outputId, status: 'error', internalReason: 'no_nodes', publicMsg: 'No nodes available', ua: meta.ua, ip: meta.ip });
+        return textResult(503, '503 no nodes available', 'none');
+    }
     let templatePart = '';
     let template: { base_preset: string; group_by_country: boolean; auto_select: boolean; custom_rules_json: string } | null = null;
     if (format !== 'v2ray') {
@@ -158,6 +167,10 @@ export async function handleSubPull(db: D1DatabaseLike, token: string, meta: Pul
     } else {
         const prev = await getPrevCache(db, outputId);
         const prevBody = typeof prev?.rendered_cache === 'string' && prev.rendered_cache.length > 0 ? String(prev.rendered_cache) : null;
+        const lastGoodBody = typeof output.rendered_cache === 'string' && output.rendered_cache.length > 0 ? String(output.rendered_cache) : prevBody;
+        const retryFresh = () => attempt < MAX_PULL_ATTEMPTS
+            ? handleSubPullAttempt(db, token, meta, attempt + 1)
+            : null;
         const startedAt = Number(output.render_started_at ?? 0);
         const seq = Number(output.render_seq ?? 0);
         const backoffUntil = Number(output.render_backoff_until ?? 0);
@@ -167,22 +180,13 @@ export async function handleSubPull(db: D1DatabaseLike, token: string, meta: Pul
         if (!inBackoff && nodes.length > 0 && (template || format === 'v2ray')) {
             // Persist the render attempt BEFORE rendering so a hard kill can
             // be inferred (and backed off) by the next request.
-            const claimed = await db.prepare(
-                `UPDATE outputs SET cache_state = 'rendering', render_seq = render_seq + 1, render_started_at = ?, render_backoff_until = NULL
-                 WHERE id = ? AND render_seq = ? AND (cache_state != 'clean' OR cache_key IS NULL OR cache_key != ?) RETURNING render_seq`
-            ).bind(now, outputId, seq, cacheKey).first<{ render_seq: number }>();
-            if (claimed) {
-                if (typeof output.rendered_cache === 'string' && output.rendered_cache.length > 0) {
-                    try { await setPrevCache(db, outputId, String(output.cache_key ?? ''), String(output.rendered_cache), Number(output.cache_rendered_at ?? now)); } catch { /* render attempt still continues */ }
-                }
+            const claimedSeq = await claimRenderAndRotatePrev(db, outputId, Number(output.version ?? 1), seq, now, cacheKey);
+            if (claimedSeq !== null) {
                 try {
                     const rendered = await renderFromNodesAndTemplate(nodes, template ?? { base_preset: 'minimal', group_by_country: false, auto_select: false, custom_rules_json: '[]' }, format);
                     const bytes = byteLength(rendered);
                     if (bytes > HANGAR_LIMITS.maxRenderedCacheBytes) throw new Error('Rendered cache exceeds the size limit');
-                    if (typeof output.rendered_cache === 'string' && output.rendered_cache.length > 0) {
-                        await setPrevCache(db, outputId, String(output.cache_key ?? ''), String(output.rendered_cache), Number(output.cache_rendered_at ?? now));
-                    }
-                    await updateOutputRenderCas(db, outputId, {
+                    const committed = await updateOutputRenderCas(db, outputId, {
                         rendered_cache: rendered,
                         cache_bytes: bytes,
                         cache_key: cacheKey,
@@ -190,25 +194,41 @@ export async function handleSubPull(db: D1DatabaseLike, token: string, meta: Pul
                         cache_rendered_at: now,
                         render_started_at: null,
                         render_backoff_until: null,
-                    }, Number(claimed.render_seq));
-                    body = rendered;
-                    cachePath = 'lazy';
+                        render_seq: 0,
+                    }, claimedSeq, Number(output.version ?? 1));
+                    if (!committed) {
+                        const retried = retryFresh();
+                        if (retried) return retried;
+                        await recordPull(db, { outputId, status: 'error', internalReason: 'render_cas_conflict', publicMsg: 'Subscription changed during render', ua: meta.ua, ip: meta.ip });
+                        return textResult(503, '503 subscription changed, retry', 'none');
+                    } else {
+                        body = rendered;
+                        cachePath = 'lazy';
+                    }
                 } catch (error) {
-                    await updateOutputRenderCas(db, outputId, {
+                    const failed = await updateOutputRenderCas(db, outputId, {
                         cache_state: 'dirty',
-                        render_backoff_until: now + backoffSeconds(Number(claimed.render_seq)),
+                        render_backoff_until: now + backoffSeconds(claimedSeq),
                         render_started_at: null,
-                    }, Number(claimed.render_seq));
-                    body = prevBody;
-                    cachePath = prevBody ? 'prev' : 'none';
+                    }, claimedSeq, Number(output.version ?? 1));
+                    if (!failed) {
+                        const retried = retryFresh();
+                        if (retried) return retried;
+                        await recordPull(db, { outputId, status: 'error', internalReason: 'render_cas_conflict', publicMsg: 'Subscription changed during render', ua: meta.ua, ip: meta.ip });
+                        return textResult(503, '503 subscription changed, retry', 'none');
+                    }
+                    body = lastGoodBody;
+                    cachePath = lastGoodBody ? 'prev' : 'none';
                     if (!body) {
                         await recordPull(db, { outputId, status: 'error', internalReason: error instanceof Error ? error.message.slice(0, 300) : 'render_failed', publicMsg: 'Subscription render failed', ua: meta.ua, ip: meta.ip });
                         return textResult(503, '503 subscription unavailable', 'none');
                     }
                 }
             } else {
-                body = prevBody;
-                cachePath = prevBody ? 'prev' : 'none';
+                const retried = retryFresh();
+                if (retried) return retried;
+                await recordPull(db, { outputId, status: 'error', internalReason: 'render_claim_conflict', publicMsg: 'Subscription changed during render', ua: meta.ua, ip: meta.ip });
+                return textResult(503, '503 subscription changed, retry', 'none');
             }
         } else {
             body = prevBody;

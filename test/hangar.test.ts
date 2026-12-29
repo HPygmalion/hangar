@@ -5,11 +5,14 @@ import { applyOperators } from '../src/hangar/operators.js';
 import { normalizeProxies } from '../src/hangar/intake.js';
 import { assertSafeUrl, SafeFetchError, safeFetchText } from '../src/hangar/safeFetch.js';
 import { renderFromNodesAndTemplate } from '../src/hangar/render.js';
-import { createHangarApp, applyHangarMigrations } from '../src/hangar/app.js';
-import { createOutput, listSources, tryConsumeQuota } from '../src/hangar/store.js';
+import { createHangarApp, applyHangarMigrations, deriveOutputStatus } from '../src/hangar/app.js';
+import {
+    claimRenderAndRotatePrev, createOutput, createTemplate, getPrevCache, listSources, quotaCount,
+    tryConsumeQuota, updateOutputRenderCas, updateTemplate, type Row,
+} from '../src/hangar/store.js';
 import { handleSubPull } from '../src/hangar/gateway.js';
 import { randomToken } from '../src/hangar/crypto.js';
-import type { D1DatabaseLike, HangarEnv } from '../src/hangar/types.js';
+import type { D1DatabaseLike, D1PreparedStatement, HangarEnv, NormalizedNode } from '../src/hangar/types.js';
 
 const TEST_ENV: HangarEnv = {
     ADMIN_PASSWORD: 'test-admin-<MASKED_SECRET_001>-only',
@@ -42,6 +45,100 @@ async function loginCookie(app: ReturnType<typeof createHangarApp>): Promise<str
     }), hangarEnv());
     expect(res.status).toBe(200);
     return res.headers.get('set-cookie')?.split(';')[0] ?? '';
+}
+
+async function makeNodes(prefix: string, count: number): Promise<NormalizedNode[]> {
+    return normalizeProxies(Array.from({ length: count }, (_, index) => ({
+        tag: `${prefix}-${String(index + 1).padStart(3, '0')}`,
+        type: 'shadowsocks',
+        server: `${prefix.toLowerCase().replace(/[^a-z0-9]/g, '') || 'node'}-${index + 1}.example.com`,
+        server_port: 443,
+        method: 'aes-128-gcm',
+        password: 'pw',
+    })));
+}
+
+async function insertSourceRow(database: D1DatabaseLike, input: {
+    name: string;
+    kind?: 'airport' | 'self';
+    enabled?: number;
+    refreshMinutes?: number;
+    nodes?: NormalizedNode[];
+    snapshotHash?: string;
+    status?: string;
+    nextDueAt?: number | null;
+    lastFetchAt?: number | null;
+}): Promise<number> {
+    const nodes = input.nodes ?? await makeNodes(input.name, 1);
+    const now = Math.floor(Date.now() / 1000);
+    const row = await database.prepare(
+        `INSERT INTO sources (name, kind, enabled, refresh_minutes, nodes_json, node_count, snapshot_hash, status, next_due_at, last_fetch_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`
+    ).bind(
+        input.name, input.kind ?? 'self', input.enabled ?? 1, input.refreshMinutes ?? 0,
+        JSON.stringify(nodes), nodes.length, input.snapshotHash ?? `${input.name}-hash`,
+        input.status ?? 'idle', input.nextDueAt ?? null, input.lastFetchAt ?? null, now, now
+    ).first<{ id: number }>();
+    if (!row) throw new Error('Failed to insert test source');
+    return Number(row.id);
+}
+
+async function defaultTemplateId(database: D1DatabaseLike): Promise<number> {
+    const row = await database.prepare('SELECT id FROM policy_templates WHERE is_default = 1 ORDER BY id ASC LIMIT 1').first<{ id: number }>();
+    if (!row) throw new Error('Missing default template');
+    return Number(row.id);
+}
+
+async function createTestOutput(database: D1DatabaseLike, token: string, input: {
+    sourceIds: number[];
+    mode?: string;
+    pins?: string[];
+    format?: string;
+    policyTemplateId?: number | null;
+    quotaMode?: string;
+    quotaLimit?: number | null;
+    userinfoMode?: string;
+    userinfoSourceId?: number | null;
+}): Promise<Row> {
+    const policyTemplateId = input.policyTemplateId === undefined ? await defaultTemplateId(database) : input.policyTemplateId;
+    const selection: Record<string, unknown> = { sources: input.sourceIds, mode: input.mode ?? 'all' };
+    if (input.pins) selection.pins = input.pins;
+    return createOutput(database, await sha256Hex(token), token.slice(-4), {
+        name: 'Test output',
+        format: input.format ?? 'clash',
+        selection,
+        policyTemplateId,
+        quotaMode: input.quotaMode ?? 'none',
+        quotaPeriod: 'monthly',
+        quotaLimit: input.quotaLimit ?? null,
+        quotaLimitBytes: null,
+        userinfoMode: input.userinfoMode ?? 'none',
+        userinfoSourceId: input.userinfoSourceId ?? null,
+    });
+}
+
+function interceptFirst(database: D1DatabaseLike, queryPart: string, onCall: () => Promise<void>): D1DatabaseLike {
+    let fired = false;
+    return {
+        prepare(query: string) {
+            const base = database.prepare(query);
+            if (!query.includes(queryPart)) return base;
+            const wrap = (statement: D1PreparedStatement): D1PreparedStatement => ({
+                bind(...values: unknown[]) { return wrap(statement.bind(...values)); },
+                async first<T = Record<string, unknown>>() {
+                    if (!fired) {
+                        fired = true;
+                        await onCall();
+                    }
+                    return statement.first<T>();
+                },
+                all<T = Record<string, unknown>>() { return statement.all<T>(); },
+                run() { return statement.run(); },
+            });
+            return wrap(base);
+        },
+        batch(statements: D1PreparedStatement[]) { return database.batch(statements); },
+    };
 }
 
 const SELF_TEXT = [
@@ -324,5 +421,364 @@ describe('Hangar app + D1 gateway', () => {
         expect(pulled.cachePath).toBe('lazy');
         expect(pulled.body).not.toBe('OLD-CACHE');
         expect(pulled.body).toContain('proxies:');
+    });
+});
+
+describe('Hangar review regressions', () => {
+    it('zero enabled nodes stops cached delivery without charging quota and matches test-pull', async () => {
+        await resetDb();
+        const database = db();
+        const token = randomToken('hgr_');
+        const sourceId = await insertSourceRow(database, { name: 'Only', nodes: await makeNodes('HK', 2) });
+        const output = await createTestOutput(database, token, { sourceIds: [sourceId], quotaMode: 'pulls', quotaLimit: 5 });
+        const outputId = Number(output.id);
+        await database.prepare("UPDATE outputs SET cache_state = 'clean', cache_key = 'v1', rendered_cache = 'CACHE-A' WHERE id = ?")
+            .bind(outputId).run();
+        await database.prepare(
+            "INSERT INTO output_cache_prev (output_id, cache_key, rendered_cache, cache_bytes, rendered_at) VALUES (?, 'v0', 'CACHE-B', 7, 1)"
+        ).bind(outputId).run();
+        await database.prepare('UPDATE sources SET enabled = 0 WHERE id = ?').bind(sourceId).run();
+
+        const pulled = await handleSubPull(database, token, {});
+        expect(pulled.status).toBe(503);
+        expect(pulled.body).not.toContain('CACHE-');
+        const usage = await database.prepare('SELECT COALESCE(SUM(ok_count), 0) AS n FROM output_quota_usage WHERE output_id = ?')
+            .bind(outputId).first<{ n: number }>();
+        expect(Number(usage?.n ?? 0)).toBe(0);
+
+        const app = createHangarApp();
+        const env = hangarEnv();
+        const cookie = await loginCookie(app);
+        const testRes = await app.fetch(new Request(`http://hangar.test/admin/api/outputs/${outputId}/test-pull`, {
+            method: 'POST', headers: { Cookie: cookie },
+        }), env);
+        expect(testRes.status).toBe(200);
+        const diagnosis = await testRes.json() as { status: number; reason: string };
+        expect(diagnosis).toMatchObject({ status: 503, reason: 'no_nodes' });
+    });
+
+    it('over-limit and missing-template outputs match between derived status, test-pull and delivery', async () => {
+        await resetDb();
+        const database = db();
+        const app = createHangarApp();
+        const env = hangarEnv();
+        const cookie = await loginCookie(app);
+
+        const bigSourceId = await insertSourceRow(database, { name: 'Big', nodes: await makeNodes('HK', 101) });
+        const bigToken = randomToken('hgr_');
+        const bigOutput = await createTestOutput(database, bigToken, { sourceIds: [bigSourceId] });
+        const bigRow = await database.prepare('SELECT * FROM outputs WHERE id = ?').bind(bigOutput.id).first<Row>();
+        expect((await deriveOutputStatus(database, bigRow!)).status).toBe('over_limit');
+        const bigPull = await handleSubPull(database, bigToken, {});
+        expect(bigPull.status).toBe(503);
+        expect(bigPull.body).toContain('exceeds node limit');
+        const bigTest = await app.fetch(new Request(`http://hangar.test/admin/api/outputs/${Number(bigOutput.id)}/test-pull`, {
+            method: 'POST', headers: { Cookie: cookie },
+        }), env);
+        expect(await bigTest.json()).toMatchObject({ status: 503, reason: 'over_limit' });
+
+        const smallSourceId = await insertSourceRow(database, { name: 'Small', nodes: await makeNodes('JP', 1) });
+        const smallToken = randomToken('hgr_');
+        const smallOutput = await createTestOutput(database, smallToken, { sourceIds: [smallSourceId] });
+        await database.prepare('UPDATE outputs SET policy_template_id = NULL WHERE id = ?').bind(smallOutput.id).run();
+        const smallRow = await database.prepare('SELECT * FROM outputs WHERE id = ?').bind(smallOutput.id).first<Row>();
+        expect((await deriveOutputStatus(database, smallRow!)).status).toBe('misconfigured');
+        const smallPull = await handleSubPull(database, smallToken, {});
+        expect(smallPull.status).toBe(503);
+        expect(smallPull.body).toContain('misconfigured');
+        const smallTest = await app.fetch(new Request(`http://hangar.test/admin/api/outputs/${Number(smallOutput.id)}/test-pull`, {
+            method: 'POST', headers: { Cookie: cookie },
+        }), env);
+        expect(await smallTest.json()).toMatchObject({ status: 503, reason: 'missing_policy_template' });
+    });
+
+    it('pinned userinfo requires a selected enabled airport and the wizard does not auto-bind one', async () => {
+        await resetDb();
+        const database = db();
+        const app = createHangarApp();
+        const env = hangarEnv();
+        const cookie = await loginCookie(app);
+        const selfId = await insertSourceRow(database, { name: 'Self', kind: 'self', nodes: await makeNodes('HK', 1) });
+        const airportId = await insertSourceRow(database, { name: 'Airport', kind: 'airport', nodes: await makeNodes('JP', 1) });
+        const disabledAirportId = await insertSourceRow(database, { name: 'Disabled Airport', kind: 'airport', enabled: 0, nodes: await makeNodes('US', 1) });
+        const templateId = await defaultTemplateId(database);
+        const postOutput = (body: Record<string, unknown>) => app.fetch(new Request('http://hangar.test/admin/api/outputs', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Cookie: cookie },
+            body: JSON.stringify({
+                name: 'Bound output', format: 'clash', policyTemplateId: templateId, quotaMode: 'none',
+                ...body,
+            }),
+        }), env);
+
+        const notSelected = await postOutput({
+            selection: { sources: [selfId], mode: 'all' },
+            userinfoMode: 'pinned', userinfoSourceId: airportId,
+        });
+        expect(notSelected.status).toBe(400);
+        const disabled = await postOutput({
+            selection: { sources: [selfId, disabledAirportId], mode: 'all' },
+            userinfoMode: 'pinned', userinfoSourceId: disabledAirportId,
+        });
+        expect(disabled.status).toBe(400);
+        const missing = await postOutput({
+            selection: { sources: [airportId], mode: 'all' },
+            userinfoMode: 'pinned',
+        });
+        expect(missing.status).toBe(400);
+
+        const selfOnly = await postOutput({ selection: { sources: [selfId], mode: 'all' }, userinfoMode: 'none' });
+        expect(selfOnly.status).toBe(201);
+        const created = await selfOnly.json() as { output: { id: number; version: number } };
+        const editBadBinding = await app.fetch(new Request(`http://hangar.test/admin/api/outputs/${created.output.id}`, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json', Cookie: cookie },
+            body: JSON.stringify({
+                version: created.output.version,
+                selection: { sources: [selfId], mode: 'all' },
+                userinfoMode: 'pinned', userinfoSourceId: airportId,
+            }),
+        }), env);
+        expect(editBadBinding.status).toBe(400);
+
+        const valid = await postOutput({
+            selection: { sources: [selfId, airportId], mode: 'all' },
+            userinfoMode: 'pinned', userinfoSourceId: airportId,
+        });
+        expect(valid.status).toBe(201);
+
+        const newPage = await app.fetch(new Request('http://hangar.test/admin/outputs/new', { headers: { Cookie: cookie } }), env);
+        const html = await newPage.text();
+        expect(html).not.toContain('firstAirport');
+        expect(html).toContain('airportEnabledIds');
+        expect(html).toContain('if(!linkSaved&&');
+        expect(html).toContain('prevChecked');
+    });
+
+    it('editing selection requires a source and only preserves pre-existing stale pins', async () => {
+        await resetDb();
+        const database = db();
+        const app = createHangarApp();
+        const env = hangarEnv();
+        const cookie = await loginCookie(app);
+        const nodes = await makeNodes('HK', 2);
+        const sourceId = await insertSourceRow(database, { name: 'Pins', nodes });
+        const stalePin = nodes[0]!.nodeKey;
+        const token = randomToken('hgr_');
+        const output = await createTestOutput(database, token, { sourceIds: [sourceId], mode: 'pins', pins: [stalePin] });
+        await database.prepare('UPDATE sources SET nodes_json = ?, node_count = 1, snapshot_hash = ? WHERE id = ?')
+            .bind(JSON.stringify([nodes[1]]), 'after-drop', sourceId).run();
+        const put = (selection: Record<string, unknown>) => app.fetch(new Request(`http://hangar.test/admin/api/outputs/${Number(output.id)}`, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json', Cookie: cookie },
+            body: JSON.stringify({ version: Number(output.version), selection }),
+        }), env);
+
+        expect((await put({ sources: [], mode: 'pins', pins: [stalePin] })).status).toBe(400);
+        expect((await put({ sources: [sourceId], mode: 'pins', pins: ['brand-new-pin'] })).status).toBe(400);
+        expect((await put({ sources: [sourceId], mode: 'pins', pins: [stalePin, 'brand-new-pin'] })).status).toBe(400);
+        expect((await put({ sources: [sourceId], mode: 'pins', pins: [stalePin] })).status).toBe(200);
+    });
+
+    it('template default switches are atomic under concurrency and failed CAS writes are inert', async () => {
+        await resetDb();
+        const database = db();
+        const initial = await database.prepare('SELECT * FROM policy_templates ORDER BY id ASC').all<Row>();
+        const firstDefault = initial.results.find(row => Number(row.is_default) === 1)!;
+        const other = initial.results.find(row => Number(row.is_default) !== 1)!;
+
+        const failed = await updateTemplate(database, Number(other.id), { name: 'No-op', is_default: true }, 999);
+        expect(failed).toBeNull();
+        let defaults = await database.prepare('SELECT id FROM policy_templates WHERE is_default = 1').all<{ id: number }>();
+        expect(defaults.results.map(row => Number(row.id))).toEqual([Number(firstDefault.id)]);
+
+        const [createdA, createdB] = await Promise.all([
+            createTemplate(database, { name: 'Concurrent A', is_default: true }),
+            createTemplate(database, { name: 'Concurrent B', is_default: true }),
+        ]);
+        defaults = await database.prepare('SELECT id FROM policy_templates WHERE is_default = 1').all<{ id: number }>();
+        expect(defaults.results).toHaveLength(1);
+
+        const rows = await database.prepare('SELECT * FROM policy_templates WHERE id IN (?, ?)').bind(createdA.id, createdB.id).all<Row>();
+        const rowA = rows.results.find(row => Number(row.id) === Number(createdA.id))!;
+        const rowB = rows.results.find(row => Number(row.id) === Number(createdB.id))!;
+        const [updatedA, updatedB] = await Promise.all([
+            updateTemplate(database, Number(rowA.id), { name: 'Concurrent A', is_default: true }, Number(rowA.version)),
+            updateTemplate(database, Number(rowB.id), { name: 'Concurrent B', is_default: true }, Number(rowB.version)),
+        ]);
+        expect(updatedA).not.toBeNull();
+        expect(updatedB).not.toBeNull();
+        defaults = await database.prepare('SELECT id FROM policy_templates WHERE is_default = 1').all<{ id: number }>();
+        expect(defaults.results).toHaveLength(1);
+    });
+
+    it('render claims and previous-cache rotation are fenced by config version and render sequence', async () => {
+        await resetDb();
+        const database = db();
+        const sourceId = await insertSourceRow(database, { name: 'Cache', nodes: await makeNodes('HK', 1) });
+        const token = randomToken('hgr_');
+        const output = await createTestOutput(database, token, { sourceIds: [sourceId] });
+        const outputId = Number(output.id);
+        await database.prepare(
+            "UPDATE outputs SET cache_state = 'dirty', cache_key = 'current-key', rendered_cache = 'CURRENT', cache_rendered_at = 123 WHERE id = ?"
+        ).bind(outputId).run();
+        await database.prepare(
+            "INSERT INTO output_cache_prev (output_id, cache_key, rendered_cache, cache_bytes, rendered_at) VALUES (?, 'old-key', 'ANCIENT', 7, 1)"
+        ).bind(outputId).run();
+
+        const now = Math.floor(Date.now() / 1000);
+        expect(await claimRenderAndRotatePrev(database, outputId, 2, 0, now, 'new-key')).toBeNull();
+        expect(await claimRenderAndRotatePrev(database, outputId, 1, 9, now, 'new-key')).toBeNull();
+        expect(String((await getPrevCache(database, outputId))?.rendered_cache)).toBe('ANCIENT');
+
+        expect(await claimRenderAndRotatePrev(database, outputId, 1, 0, now, 'new-key')).toBe(1);
+        expect(String((await getPrevCache(database, outputId))?.rendered_cache)).toBe('CURRENT');
+        expect(await updateOutputRenderCas(database, outputId, { cache_state: 'clean' }, 1, 2)).toBe(false);
+        expect(await updateOutputRenderCas(database, outputId, { cache_state: 'clean', render_seq: 0 }, 1, 1)).toBe(true);
+    });
+
+    it('CAS conflicts do not deliver stale config and retry against the current selection', async () => {
+        await resetDb();
+        const database = db();
+        const hkSourceId = await insertSourceRow(database, { name: 'HK', nodes: await makeNodes('HK', 1) });
+        const jpSourceId = await insertSourceRow(database, { name: 'JP', nodes: await makeNodes('JP', 1) });
+        const token = randomToken('hgr_');
+        const output = await createTestOutput(database, token, { sourceIds: [hkSourceId] });
+        const outputId = Number(output.id);
+        await database.prepare("UPDATE outputs SET cache_state = 'clean', cache_key = 'old-key', rendered_cache = 'OLD-CACHE' WHERE id = ?")
+            .bind(outputId).run();
+
+        const racingDb = interceptFirst(database, 'UPDATE outputs SET rendered_cache = ?', async () => {
+            await database.prepare('UPDATE outputs SET selection_json = ?, version = version + 1, cache_state = ? WHERE id = ?')
+                .bind(JSON.stringify({ sources: [jpSourceId], mode: 'all' }), 'dirty', outputId).run();
+        });
+        const pulled = await handleSubPull(racingDb, token, {});
+        expect(pulled.status).toBe(200);
+        expect(pulled.body).toContain('JP-001');
+        expect(pulled.body).not.toContain('HK-001');
+        expect(pulled.body).not.toContain('OLD-CACHE');
+        const row = await database.prepare('SELECT * FROM outputs WHERE id = ?').bind(outputId).first<Row>();
+        expect(Number(row?.version)).toBe(2);
+        expect(Number(row?.render_seq)).toBe(0);
+    });
+
+    it('a template invalidation during render makes the commit retry with the fresh template', async () => {
+        await resetDb();
+        const database = db();
+        const sourceId = await insertSourceRow(database, { name: 'Template race', nodes: await makeNodes('HK', 1) });
+        const templateId = await defaultTemplateId(database);
+        const token = randomToken('hgr_');
+        const output = await createTestOutput(database, token, { sourceIds: [sourceId], policyTemplateId: templateId });
+        const outputId = Number(output.id);
+        const racingDb = interceptFirst(database, 'UPDATE outputs SET rendered_cache = ?', async () => {
+            await database.prepare('UPDATE policy_templates SET custom_rules_json = ? WHERE id = ?')
+                .bind(JSON.stringify([{ name: 'FreshRule', domain_suffix: ['fresh.example'] }]), templateId).run();
+            await database.prepare("UPDATE outputs SET cache_state = 'dirty' WHERE id = ?").bind(outputId).run();
+        });
+        const pulled = await handleSubPull(racingDb, token, {});
+        expect(pulled.status).toBe(200);
+        expect(pulled.body).toContain('FreshRule');
+        const row = await database.prepare('SELECT * FROM outputs WHERE id = ?').bind(outputId).first<Row>();
+        expect(Number(row?.render_seq)).toBe(0);
+        expect(String(row?.cache_state)).toBe('clean');
+    });
+
+    it('successful renders reset render_seq and failures serve the current last-good cache with first-step backoff', async () => {
+        await resetDb();
+        const database = db();
+        const sourceId = await insertSourceRow(database, { name: 'Backoff', nodes: await makeNodes('HK', 1) });
+        const templateId = await defaultTemplateId(database);
+        const token = randomToken('hgr_');
+        const output = await createTestOutput(database, token, { sourceIds: [sourceId], policyTemplateId: templateId });
+        const outputId = Number(output.id);
+        await database.prepare("UPDATE outputs SET cache_state = 'dirty', render_seq = 5 WHERE id = ?").bind(outputId).run();
+        expect((await handleSubPull(database, token, {})).status).toBe(200);
+        let row = await database.prepare('SELECT * FROM outputs WHERE id = ?').bind(outputId).first<Row>();
+        expect(Number(row?.render_seq)).toBe(0);
+
+        await database.prepare(
+            "UPDATE outputs SET cache_state = 'dirty', cache_key = 'stale-key', rendered_cache = 'CURRENT-GOOD', render_seq = 0 WHERE id = ?"
+        ).bind(outputId).run();
+        await database.prepare(
+            "INSERT OR REPLACE INTO output_cache_prev (output_id, cache_key, rendered_cache, cache_bytes, rendered_at) VALUES (?, 'older', 'OLDER-PREV', 10, 1)"
+        ).bind(outputId).run();
+        await database.prepare("UPDATE policy_templates SET custom_rules_json = 'not-json' WHERE id = ?").bind(templateId).run();
+        const failed = await handleSubPull(database, token, {});
+        expect(failed.status).toBe(200);
+        expect(failed.body).toBe('CURRENT-GOOD');
+        expect(failed.cachePath).toBe('prev');
+        row = await database.prepare('SELECT * FROM outputs WHERE id = ?').bind(outputId).first<Row>();
+        expect(Number(row?.render_seq)).toBe(1);
+        expect(String(row?.cache_state)).toBe('dirty');
+        const backoffDelta = Number(row?.render_backoff_until) - Math.floor(Date.now() / 1000);
+        expect(backoffDelta).toBeGreaterThan(0);
+        expect(backoffDelta).toBeLessThanOrEqual(35);
+    });
+
+    it('source rename preserves schedule unless refresh interval changes; pending ops stay locked; manual sources are outside the schedule bar', async () => {
+        await resetDb();
+        const database = db();
+        const app = createHangarApp();
+        const env = hangarEnv();
+        const cookie = await loginCookie(app);
+        const future = Math.floor(Date.now() / 1000) + 10000;
+        const sourceId = await insertSourceRow(database, {
+            name: 'Rename me', refreshMinutes: 60, nextDueAt: future, lastFetchAt: future,
+        });
+        const rename = async (body: Record<string, unknown>) => app.fetch(new Request(`http://hangar.test/admin/api/sources/${sourceId}`, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json', Cookie: cookie },
+            body: JSON.stringify(body),
+        }), env);
+        expect((await rename({ name: 'Renamed', refreshMinutes: 60, enabled: true })).status).toBe(200);
+        let row = await database.prepare('SELECT * FROM sources WHERE id = ?').bind(sourceId).first<Row>();
+        expect(Number(row?.next_due_at)).toBe(future);
+        expect((await rename({ refreshMinutes: 120 })).status).toBe(200);
+        row = await database.prepare('SELECT * FROM sources WHERE id = ?').bind(sourceId).first<Row>();
+        expect(Number(row?.next_due_at)).toBeGreaterThan(Math.floor(Date.now() / 1000) + 7100);
+
+        const pendingId = await insertSourceRow(database, { name: 'Pending', status: 'pending_review', nodes: await makeNodes('JP', 1) });
+        const pendingPage = await app.fetch(new Request(`http://hangar.test/admin/sources/${pendingId}`, { headers: { Cookie: cookie } }), env);
+        const pendingHtml = await pendingPage.text();
+        expect(pendingHtml).toMatch(/<textarea[^>]*id="opsJson"[^>]*disabled/);
+        expect(pendingHtml).toMatch(/<button[^>]*class="btn small ghost preset-op"[^>]*disabled/);
+        const blockedOps = await app.fetch(new Request(`http://hangar.test/admin/api/sources/${pendingId}/operators`, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json', Cookie: cookie },
+            body: JSON.stringify({ operators: [] }),
+        }), env);
+        expect(blockedOps.status).toBe(409);
+
+        const autoAt = Math.floor(new Date(2026, 5, 1, 5, 10, 0).getTime() / 1000);
+        const manualAt = Math.floor(new Date(2026, 5, 1, 7, 10, 0).getTime() / 1000);
+        await insertSourceRow(database, { name: 'Auto schedule', refreshMinutes: 60, nextDueAt: autoAt, lastFetchAt: autoAt });
+        await insertSourceRow(database, { name: 'Manual schedule', refreshMinutes: 0, nextDueAt: manualAt, lastFetchAt: manualAt });
+        const sourcesPage = await app.fetch(new Request('http://hangar.test/admin/sources', { headers: { Cookie: cookie } }), env);
+        const sourcesHtml = await sourcesPage.text();
+        const hourTag = (hour: number) => sourcesHtml.match(new RegExp(`<span[^>]*title="${hour}:00"[^>]*>`))?.[0] ?? '';
+        expect(hourTag(5)).toContain('#2A3137');
+        expect(hourTag(7)).not.toContain('#2A3137');
+    });
+
+    it('template preview uses the submitted draft instead of the stored template', async () => {
+        await resetDb();
+        const database = db();
+        const app = createHangarApp();
+        const env = hangarEnv();
+        const cookie = await loginCookie(app);
+        const sourceId = await insertSourceRow(database, { name: 'Preview', nodes: await makeNodes('HK', 2) });
+        const templateId = await defaultTemplateId(database);
+        const res = await app.fetch(new Request('http://hangar.test/admin/api/templates/preview', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Cookie: cookie },
+            body: JSON.stringify({
+                templateId,
+                sourceIds: [sourceId],
+                customRules: [{ name: 'DraftRule', domain_suffix: ['example.com'] }],
+            }),
+        }), env);
+        expect(res.status).toBe(200);
+        const preview = await res.json() as { groups: Array<{ name: string }> };
+        expect(preview.groups.some(group => group.name.includes('DraftRule'))).toBe(true);
     });
 });

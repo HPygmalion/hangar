@@ -130,23 +130,34 @@ export async function getTemplate(db: D1DatabaseLike, id: number): Promise<Row |
 
 export async function createTemplate(db: D1DatabaseLike, input: PolicyTemplateInput): Promise<Row> {
     const now = nowSeconds();
-    if (input.is_default) {
-        await db.prepare('UPDATE policy_templates SET is_default = 0').run();
-    }
-    const row = await db.prepare(
+    const insert = db.prepare(
         'INSERT INTO policy_templates (name, desc, is_default, base_preset, group_by_country, auto_select, custom_rules_json, version, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?) RETURNING *'
     ).bind(
         input.name, input.desc ?? null, input.is_default ? 1 : 0,
         input.base_preset ?? 'balanced', input.group_by_country === false ? 0 : 1,
         input.auto_select === false ? 0 : 1, input.custom_rules_json ?? '[]', now
-    ).first<Row>();
+    );
+    if (!input.is_default) {
+        const row = await insert.first<Row>();
+        if (!row) throw new Error('Failed to create template');
+        return row;
+    }
+    const results = await db.batch([
+        insert,
+        db.prepare(
+            `UPDATE policy_templates SET is_default = 0
+             WHERE id != last_insert_rowid()
+               AND EXISTS (SELECT 1 FROM policy_templates WHERE id = last_insert_rowid() AND is_default = 1)`
+        ),
+    ]);
+    const row = results[0]?.results[0];
     if (!row) throw new Error('Failed to create template');
     return row;
 }
 
 export async function updateTemplate(db: D1DatabaseLike, id: number, input: PolicyTemplateInput, expectedVersion: number): Promise<Row | null> {
     const now = nowSeconds();
-    const updated = await db.prepare(
+    const update = db.prepare(
         `UPDATE policy_templates SET name = ?, desc = ?, is_default = ?, base_preset = ?, group_by_country = ?, auto_select = ?,
          custom_rules_json = ?, version = version + 1, updated_at = ?
          WHERE id = ? AND version = ? RETURNING *`
@@ -154,11 +165,21 @@ export async function updateTemplate(db: D1DatabaseLike, id: number, input: Poli
         input.name, input.desc ?? null, input.is_default ? 1 : 0,
         input.base_preset ?? 'balanced', input.group_by_country === false ? 0 : 1,
         input.auto_select === false ? 0 : 1, input.custom_rules_json ?? '[]', now, id, expectedVersion
-    ).first<Row>();
-    if (!updated) return null;
-    if (input.is_default) {
-        await db.prepare('UPDATE policy_templates SET is_default = 0 WHERE id != ?').bind(id).run();
+    );
+    if (!input.is_default) {
+        const updated = await update.first<Row>();
+        return updated ?? null;
     }
+    const results = await db.batch([
+        update,
+        db.prepare(
+            `UPDATE policy_templates SET is_default = 0
+             WHERE id != ? AND changes() > 0
+               AND EXISTS (SELECT 1 FROM policy_templates WHERE id = ? AND version = ? AND is_default = 1)`
+        ).bind(id, id, expectedVersion + 1),
+    ]);
+    const updated = results[0]?.results[0];
+    if (!updated) return null;
     return updated;
 }
 
@@ -246,12 +267,47 @@ export async function updateOutputCas(db: D1DatabaseLike, id: number, fields: Re
         .first<Row>();
 }
 
-export async function updateOutputRenderCas(db: D1DatabaseLike, id: number, fields: Record<string, unknown>, renderSeq: number): Promise<boolean> {
+export async function claimRenderAndRotatePrev(
+    db: D1DatabaseLike,
+    id: number,
+    configVersion: number,
+    expectedSeq: number,
+    now: number,
+    cacheKey: string
+): Promise<number | null> {
+    const results = await db.batch([
+        db.prepare(
+            `UPDATE outputs SET cache_state = 'rendering', render_seq = render_seq + 1, render_started_at = ?, render_backoff_until = NULL
+             WHERE id = ? AND version = ? AND render_seq = ? AND (cache_state != 'clean' OR cache_key IS NULL OR cache_key != ?)
+             RETURNING render_seq`
+        ).bind(now, id, configVersion, expectedSeq, cacheKey),
+        db.prepare(
+            `INSERT INTO output_cache_prev (output_id, cache_key, rendered_cache, cache_bytes, rendered_at)
+             SELECT id, cache_key, rendered_cache, cache_bytes, COALESCE(cache_rendered_at, ?)
+             FROM outputs
+             WHERE id = ? AND version = ? AND render_seq = ? AND cache_state = 'rendering' AND changes() > 0
+               AND rendered_cache IS NOT NULL AND length(rendered_cache) > 0
+             ON CONFLICT(output_id) DO UPDATE SET
+               cache_key = excluded.cache_key,
+               rendered_cache = excluded.rendered_cache,
+               cache_bytes = excluded.cache_bytes,
+               rendered_at = excluded.rendered_at`
+        ).bind(now, id, configVersion, expectedSeq + 1),
+    ]);
+    const claimed = results[0]?.results[0] as { render_seq?: number } | undefined;
+    return claimed?.render_seq ? Number(claimed.render_seq) : null;
+}
+
+export async function updateOutputRenderCas(db: D1DatabaseLike, id: number, fields: Record<string, unknown>, renderSeq: number, configVersion: number): Promise<boolean> {
     const entries = Object.entries(fields);
     if (entries.length === 0) return true;
     const assignments = entries.map(([key]) => `${key} = ?`).join(', ');
-    const row = await db.prepare(`UPDATE outputs SET ${assignments}, updated_at = ? WHERE id = ? AND render_seq = ? RETURNING id`)
-        .bind(...entries.map(([, value]) => value), nowSeconds(), id, renderSeq)
+    const row = await db.prepare(
+        `UPDATE outputs SET ${assignments}, updated_at = ?
+         WHERE id = ? AND render_seq = ? AND version = ? AND cache_state = 'rendering'
+         RETURNING id`
+    )
+        .bind(...entries.map(([, value]) => value), nowSeconds(), id, renderSeq, configVersion)
         .first<Row>();
     return Boolean(row);
 }
@@ -266,15 +322,6 @@ export async function deleteOutput(db: D1DatabaseLike, id: number): Promise<void
 
 export async function getPrevCache(db: D1DatabaseLike, outputId: number): Promise<Row | null> {
     return one(db, 'SELECT * FROM output_cache_prev WHERE output_id = ?', outputId);
-}
-
-export async function setPrevCache(db: D1DatabaseLike, outputId: number, cacheKey: string | null, rendered: string, renderedAt: number): Promise<void> {
-    await db.prepare(
-        `INSERT INTO output_cache_prev (output_id, cache_key, rendered_cache, cache_bytes, rendered_at) VALUES (?, ?, ?, ?, ?)
-         ON CONFLICT(output_id) DO UPDATE SET cache_key = excluded.cache_key, rendered_cache = excluded.rendered_cache,
-         cache_bytes = excluded.cache_bytes, rendered_at = excluded.rendered_at`
-    ).bind(outputId, cacheKey, rendered, new TextEncoder().encode(rendered).byteLength, renderedAt)
-        .run();
 }
 
 export function periodKeyFor(period: string, now = new Date()): string {
