@@ -102,11 +102,15 @@ export async function renderFromNodesAndTemplate(
     return builder.renderConfig();
 }
 
-export async function previewGroupPlan(nodes: NormalizedNode[], template: RenderTemplate): Promise<Array<{ name: string; members: string[] }>> {
-    const rendered = await renderFromNodesAndTemplate(nodes, template, 'clash');
+export function parseClashGroups(rendered: string): Array<{ name: string; members: string[] }> {
     const config = yaml.load(rendered) as { 'proxy-groups'?: Array<{ name?: unknown; proxies?: unknown }> } | null;
     return (config?.['proxy-groups'] ?? []).map(group => ({
         name: String(group.name ?? ''),
         members: Array.isArray(group.proxies) ? group.proxies.map(String) : [],
     }));
+}
+
+export async function previewGroupPlan(nodes: NormalizedNode[], template: RenderTemplate): Promise<Array<{ name: string; members: string[] }>> {
+    const rendered = await renderFromNodesAndTemplate(nodes, template, 'clash');
+    return parseClashGroups(rendered);
 }

@@ -7,6 +7,7 @@ CREATE TABLE IF NOT EXISTS sources (
   refresh_minutes INTEGER NOT NULL DEFAULT 360,
   payload_enc TEXT,
   snapshot_hash TEXT,
+  snapshot_ops_version INTEGER NOT NULL DEFAULT 1,
   ops_json TEXT NOT NULL DEFAULT '[]',
   ops_version INTEGER NOT NULL DEFAULT 1,
   raw_nodes_json TEXT,

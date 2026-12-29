@@ -3,9 +3,9 @@
 import { Hono } from 'hono';
 import type { Context } from 'hono';
 import { CryptoBox, hmacHex, randomToken, sha256Hex, timingSafeEqual } from './crypto.js';
-import { handleSubPull } from './gateway.js';
-import { refreshSource, acceptPendingSource, discardPendingSource, runScheduledRefresh, ConflictError, RefreshError } from './refresh.js';
-import { renderFromNodesAndTemplate, previewGroupPlan } from './render.js';
+import { handleSubPull, userinfoHeader } from './gateway.js';
+import { refreshSource, acceptPendingSource, discardPendingSource, rebuildSnapshotFieldsFromRaw, runScheduledRefresh, ConflictError, RefreshError } from './refresh.js';
+import { renderFromNodesAndTemplate, parseClashGroups, previewGroupPlan } from './render.js';
 import {
     assessOutputCache, buildPinMeta, diagnoseOutput, filterNodesForSelection, loadNodesForSelection, parseOutputSelection,
     positiveSafeInteger, preflightOutput, selectionSourceIds, stalePinDetails,
@@ -312,6 +312,7 @@ export function createHangarApp(deps: { fetchText?: typeof safeFetchText } = {})
         const templates = await listTemplates(db);
         const allNodes: Array<{ sourceId: number; sourceName: string; name: string; country: string; nodeKey: string; proto: string }> = [];
         for (const source of sources) {
+            if (Number(source.enabled) !== 1) continue;
             const full = await getSource(db, Number(source.id), true);
             const nodes = full?.nodes_json ? JSON.parse(String(full.nodes_json)) as NormalizedNode[] : [];
             for (const node of nodes) allNodes.push({ sourceId: Number(source.id), sourceName: String(source.name), name: node.name, country: node.country, nodeKey: node.nodeKey, proto: String(node.proxy.type ?? '') });
@@ -489,7 +490,24 @@ export function createHangarApp(deps: { fetchText?: typeof safeFetchText } = {})
         if (body.payload !== undefined && String(body.payload).trim()) {
             fields.payload_enc = await cryptoBox(c.env as HangarEnv).encrypt(String(body.payload).trim(), `source:${id}:${String(existing.kind)}`);
         }
-        const updated = await updateSourceAndInvalidateOutputs(db, id, expectedVersion, fields, enabledChanged);
+        const enabling = Number(existing.enabled) !== 1 && body.enabled === true;
+        let expectedOpsGuard: number | undefined;
+        if (enabling && existing.status !== 'pending_review') {
+            const opsJson = String(existing.ops_json ?? '[]').trim();
+            const hasOps = opsJson !== '' && opsJson !== '[]';
+            const opsVersion = Number(existing.ops_version ?? 1);
+            const snapshotVersion = Number(existing.snapshot_ops_version ?? opsVersion);
+            const opsMismatch = snapshotVersion !== opsVersion;
+            if (existing.raw_nodes_json && (opsMismatch || hasOps)) {
+                const rebuilt = await rebuildSnapshotFieldsFromRaw(existing);
+                if ('message' in rebuilt) return jsonError(c, 409, rebuilt.message);
+                Object.assign(fields, rebuilt.fields);
+                expectedOpsGuard = opsVersion;
+            } else if (opsMismatch) {
+                return jsonError(c, 409, '该源缺少原始节点快照，无法应用新算子，请先刷新源');
+            }
+        }
+        const updated = await updateSourceAndInvalidateOutputs(db, id, expectedVersion, fields, enabledChanged, expectedOpsGuard);
         if (!updated) return jsonError(c, 409, 'Source changed elsewhere, reload before saving');
         return c.json({ source: await getSource(db, id) });
     });
@@ -947,32 +965,41 @@ export function createHangarApp(deps: { fetchText?: typeof safeFetchText } = {})
                 custom_rules_json: String(templateRow.custom_rules_json ?? '[]'),
             };
         }
-        const text = await renderFromNodesAndTemplate(nodes, template, format);
-        const bytes = new TextEncoder().encode(text).byteLength;
-        if (bytes > HANGAR_LIMITS.maxRenderedCacheBytes) return jsonError(c, 413, 'Rendered output exceeds the size limit', { bytes });
         const diagnosis = await deriveOutputStatus(db, output);
         let cachePath = 'none';
+        let deliveredText: string | null = null;
         try {
             const preflight = await preflightOutput(db, output);
             if (preflight.kind === 'ready') {
                 const prevRow = await getPrevCache(db, Number(output.id));
                 const cache = assessOutputCache(output, preflight.cacheKey!, nowSeconds(), prevRow);
-                if (cache.cacheHit) cachePath = 'hit';
-                else if (cache.delivery === 'render') cachePath = 'lazy';
-                else if (cache.delivery === 'prev') cachePath = 'prev';
+                if (cache.cacheHit && cache.currentBody !== null) {
+                    cachePath = 'hit';
+                    deliveredText = cache.currentBody;
+                } else if (cache.delivery === 'render') {
+                    cachePath = 'lazy';
+                } else if (cache.delivery === 'prev' && cache.lastGoodBody !== null) {
+                    cachePath = 'prev';
+                    deliveredText = cache.lastGoodBody;
+                }
             }
         } catch { cachePath = 'none'; }
+        const text = deliveredText ?? await renderFromNodesAndTemplate(nodes, template, format);
+        const bytes = new TextEncoder().encode(text).byteLength;
+        if (bytes > HANGAR_LIMITS.maxRenderedCacheBytes) return jsonError(c, 413, 'Rendered output exceeds the size limit', { bytes });
         const contentType = format === 'clash' ? 'text/yaml; charset=utf-8'
             : format === 'singbox' ? 'application/json; charset=utf-8' : 'text/plain; charset=utf-8';
-        const headers = {
+        const userinfo = await userinfoHeader(db, output).catch(() => undefined);
+        const headers: Record<string, string> = {
             'Content-Type': contentType,
             'Cache-Control': 'no-store',
             'X-Hangar-Cache': cachePath,
         };
+        if (userinfo) headers['subscription-userinfo'] = userinfo;
         return c.json({
             format, bytes, nodeCount: nodes.length, sourceCount: selectionSourceIds(selection).length,
-            text, groups: format === 'v2ray' ? [] : await previewGroupPlan(nodes, template),
-            headers, cachePath, diagnosis,
+            text, groups: format === 'v2ray' ? [] : format === 'clash' ? parseClashGroups(text) : await previewGroupPlan(nodes, template),
+            headers, cachePath, diagnosis, textOrigin: deliveredText !== null ? 'cache' : 'rendered',
         });
     });
 
@@ -1263,7 +1290,7 @@ function renderSourcesPage(sources: Row[], budget: number) {
                 <p id="srcMsg"></p>
                 <button class="btn yellow" id="addSourceBtn" type="button">保存并刷新一次</button>
             </div>
-            <table class="t">
+            <table class="t src-desktop">
                 <thead><tr><th>名称</th><th>状态</th><th>节点</th><th>本期用量</th><th>刷新</th><th>操作</th></tr></thead>
                 <tbody>
                     {sources.map(source => (
@@ -1279,6 +1306,29 @@ function renderSourcesPage(sources: Row[], budget: number) {
                     {sources.length === 0 && <tr><td colspan={6} class="sub">还没有订阅源，先在上方添加。</td></tr>}
                 </tbody>
             </table>
+            <div class="src-mobile" aria-label="订阅源列表">
+                {sources.map(source => (
+                    <article class="src-card" data-mobile-source={String(source.id)}>
+                        <div class="src-card-head">
+                            <div style="min-width:0;flex:1 1 130px">
+                                <a href={`/admin/sources/${source.id}`}><strong>{String(source.name)}</strong></a>
+                                <div class="sub">{source.kind === 'self' ? '自建节点' : '机场订阅'} · {Number(source.node_count ?? 0)} 个节点</div>
+                            </div>
+                            <div class="src-actions">
+                                <a class="btn small ghost" href={`/admin/sources/${source.id}`}>编辑</a>
+                                <button class="btn small ghost refresh-btn" data-id={String(source.id)} type="button">刷新</button>
+                                <button class="btn small danger src-del" data-id={String(source.id)} type="button">删除</button>
+                            </div>
+                        </div>
+                        <div class="src-meta">
+                            <div>状态：{source.status === 'pending_review' ? <span class="warn">有毒快照待确认</span> : Number(source.enabled) !== 1 ? <span class="err">已停用</span> : source.last_status === 'error' ? <span class="err">刷新失败</span> : <span class="ok">正常</span>}{source.last_error ? <div class="sub">{String(source.last_error)}</div> : null}</div>
+                            <div>本期用量：{trafficText(source)}{source.traffic_stale_at ? <div class="warn">用量已过期，保留上次值</div> : null}</div>
+                            <div>刷新：{Number(source.refresh_minutes ?? 0) > 0 ? `每 ${Number(source.refresh_minutes)} 分钟` : '仅手动'}</div>
+                            <div>下次：{fmtTime(source.next_due_at)}</div>
+                        </div>
+                    </article>
+                ))}
+            </div>
             <script dangerouslySetInnerHTML={{ __html: CLIENT_SCRIPT + `
 document.getElementById('addSourceBtn').onclick=async()=>{const m=document.getElementById('srcMsg');try{const j=await api('/admin/api/sources',{method:'POST',body:JSON.stringify({name:document.getElementById('srcName').value,kind:document.getElementById('srcKind').value,payload:document.getElementById('srcPayload').value,refreshMinutes:Number(document.getElementById('srcRefresh').value||0)})});m.innerHTML='<span class=ok>已保存，刷新结果：'+esc(j.refresh.status)+(j.refresh.nodeCount!==undefined?'，'+j.refresh.nodeCount+' 个节点':'')+(j.refresh.error?'，'+esc(j.refresh.error):'')+'</span>'+(j.overBudget?' <span class=warn>今日预计 '+j.dailyBudget+' 次，已超 24 次预算，将顺延。</span>':'');setTimeout(()=>location.reload(),900)}catch(e){m.innerHTML='<span class=err>'+esc(e.message)+'</span>'}};
 document.getElementById('srcKind').onchange=e=>{document.getElementById('srcRefresh').value=e.target.value==='self'?'0':'360'};
@@ -1609,7 +1659,7 @@ function renderOutputsPage(outputs: Row[], statuses: Map<number, OutputDiagnosis
 document.querySelectorAll('.out-toggle').forEach(b=>b.onclick=()=>{const item=b.closest('.out-item');if(!item)return;const open=item.classList.toggle('open');b.setAttribute('aria-expanded',String(open));b.textContent=open?'收起':'展开更多'});
 document.querySelectorAll('.out-act').forEach(b=>b.onclick=async()=>{const id=b.dataset.id;const box=document.querySelector('.out-result[data-id="'+id+'"]');const show=html=>{box.innerHTML=html};
 try{
-if(b.dataset.act==='preview'){const j=await api('/admin/api/outputs/'+id+'/preview',{method:'POST',body:'{}'});document.getElementById('previewBox').style.display='block';const d=j.diagnosis||{};document.getElementById('previewMeta').innerHTML='格式 '+esc(j.format)+' · '+Number(j.bytes||0)+' 字节 · '+Number(j.nodeCount||0)+' 节点 · '+Number(j.sourceCount||0)+' 个来源 · <span class="'+(Number(d.httpStatus)===200?'ok':'warn')+'">HTTP '+esc(String(d.httpStatus??''))+' '+esc(d.reason||'')+'</span> · 预计缓存路径 '+esc(j.cachePath||'none')+(d.detail?' · '+esc(d.detail):'')+(d.alerts&&d.alerts.length?'<br><span class="warn">'+esc(d.alerts.join('；'))+'</span>':'');document.getElementById('previewHeaders').innerHTML=Object.entries(j.headers||{}).map(([k,v])=>esc(k+': '+v)).join('<br>');document.getElementById('previewText').textContent=j.text;window.scrollTo(0,document.body.scrollHeight)}
+if(b.dataset.act==='preview'){const j=await api('/admin/api/outputs/'+id+'/preview',{method:'POST',body:'{}'});document.getElementById('previewBox').style.display='block';const d=j.diagnosis||{};document.getElementById('previewMeta').innerHTML='格式 '+esc(j.format)+' · '+Number(j.bytes||0)+' 字节 · '+Number(j.nodeCount||0)+' 节点 · '+Number(j.sourceCount||0)+' 个来源 · <span class="'+(Number(d.httpStatus)===200?'ok':'warn')+'">HTTP '+esc(String(d.httpStatus??''))+' '+esc(d.reason||'')+'</span> · 预计缓存路径 '+esc(j.cachePath||'none')+' · '+(j.textOrigin==='cache'?'正文为实际缓存':'正文为当前配置预览')+(d.detail?' · '+esc(d.detail):'')+(d.alerts&&d.alerts.length?'<br><span class="warn">'+esc(d.alerts.join('；'))+'</span>':'');document.getElementById('previewHeaders').innerHTML=Object.entries(j.headers||{}).map(([k,v])=>esc(k+': '+v)).join('<br>');document.getElementById('previewText').textContent=j.text;window.scrollTo(0,document.body.scrollHeight)}
 else if(b.dataset.act==='test-pull'){const j=await api('/admin/api/outputs/'+id+'/test-pull',{method:'POST',body:'{}'});show('<p>诊断：HTTP '+j.status+' · '+(j.reason||'')+' · '+esc(j.publicMsg||'')+' <span class=sub>'+esc(j.internalReason||'')+'</span>'+(j.alerts?.length?'<br><span class=warn>'+esc(j.alerts.join('；'))+'</span>':'')+'</p>')}
 else if(b.dataset.act==='regenerate-token'){if(!confirm('重新生成后旧链接立即失效（7 天内返回 410），继续？'))return;const j=await api('/admin/api/outputs/'+id+'/regenerate-token',{method:'POST',body:JSON.stringify({version:Number(b.dataset.version)})});b.dataset.version=String(j.version||Number(b.dataset.version)+1);const abs=new URL(j.url,location.origin).href;show('<p class=warn>新链接只显示一次，请立即复制保存，关闭后将无法再次查看：</p><p class=mono><a href="'+esc(abs)+'">'+esc(abs)+'</a></p><button class="btn small regen-copy" type="button" data-url="'+esc(abs)+'">复制链接</button>');box.querySelector('.regen-copy')?.addEventListener('click',async ev=>{try{await navigator.clipboard.writeText(abs);ev.currentTarget.textContent='已复制'}catch{}})}
 else if(b.dataset.act==='toggle'){const cur=await api('/admin/api/outputs/'+id);await api('/admin/api/outputs/'+id,{method:'PUT',body:JSON.stringify({version:Number(cur.output.version),enabled:b.dataset.enabled!=='1'})});location.reload()}
@@ -1832,7 +1882,7 @@ location.href='/admin/outputs';
 const diagOutputId=Number(document.getElementById('outId').value);
 async function runDiagnosis(){const box=document.getElementById('diagBox');if(!box)return;try{const j=await api('/admin/api/outputs/'+diagOutputId+'/test-pull',{method:'POST',body:'{}'});const cls=j.status===200?'ok':j.status===403?'err':'warn';box.innerHTML='<p style="margin:10px 0 4px"><span class="'+cls+'">HTTP '+j.status+'</span> · <strong>'+esc(j.reason||'ok')+'</strong></p><p class="sub" style="margin:2px 0">'+esc(j.detail||j.publicMsg||'')+'</p>'+(j.internalReason?'<p class="sub" style="margin:2px 0">内部原因：'+esc(j.internalReason)+'</p>':'')+((j.alerts&&j.alerts.length)?'<p class="warn" style="margin:4px 0">'+esc(j.alerts.join('；'))+'</p>':'')}catch(e){box.innerHTML='<p class=err>'+esc(e.message)+'</p>'}}
 document.getElementById('diagBtn').onclick=runDiagnosis;runDiagnosis();
-document.querySelectorAll('.pin-rebind').forEach(b=>b.onclick=()=>{const stale=[...document.querySelectorAll('.pin-check-stale')].find(x=>x.value===b.dataset.stale);const target=[...document.querySelectorAll('.pin-check')].find(x=>x.value===b.dataset.target);if(!target){alert('目标节点当前不可选，请刷新页面');return}if(stale)stale.checked=false;target.checked=true;dirty=true;b.textContent='已勾选，记得保存'});
+document.querySelectorAll('.pin-rebind').forEach(b=>b.onclick=()=>{const target=[...document.querySelectorAll('.pin-check')].find(x=>x.value===b.dataset.target);if(!target){alert('目标节点当前不可选，请刷新页面');return}[...document.querySelectorAll('.pin-check,.pin-check-stale')].filter(x=>x.value===b.dataset.stale).forEach(x=>{x.checked=false});target.checked=true;dirty=true;b.textContent='已勾选，记得保存'});
 `}} />
         </Shell>
     );

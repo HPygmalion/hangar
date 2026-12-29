@@ -39,7 +39,7 @@ export async function ensureSeedTemplates(db: D1DatabaseLike): Promise<void> {
 
 // ---------- sources ----------
 
-const SOURCE_LIST_COLUMNS = 'id, name, kind, enabled, refresh_minutes, snapshot_hash, ops_json, ops_version, node_count, traffic_json, traffic_at, traffic_stale_at, status, last_status, last_error, last_fetch_at, next_due_at, next_retry_at, retry_count, pending_ops_version, pending_snapshot_hash, pending_diff_summary, version, created_at, updated_at';
+const SOURCE_LIST_COLUMNS = 'id, name, kind, enabled, refresh_minutes, snapshot_hash, snapshot_ops_version, ops_json, ops_version, node_count, traffic_json, traffic_at, traffic_stale_at, status, last_status, last_error, last_fetch_at, next_due_at, next_retry_at, retry_count, pending_ops_version, pending_snapshot_hash, pending_diff_summary, version, created_at, updated_at';
 
 export async function listSources(db: D1DatabaseLike): Promise<Row[]> {
     return all(db, `SELECT ${SOURCE_LIST_COLUMNS} FROM sources ORDER BY id ASC`);
@@ -59,19 +59,35 @@ export async function createSourceRow(db: D1DatabaseLike, input: { name: string;
     return result.id;
 }
 
-export async function updateSource(db: D1DatabaseLike, id: number, fields: Record<string, unknown>, claimId?: string): Promise<boolean> {
+function sourceAssignments(fields: Record<string, unknown>, refreshDueBase?: number): { sql: string; params: unknown[] } {
     const entries = Object.entries(fields);
-    if (entries.length === 0) return true;
-    const assignments = entries.map(([key]) => `${key} = ?`).join(', ');
+    const parts = entries.map(([key]) => `${key} = ?`);
+    const params = entries.map(([, value]) => value);
+    if (refreshDueBase !== undefined) {
+        parts.push('next_due_at = CASE WHEN refresh_minutes > 0 THEN ? + refresh_minutes * 60 ELSE NULL END');
+        params.push(refreshDueBase);
+    }
+    return { sql: parts.join(', '), params };
+}
+
+export async function updateSource(
+    db: D1DatabaseLike,
+    id: number,
+    fields: Record<string, unknown>,
+    claimId?: string,
+    options: { refreshDueBase?: number } = {}
+): Promise<boolean> {
+    const assignment = sourceAssignments(fields, options.refreshDueBase);
+    if (!assignment.sql) return true;
     const now = nowSeconds();
     if (claimId) {
-        const row = await db.prepare(`UPDATE sources SET ${assignments}, updated_at = ? WHERE id = ? AND claim_id = ? AND claim_until >= ? RETURNING id`)
-            .bind(...entries.map(([, value]) => value), now, id, claimId, now)
+        const row = await db.prepare(`UPDATE sources SET ${assignment.sql}, updated_at = ? WHERE id = ? AND claim_id = ? AND claim_until >= ? RETURNING id`)
+            .bind(...assignment.params, now, id, claimId, now)
             .first<Row>();
         return Boolean(row);
     }
-    await db.prepare(`UPDATE sources SET ${assignments}, updated_at = ? WHERE id = ?`)
-        .bind(...entries.map(([, value]) => value), now, id)
+    await db.prepare(`UPDATE sources SET ${assignment.sql}, updated_at = ? WHERE id = ?`)
+        .bind(...assignment.params, now, id)
         .run();
     return true;
 }
@@ -179,7 +195,8 @@ export async function updateSourceAndInvalidateOutputs(
     id: number,
     expectedVersion: number,
     fields: Record<string, unknown>,
-    clearCaches = true
+    clearCaches = true,
+    expectedOpsVersion?: number
 ): Promise<boolean> {
     const entries = Object.entries(fields);
     const now = nowSeconds();
@@ -190,9 +207,11 @@ export async function updateSourceAndInvalidateOutputs(
         'mutation_token = ?',
         'updated_at = ?',
     ].join(', ');
+    const guardSql = expectedOpsVersion === undefined ? 'id = ? AND version = ?' : 'id = ? AND version = ? AND ops_version = ?';
+    const guardParams = expectedOpsVersion === undefined ? [id, expectedVersion] : [id, expectedVersion, expectedOpsVersion];
     const statements: D1PreparedStatement[] = [db.prepare(
-        `UPDATE sources SET ${assignments} WHERE id = ? AND version = ? RETURNING id`
-    ).bind(...entries.map(([, value]) => value), token, now, id, expectedVersion)];
+        `UPDATE sources SET ${assignments} WHERE ${guardSql} RETURNING id`
+    ).bind(...entries.map(([, value]) => value), token, now, ...guardParams)];
     if (clearCaches) {
         statements.push(...outputInvalidationStatementsForSource(db, id, {
             clearCaches: true, now,
@@ -216,17 +235,17 @@ export async function updateSourceWithClaimAndInvalidateOutputs(
     db: D1DatabaseLike,
     id: number,
     fields: Record<string, unknown>,
-    claimId: string
+    claimId: string,
+    options: { refreshDueBase?: number } = {}
 ): Promise<boolean> {
-    const entries = Object.entries(fields);
-    if (entries.length === 0) return true;
-    const assignments = entries.map(([key]) => `${key} = ?`).join(', ');
+    const assignment = sourceAssignments(fields, options.refreshDueBase);
+    if (!assignment.sql) return true;
     const writeNow = nowSeconds();
     const token = randomId();
     const guard = 'EXISTS (SELECT 1 FROM sources WHERE id = ? AND mutation_token = ?)';
     const results = await db.batch([
-        db.prepare(`UPDATE sources SET ${assignments}, mutation_token = ?, updated_at = ? WHERE id = ? AND claim_id = ? AND claim_until >= ? RETURNING id`)
-            .bind(...entries.map(([, value]) => value), token, writeNow, id, claimId, writeNow),
+        db.prepare(`UPDATE sources SET ${assignment.sql}, mutation_token = ?, updated_at = ? WHERE id = ? AND claim_id = ? AND claim_until >= ? RETURNING id`)
+            .bind(...assignment.params, token, writeNow, id, claimId, writeNow),
         ...outputInvalidationStatementsForSource(db, id, {
             clearCaches: false, now: writeNow, guard, guardParams: [id, token],
         }),

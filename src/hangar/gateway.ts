@@ -28,7 +28,7 @@ function byteLength(text: string): number {
     return new TextEncoder().encode(text).byteLength;
 }
 
-async function userinfoHeader(db: D1DatabaseLike, output: Record<string, unknown>): Promise<string | undefined> {
+export async function userinfoHeader(db: D1DatabaseLike, output: Record<string, unknown>): Promise<string | undefined> {
     const mode = String(output.userinfo_mode ?? 'none');
     if (mode === 'none') return undefined;
     const format = (traffic: TrafficInfo) => [

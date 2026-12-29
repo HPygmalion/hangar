@@ -84,6 +84,50 @@ export interface RefreshResult {
     diff?: ReturnType<typeof diffSummary>;
 }
 
+export async function rebuildSnapshotFieldsFromRaw(source: Row): Promise<{ ok: true; fields: Record<string, unknown> } | { ok: false; message: string }> {
+    if (!source.raw_nodes_json) return { ok: false, message: '该源缺少原始节点快照，无法应用新算子，请先刷新源' };
+    let rawNodes: NormalizedNode[];
+    try {
+        rawNodes = JSON.parse(String(source.raw_nodes_json)) as NormalizedNode[];
+    } catch {
+        return { ok: false, message: '原始节点快照损坏，请刷新源' };
+    }
+    let operators: HangarSourceOperator[] = [];
+    try { operators = JSON.parse(String(source.ops_json ?? '[]')) as HangarSourceOperator[]; } catch { operators = []; }
+    let processed: NormalizedNode[];
+    try {
+        processed = applyOperators(rawNodes, operators);
+    } catch (error) {
+        return { ok: false, message: error instanceof Error ? error.message : 'Invalid operators' };
+    }
+    if (processed.length === 0) return { ok: false, message: '处理结果没有可用节点' };
+    if (processed.length > HANGAR_LIMITS.maxSourceNodes) {
+        return { ok: false, message: `处理结果超过 ${HANGAR_LIMITS.maxSourceNodes} 个节点上限` };
+    }
+    const nodesJson = JSON.stringify(processed);
+    const rawBytes = textBytes(String(source.raw_nodes_json));
+    const processedBytes = textBytes(nodesJson);
+    if (processedBytes > HANGAR_LIMITS.maxSourceNodesJsonBytes) {
+        return { ok: false, message: 'Source nodes_json exceeds the size limit' };
+    }
+    const metadataBytes = textBytes(source.payload_enc) + textBytes(source.ops_json)
+        + textBytes(source.traffic_json) + textBytes(source.name) + 512;
+    if (rawBytes + processedBytes + metadataBytes > HANGAR_LIMITS.maxSourceRowBytes) {
+        return { ok: false, message: 'Source row would exceed the size limit' };
+    }
+    const opsVersion = Number(source.ops_version ?? 1);
+    const snapshotHash = await sha256Hex(`${nodesJson}|${opsVersion}`);
+    return {
+        ok: true,
+        fields: {
+            nodes_json: nodesJson,
+            node_count: processed.length,
+            snapshot_hash: snapshotHash,
+            snapshot_ops_version: opsVersion,
+        },
+    };
+}
+
 export async function refreshSource(
     db: D1DatabaseLike,
     cryptoBox: CryptoBox,
@@ -157,8 +201,6 @@ export async function refreshSource(
         const trafficFields = traffic
             ? { traffic_json: JSON.stringify(traffic), traffic_at: now, traffic_stale_at: null }
             : { traffic_json: source.traffic_json ?? null, traffic_at: source.traffic_at ?? null, traffic_stale_at: source.traffic_json ? now : null };
-        const refreshMinutes = Number(source.refresh_minutes ?? 0);
-        const nextDue = refreshMinutes > 0 ? now + refreshMinutes * 60 : null;
         const metadataBytes = textBytes(source.payload_enc) + textBytes(source.ops_json)
             + textBytes(trafficFields.traffic_json) + textBytes(source.name) + 512;
         if (rawBytes + processedBytes + metadataBytes > HANGAR_LIMITS.maxSourceRowBytes) {
@@ -188,13 +230,12 @@ export async function refreshSource(
                     last_status: 'pending_review',
                     last_error: null,
                     last_fetch_at: now,
-                    next_due_at: nextDue,
                     pending_ops_version: opsVersion,
                     pending_raw_nodes_json: rawNodesJson,
                     pending_nodes_json: nodesJson,
                     pending_snapshot_hash: snapshotHash,
                     pending_diff_summary: diffSummaryJson,
-                }, claimId);
+                }, claimId, { refreshDueBase: now });
                 if (!wrotePending) {
                     await releaseClaim(db, sourceId, claimId);
                     throw new ConflictError('Refresh claim lost before pending snapshot was saved');
@@ -211,13 +252,13 @@ export async function refreshSource(
             last_status: 'ok',
             last_error: null,
             last_fetch_at: now,
-            next_due_at: nextDue,
             next_retry_at: null,
             retry_count: 0,
             raw_nodes_json: rawNodesJson,
             nodes_json: nodesJson,
             node_count: processed.length,
             snapshot_hash: snapshotHash,
+            snapshot_ops_version: opsVersion,
             pending_ops_version: null,
             pending_raw_nodes_json: null,
             pending_nodes_json: null,
@@ -225,8 +266,8 @@ export async function refreshSource(
             pending_diff_summary: null,
         };
         const wroteSnapshot = snapshotChanged
-            ? await updateSourceWithClaimAndInvalidateOutputs(db, sourceId, snapshotFields, claimId)
-            : await updateSource(db, sourceId, snapshotFields, claimId);
+            ? await updateSourceWithClaimAndInvalidateOutputs(db, sourceId, snapshotFields, claimId, { refreshDueBase: now })
+            : await updateSource(db, sourceId, snapshotFields, claimId, { refreshDueBase: now });
         if (!wroteSnapshot) {
             await releaseClaim(db, sourceId, claimId);
             throw new ConflictError('Refresh claim lost before snapshot was saved');
@@ -249,11 +290,12 @@ export async function acceptPendingSource(db: D1DatabaseLike, sourceId: number, 
            raw_nodes_json = pending_raw_nodes_json,
            node_count = json_array_length(pending_nodes_json),
            snapshot_hash = pending_snapshot_hash,
+           snapshot_ops_version = ?,
            status = 'idle', pending_ops_version = NULL, pending_raw_nodes_json = NULL, pending_nodes_json = NULL,
            pending_snapshot_hash = NULL, pending_diff_summary = NULL, mutation_token = ?, updated_at = ?
          WHERE id = ? AND status = 'pending_review' AND ops_version = ? AND pending_ops_version = ? AND pending_snapshot_hash = ?
          RETURNING id`
-    ).bind(token, now, sourceId, expectedOpsVersion, expectedOpsVersion, expectedSnapshotHash)];
+    ).bind(expectedOpsVersion, token, now, sourceId, expectedOpsVersion, expectedOpsVersion, expectedSnapshotHash)];
     statements.push(...outputInvalidationStatementsForSource(db, sourceId, {
         clearCaches: true, now, guard, guardParams,
     }));

@@ -12,7 +12,7 @@ import {
     tryConsumeQuota, updateOutputRenderCas, updateSourceWithClaimAndInvalidateOutputs, updateTemplate, type Row,
 } from '../src/hangar/store.js';
 import { handleSubPull } from '../src/hangar/gateway.js';
-import { acceptPendingSource } from '../src/hangar/refresh.js';
+import { acceptPendingSource, refreshSource } from '../src/hangar/refresh.js';
 import { randomToken } from '../src/hangar/crypto.js';
 import type { D1DatabaseLike, D1PreparedStatement, HangarEnv, NormalizedNode } from '../src/hangar/types.js';
 
@@ -1987,5 +1987,223 @@ describe('Hangar fifth review regressions', () => {
         const outputsHtml = await outputsPage.text();
         expect(outputsHtml).toContain('id="previewMeta"');
         expect(outputsHtml).toContain('id="previewHeaders"');
+    });
+});
+
+describe('Hangar sixth review regressions', () => {
+    it('recomputes a disabled source snapshot from raw nodes when re-enabled with newer operators', async () => {
+        await resetDb();
+        const database = db();
+        const app = createHangarApp();
+        const env = hangarEnv();
+        const cookie = await loginCookie(app);
+        const headers = { 'Content-Type': 'application/json', Cookie: cookie };
+        const created = await app.fetch(new Request('http://hangar.test/admin/api/sources', {
+            method: 'POST', headers,
+            body: JSON.stringify({ name: 'Disabled ops', kind: 'self', payload: SELF_TEXT, refreshMinutes: 0 }),
+        }), env);
+        expect(created.status).toBe(201);
+        const sourceId = Number(((await created.json()) as { source: { id: number } }).source.id);
+        const templates = await app.fetch(new Request('http://hangar.test/admin/api/templates', { headers: { Cookie: cookie } }), env);
+        const templateId = Number(((await templates.json()) as { templates: Array<{ id: number; is_default: number }> }).templates.find(t => t.is_default === 1)?.id);
+        const createdOut = await app.fetch(new Request('http://hangar.test/admin/api/outputs', {
+            method: 'POST', headers,
+            body: JSON.stringify({
+                name: 'Disabled ops output', format: 'clash', selection: { sources: [sourceId], mode: 'all' },
+                policyTemplateId: templateId, quotaMode: 'none', userinfoMode: 'none',
+            }),
+        }), env);
+        expect(createdOut.status).toBe(201);
+        const token = String(((await createdOut.json()) as { token: string }).token);
+
+        const disable = await app.fetch(new Request(`http://hangar.test/admin/api/sources/${sourceId}`, {
+            method: 'PUT', headers, body: JSON.stringify({ version: 1, enabled: false }),
+        }), env);
+        expect(disable.status).toBe(200);
+        const opsSave = await app.fetch(new Request(`http://hangar.test/admin/api/sources/${sourceId}/operators`, {
+            method: 'PUT', headers,
+            body: JSON.stringify({ operators: [{ op: 'filter_exclude', pattern: 'JP-01' }], expectedOpsVersion: 1 }),
+        }), env);
+        expect(opsSave.status).toBe(200);
+        expect(await opsSave.json()).toMatchObject({ opsVersion: 2, refreshStatus: 'skipped_disabled' });
+        let row = await database.prepare('SELECT * FROM sources WHERE id = ?').bind(sourceId).first<Row>();
+        expect(Number(row?.ops_version)).toBe(2);
+        expect(Number(row?.snapshot_ops_version)).toBe(1);
+        expect(String(row?.nodes_json ?? '')).toContain('JP-01');
+
+        const enable = await app.fetch(new Request(`http://hangar.test/admin/api/sources/${sourceId}`, {
+            method: 'PUT', headers, body: JSON.stringify({ version: 2, enabled: true }),
+        }), env);
+        expect(enable.status).toBe(200);
+        row = await database.prepare('SELECT * FROM sources WHERE id = ?').bind(sourceId).first<Row>();
+        expect(Number(row?.snapshot_ops_version)).toBe(2);
+        expect(Number(row?.node_count)).toBe(1);
+        expect(String(row?.nodes_json ?? '')).toContain('HK-01');
+        expect(String(row?.nodes_json ?? '')).not.toContain('JP-01');
+        const pulled = await handleSubPull(database, token, {});
+        expect(pulled.status).toBe(200);
+        expect(pulled.body).toContain('HK-01');
+        expect(pulled.body).not.toContain('JP-01');
+    });
+
+    it('shows only enabled candidates in the pin pool and removes the old pin on manual rebind', async () => {
+        await resetDb();
+        const database = db();
+        const app = createHangarApp();
+        const env = hangarEnv();
+        const cookie = await loginCookie(app);
+        const headers = { 'Content-Type': 'application/json', Cookie: cookie };
+        const nodesA = await normalizeProxies([{
+            tag: 'HK-01', type: 'shadowsocks', server: 'a.example.com', server_port: 443, method: 'aes-128-gcm', password: 'pwA',
+        }]);
+        const nodesB = await normalizeProxies([{
+            tag: 'HK-01', type: 'shadowsocks', server: 'b.example.com', server_port: 443, method: 'aes-128-gcm', password: 'pwB',
+        }]);
+        const sourceA = await insertSourceRow(database, { name: 'Dual A', nodes: nodesA });
+        const sourceB = await insertSourceRow(database, { name: 'Dual B', nodes: nodesB });
+        const templateId = await defaultTemplateId(database);
+        const created = await app.fetch(new Request('http://hangar.test/admin/api/outputs', {
+            method: 'POST', headers,
+            body: JSON.stringify({
+                name: 'Dual pin output', format: 'clash',
+                selection: { sources: [sourceA, sourceB], mode: 'pins', pins: [nodesA[0]!.nodeKey] },
+                policyTemplateId: templateId, quotaMode: 'none', userinfoMode: 'none',
+            }),
+        }), env);
+        expect(created.status).toBe(201);
+        const createdData = await created.json() as { output: { id: number }; token: string };
+        const outputId = Number(createdData.output.id);
+        const pinA = nodesA[0]!.nodeKey;
+        const pinB = nodesB[0]!.nodeKey;
+
+        const disableA = await app.fetch(new Request(`http://hangar.test/admin/api/sources/${sourceA}`, {
+            method: 'PUT', headers, body: JSON.stringify({ version: 1, enabled: false }),
+        }), env);
+        expect(disableA.status).toBe(200);
+        const edit = await app.fetch(new Request(`http://hangar.test/admin/outputs/${outputId}/edit`, { headers: { Cookie: cookie } }), env);
+        const html = await edit.text();
+        expect(html).not.toMatch(new RegExp(`<input[^>]*class="pin-check"[^>]*value="${pinA}"`));
+        expect(html).toMatch(new RegExp(`<input[^>]*class="pin-check"[^>]*value="${pinB}"`));
+        expect(html).toMatch(new RegExp(`<input[^>]*class="pin-check-stale"[^>]*value="${pinA}"`));
+        expect(html).toContain('pin-rebind');
+        expect(html).toContain(`data-target="${pinB}"`);
+        expect(html).toContain('.pin-check,.pin-check-stale');
+
+        const current = await app.fetch(new Request(`http://hangar.test/admin/api/outputs/${outputId}`, { headers: { Cookie: cookie } }), env);
+        const version = Number(((await current.json()) as { output: { version: number } }).output.version);
+        const rebind = await app.fetch(new Request(`http://hangar.test/admin/api/outputs/${outputId}`, {
+            method: 'PUT', headers,
+            body: JSON.stringify({ version, selection: { sources: [sourceA, sourceB], mode: 'pins', pins: [pinB] } }),
+        }), env);
+        expect(rebind.status).toBe(200);
+        const enableA = await app.fetch(new Request(`http://hangar.test/admin/api/sources/${sourceA}`, {
+            method: 'PUT', headers, body: JSON.stringify({ version: 2, enabled: true }),
+        }), env);
+        expect(enableA.status).toBe(200);
+        const pulled = await handleSubPull(database, createdData.token, {});
+        expect(pulled.status).toBe(200);
+        expect(pulled.body).toContain('b.example.com');
+        expect(pulled.body).not.toContain('a.example.com');
+    });
+
+    it('previews the actual prev cache body and subscription-userinfo headers', async () => {
+        await resetDb();
+        const database = db();
+        const app = createHangarApp();
+        const env = hangarEnv();
+        const cookie = await loginCookie(app);
+        const headers = { 'Content-Type': 'application/json', Cookie: cookie };
+        const sourceId = await insertSourceRow(database, { name: 'Preview cache source', kind: 'airport', nodes: await makeNodes('HK', 1) });
+        const now = Math.floor(Date.now() / 1000);
+        await database.prepare('UPDATE sources SET traffic_json = ?, traffic_at = ? WHERE id = ?')
+            .bind(JSON.stringify({ upload: 111, download: 222, total: 999, expire: 4102444800 }), now, sourceId).run();
+        const templateId = await defaultTemplateId(database);
+        const created = await app.fetch(new Request('http://hangar.test/admin/api/outputs', {
+            method: 'POST', headers,
+            body: JSON.stringify({
+                name: 'Preview prev output', format: 'clash', selection: { sources: [sourceId], mode: 'all' },
+                policyTemplateId: templateId, quotaMode: 'none', userinfoMode: 'pinned', userinfoSourceId: sourceId,
+            }),
+        }), env);
+        expect(created.status).toBe(201);
+        const createdData = await created.json() as { output: { id: number }; token: string };
+        const outputId = Number(createdData.output.id);
+        await database.prepare("UPDATE outputs SET cache_state = 'dirty', cache_key = NULL, rendered_cache = NULL, render_backoff_until = ?, render_started_at = NULL WHERE id = ?")
+            .bind(now + 600, outputId).run();
+        await database.prepare("INSERT OR REPLACE INTO output_cache_prev (output_id, cache_key, rendered_cache, cache_bytes, rendered_at) VALUES (?, 'old-key', 'OLD-PREV-BODY', 13, 1)")
+            .bind(outputId).run();
+        const changedNodes = await makeNodes('JP', 1);
+        await database.prepare('UPDATE sources SET nodes_json = ?, node_count = 1, snapshot_hash = ? WHERE id = ?')
+            .bind(JSON.stringify(changedNodes), 'changed-snapshot', sourceId).run();
+
+        const preview = await app.fetch(new Request(`http://hangar.test/admin/api/outputs/${outputId}/preview`, {
+            method: 'POST', headers, body: '{}',
+        }), env);
+        expect(preview.status).toBe(200);
+        const data = await preview.json() as {
+            text: string; cachePath: string; textOrigin: string; headers: Record<string, string>;
+        };
+        expect(data.cachePath).toBe('prev');
+        expect(data.textOrigin).toBe('cache');
+        expect(data.text).toBe('OLD-PREV-BODY');
+        expect(data.headers['X-Hangar-Cache']).toBe('prev');
+        expect(data.headers['subscription-userinfo']).toBe('upload=111; download=222; total=999; expire=4102444800');
+
+        const pulled = await handleSubPull(database, createdData.token, {});
+        expect(pulled.status).toBe(200);
+        expect(pulled.cachePath).toBe('prev');
+        expect(pulled.body).toBe('OLD-PREV-BODY');
+        expect(pulled.subscriptionUserinfo).toBe(data.headers['subscription-userinfo']);
+    });
+
+    it('keeps a refresh interval changed during an in-flight refresh', async () => {
+        await resetDb();
+        const database = db();
+        const app = createHangarApp();
+        const env = hangarEnv();
+        const cookie = await loginCookie(app);
+        const headers = { 'Content-Type': 'application/json', Cookie: cookie };
+        const created = await app.fetch(new Request('http://hangar.test/admin/api/sources', {
+            method: 'POST', headers,
+            body: JSON.stringify({ name: 'Schedule race', kind: 'self', payload: SELF_TEXT, refreshMinutes: 360 }),
+        }), env);
+        expect(created.status).toBe(201);
+        const sourceId = Number(((await created.json()) as { source: { id: number } }).source.id);
+        let changed = false;
+        const racingDb = interceptFirst(database, 'snapshot_hash', async () => {
+            const res = await app.fetch(new Request(`http://hangar.test/admin/api/sources/${sourceId}`, {
+                method: 'PUT', headers, body: JSON.stringify({ version: 1, refreshMinutes: 60 }),
+            }), env);
+            expect(res.status).toBe(200);
+            changed = true;
+        });
+        const refreshed = await refreshSource(racingDb, new CryptoBox(TEST_ENV.ENCRYPTION_KEY!), sourceId);
+        expect(refreshed.status).toBe('ok');
+        expect(changed).toBe(true);
+        const row = await database.prepare('SELECT * FROM sources WHERE id = ?').bind(sourceId).first<Row>();
+        expect(Number(row?.refresh_minutes)).toBe(60);
+        expect(Number(row?.version)).toBe(2);
+        const delta = Number(row?.next_due_at) - Math.floor(Date.now() / 1000);
+        expect(delta).toBeGreaterThan(3500);
+        expect(delta).toBeLessThanOrEqual(3700);
+    });
+
+    it('renders a mobile source card list with actions in the first screen', async () => {
+        await resetDb();
+        const database = db();
+        const app = createHangarApp();
+        const env = hangarEnv();
+        const cookie = await loginCookie(app);
+        await insertSourceRow(database, { name: 'Mobile source', refreshMinutes: 60 });
+        const page = await app.fetch(new Request('http://hangar.test/admin/sources', { headers: { Cookie: cookie } }), env);
+        expect(page.status).toBe(200);
+        const html = await page.text();
+        expect(html).toContain('class="t src-desktop"');
+        expect(html).toContain('class="src-mobile"');
+        expect(html).toContain('class="src-card"');
+        expect(html).toContain('class="src-actions"');
+        expect(html).toContain('data-mobile-source=');
+        expect(html).toContain('table.src-desktop{display:none}');
+        expect(html).toContain('.src-mobile{display:block}');
     });
 });
