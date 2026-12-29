@@ -1,0 +1,43 @@
+{
+  "name": "hangar",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Single-admin subscription aggregation and conversion control tower for Cloudflare Workers (D1 + Cron + Static Assets).",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/HPygmalion/hangar.git"
+  },
+  "bugs": {
+    "url": "https://github.com/HPygmalion/hangar/issues"
+  },
+  "homepage": "https://github.com/HPygmalion/hangar#readme",
+  "type": "module",
+  "scripts": {
+    "build": "wrangler deploy --dry-run --outdir dist",
+    "deploy": "wrangler deploy",
+    "dev": "wrangler dev",
+    "start": "wrangler dev",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.tests.json",
+    "check:clients": "esbuild scripts/check-clients.ts --bundle --platform=node --format=esm --packages=external --outfile=dist/check-clients.mjs --log-level=warning && node dist/check-clients.mjs",
+    "bench:phase0": "tsx scripts/bench-hangar-phase0.ts"
+  },
+  "devDependencies": {
+    "@cloudflare/vitest-pool-workers": "^0.16.8",
+    "@types/js-yaml": "^4.0.9",
+    "@types/node": "^26.6.12",
+    "esbuild": "^0.28.1",
+    "tsx": "^4.23.16",
+    "typescript": "^7.1.2",
+    "vitest": "^4.1.7",
+    "wrangler": "^4.51.0"
+  },
+  "dependencies": {
+    "hono": "^4.10.7",
+    "js-yaml": "^4.1.1"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

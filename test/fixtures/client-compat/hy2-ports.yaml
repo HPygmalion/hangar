@@ -1,0 +1,10 @@
+proxies:
+  - name: mixed-ports
+    type: hysteria2
+    server: 1.2.3.4
+    port: 443
+    sni: a.com
+    password: pw
+    ports: "20000,30000-30005"
+    up: "50 Mbps"
+    down: "1 Gbps"

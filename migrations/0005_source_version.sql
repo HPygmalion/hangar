@@ -1,0 +1,2 @@
+ALTER TABLE sources ADD COLUMN version INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE sources ADD COLUMN mutation_token TEXT;
