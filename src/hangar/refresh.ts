@@ -185,16 +185,21 @@ export async function rebuildSnapshotFieldsFromRaw(source: Row): Promise<Rebuild
 export async function rebuildSnapshotFromCurrentContent(
     source: Row,
     cryptoBox: CryptoBox,
-    fetchText?: typeof safeFetchText
+    fetchText?: typeof safeFetchText,
+    overrides: { payloadText?: string; contentVersion?: number } = {}
 ): Promise<RebuildResult> {
-    if (!source.payload_enc) return { ok: false, message: 'Source has no payload' };
+    if (overrides.payloadText === undefined && !source.payload_enc) return { ok: false, message: 'Source has no payload' };
     const sourceId = Number(source.id);
     const kind = String(source.kind);
     let payload: string;
-    try {
-        payload = await cryptoBox.decrypt(String(source.payload_enc), `source:${sourceId}:${kind}`);
-    } catch {
-        return { ok: false, message: 'Source payload could not be decrypted' };
+    if (overrides.payloadText !== undefined) {
+        payload = overrides.payloadText;
+    } else {
+        try {
+            payload = await cryptoBox.decrypt(String(source.payload_enc), `source:${sourceId}:${kind}`);
+        } catch {
+            return { ok: false, message: 'Source payload could not be decrypted' };
+        }
     }
     let text = payload;
     let traffic: TrafficInfo | null = null;
@@ -219,7 +224,7 @@ export async function rebuildSnapshotFromCurrentContent(
     const trafficFields = traffic
         ? { traffic_json: JSON.stringify(traffic), traffic_at: nowSeconds(), traffic_stale_at: null }
         : {};
-    const contentVersion = Number(source.content_version ?? 1);
+    const contentVersion = overrides.contentVersion ?? Number(source.content_version ?? 1);
     return buildRecomputedSnapshot(source, rawNodesJson, normalized, contentVersion, trafficFields);
 }
 
@@ -235,6 +240,7 @@ export async function refreshSource(
         const claimed = await tryClaimSource(db, sourceId, claimId, now);
         if (!claimed) throw new ConflictError('Source is already being refreshed or is pending review');
     }
+    let expectedContentVersion: number | undefined;
     const fail = async (kind: string, message: string): Promise<never> => {
         const source = await getSource(db, sourceId, true);
         const retryCount = Number(source?.retry_count ?? 0) + 1;
@@ -246,7 +252,7 @@ export async function refreshSource(
             last_fetch_at: now,
             next_retry_at: now + backoffSeconds,
             retry_count: retryCount,
-        }, claimId);
+        }, claimId, { expectedContentVersion });
         if (!updated) {
             await releaseClaim(db, sourceId, claimId);
             throw new ConflictError('Refresh claim lost before failure could be recorded');
@@ -256,8 +262,9 @@ export async function refreshSource(
     };
     try {
         const source = await getSource(db, sourceId, true);
+        if (source) expectedContentVersion = Number(source.content_version ?? 1);
         if (!source?.payload_enc) return await fail('parse_error', 'Source has no payload');
-        const contentVersion = Number(source.content_version ?? 1);
+        const contentVersion = expectedContentVersion ?? Number(source.content_version ?? 1);
         const kind = String(source.kind);
         const payload = await cryptoBox.decrypt(String(source.payload_enc), `source:${sourceId}:${kind}`);
         let text = payload;

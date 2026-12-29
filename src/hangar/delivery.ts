@@ -103,6 +103,13 @@ export function buildPinMeta(
     return result;
 }
 
+export function isSourceContentCurrent(source: Record<string, unknown>): boolean {
+    const contentVersion = Number(source.content_version ?? 1);
+    const snapshotContentVersion = source.snapshot_content_version === undefined || source.snapshot_content_version === null
+        ? contentVersion : Number(source.snapshot_content_version);
+    return snapshotContentVersion === contentVersion;
+}
+
 export function stalePinDetails(selection: OutputSelection, currentNodes: Array<NormalizedNode & { rawName?: string }>): StalePinDetail[] {
     if (selection.mode !== 'pins' || !Array.isArray(selection.pins)) return [];
     const currentKeys = new Set(currentNodes.map(node => node.nodeKey));
@@ -112,6 +119,7 @@ export function stalePinDetails(selection: OutputSelection, currentNodes: Array<
         const meta = metaMap[pin] ?? null;
         const suggestions: PinSuggestion[] = [];
         if (meta) {
+            const seen = new Set<string>();
             for (const node of currentNodes) {
                 if (activeValid.has(node.nodeKey)) continue;
                 const proto = String(node.proxy.type ?? '');
@@ -119,6 +127,8 @@ export function stalePinDetails(selection: OutputSelection, currentNodes: Array<
                 const byNameProto = Boolean(meta.name && (!meta.proto || proto === meta.proto)
                     && (node.name === meta.name || node.rawName === meta.name));
                 if (!byMatchIndex && !byNameProto) continue;
+                if (seen.has(node.nodeKey)) continue;
+                seen.add(node.nodeKey);
                 suggestions.push({
                     nodeKey: node.nodeKey,
                     name: node.name,
@@ -145,10 +155,7 @@ async function loadSelectedNodesForSelection(db: D1DatabaseLike, selection: Outp
     for (const sourceId of selectionSourceIds(selection)) {
         const source = await getSource(db, sourceId, true);
         if (!source || Number(source.enabled) !== 1 || !source.nodes_json) continue;
-        const contentVersion = Number(source.content_version ?? 1);
-        const snapshotContentVersion = source.snapshot_content_version === undefined || source.snapshot_content_version === null
-            ? contentVersion : Number(source.snapshot_content_version);
-        if (snapshotContentVersion !== contentVersion) continue;
+        if (!isSourceContentCurrent(source)) continue;
         hashes.push(`${sourceId}:${String(source.snapshot_hash ?? source.updated_at ?? '')}`);
         nodes.push(...(JSON.parse(String(source.nodes_json)) as NormalizedNode[]));
     }
