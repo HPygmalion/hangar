@@ -11,6 +11,7 @@
 export const HANGAR_LIMITS = {
     maxSourceNodes: 100,
     maxSourceNodesJsonBytes: 1_500_000,
+    maxSourceRowBytes: 1_500_000,
     maxOutputNodes: 100,
     maxRenderedCacheBytes: 1_500_000,
     maxFetchBytes: 5_000_000,

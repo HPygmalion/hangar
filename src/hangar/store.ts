@@ -1,6 +1,6 @@
 import { sha256Hex } from './crypto.js';
 import { MIGRATION_SQL, SEED_TEMPLATES } from './schema.js';
-import type { D1DatabaseLike, PolicyTemplateInput } from './types.js';
+import type { D1DatabaseLike, D1PreparedStatement, PolicyTemplateInput } from './types.js';
 
 export type Row = Record<string, unknown>;
 
@@ -101,21 +101,128 @@ export async function pickDueSourceId(db: D1DatabaseLike, now: number): Promise<
     return row?.id ?? null;
 }
 
-export async function markOutputsDirtyForSource(db: D1DatabaseLike, sourceId: number): Promise<void> {
-    const now = nowSeconds();
-    const rows = await all<{ id: number; selection_json: string }>(db, 'SELECT id, selection_json FROM outputs WHERE enabled = 1');
-    for (const row of rows) {
-        let selected = false;
-        try {
-            const selection = JSON.parse(row.selection_json) as { sources?: unknown };
-            selected = Array.isArray(selection.sources) && selection.sources.map(Number).includes(sourceId);
-        } catch { selected = false; }
-        if (selected) {
-            await db.prepare("UPDATE outputs SET cache_state = 'dirty', updated_at = ? WHERE id = ?")
-                .bind(now, row.id)
-                .run();
-        }
+const SOURCE_SELECTION_MATCH = `CASE WHEN json_valid(selection_json)
+  THEN CASE WHEN json_type(selection_json, '$.sources') = 'array'
+    THEN EXISTS (SELECT 1 FROM json_each(selection_json, '$.sources') WHERE CAST(value AS INTEGER) = ?)
+    ELSE 0 END
+  ELSE 0 END`;
+
+export function outputInvalidationStatementsForSource(db: D1DatabaseLike, sourceId: number, options: {
+    clearCaches: boolean; now: number; guard?: string; guardParams?: unknown[];
+}): D1PreparedStatement[] {
+    const guardSql = options.guard ? ` AND ${options.guard}` : '';
+    const guardParams = options.guardParams ?? [];
+    if (options.clearCaches) {
+        return [
+            db.prepare(
+                `UPDATE outputs SET cache_state = 'dirty', cache_key = NULL, rendered_cache = NULL,
+                   cache_bytes = 0, cache_rendered_at = NULL, render_started_at = NULL,
+                   render_backoff_until = NULL, render_failures = 0, version = version + 1, updated_at = ?
+                 WHERE (${SOURCE_SELECTION_MATCH})${guardSql}`
+            ).bind(options.now, sourceId, ...guardParams),
+            db.prepare(
+                `DELETE FROM output_cache_prev WHERE output_id IN (
+                   SELECT id FROM outputs WHERE (${SOURCE_SELECTION_MATCH})${guardSql}
+                 )`
+            ).bind(sourceId, ...guardParams),
+        ];
     }
+    return [
+        db.prepare(
+            `UPDATE outputs SET cache_state = 'dirty', version = version + 1, updated_at = ?
+             WHERE (${SOURCE_SELECTION_MATCH})${guardSql}`
+        ).bind(options.now, sourceId, ...guardParams),
+    ];
+}
+
+function templateInvalidationStatements(db: D1DatabaseLike, templateId: number, options: {
+    clearCaches: boolean; now: number; guard?: string; guardParams?: unknown[];
+}): D1PreparedStatement[] {
+    const guardSql = options.guard ? ` AND ${options.guard}` : '';
+    const guardParams = options.guardParams ?? [];
+    if (options.clearCaches) {
+        return [
+            db.prepare(
+                `UPDATE outputs SET cache_state = 'dirty', cache_key = NULL, rendered_cache = NULL,
+                   cache_bytes = 0, cache_rendered_at = NULL, render_started_at = NULL,
+                   render_backoff_until = NULL, render_failures = 0, version = version + 1, updated_at = ?
+                 WHERE policy_template_id = ?${guardSql}`
+            ).bind(options.now, templateId, ...guardParams),
+            db.prepare(
+                `DELETE FROM output_cache_prev WHERE output_id IN (
+                   SELECT id FROM outputs WHERE policy_template_id = ?${guardSql}
+                 )`
+            ).bind(templateId, ...guardParams),
+        ];
+    }
+    return [
+        db.prepare(
+            `UPDATE outputs SET cache_state = 'dirty', version = version + 1, updated_at = ?
+             WHERE policy_template_id = ?${guardSql}`
+        ).bind(options.now, templateId, ...guardParams),
+    ];
+}
+
+export async function markOutputsDirtyForSource(
+    db: D1DatabaseLike,
+    sourceId: number,
+    options: { clearCaches?: boolean } = {}
+): Promise<number> {
+    const results = await db.batch(outputInvalidationStatementsForSource(db, sourceId, {
+        clearCaches: options.clearCaches === true, now: nowSeconds(),
+    }));
+    return Number((results[0]?.meta as { changes?: number } | undefined)?.changes ?? 0);
+}
+
+export async function updateSourceAndInvalidateOutputs(
+    db: D1DatabaseLike,
+    id: number,
+    fields: Record<string, unknown>,
+    clearCaches = true
+): Promise<boolean> {
+    const entries = Object.entries(fields);
+    if (entries.length === 0) return Boolean(await getSource(db, id));
+    const assignments = entries.map(([key]) => `${key} = ?`).join(', ');
+    const now = nowSeconds();
+    const results = await db.batch([
+        db.prepare(`UPDATE sources SET ${assignments}, updated_at = ? WHERE id = ? RETURNING id`)
+            .bind(...entries.map(([, value]) => value), now, id),
+        ...outputInvalidationStatementsForSource(db, id, {
+            clearCaches, now,
+            guard: 'EXISTS (SELECT 1 FROM sources WHERE id = ? AND updated_at = ?)',
+            guardParams: [id, now],
+        }),
+    ]);
+    return Boolean(results[0]?.results[0]);
+}
+
+export async function deleteSourceAndInvalidateOutputs(db: D1DatabaseLike, id: number): Promise<void> {
+    const now = nowSeconds();
+    await db.batch([
+        db.prepare('DELETE FROM sources WHERE id = ?').bind(id),
+        ...outputInvalidationStatementsForSource(db, id, { clearCaches: true, now }),
+    ]);
+}
+
+export async function updateSourceWithClaimAndInvalidateOutputs(
+    db: D1DatabaseLike,
+    id: number,
+    fields: Record<string, unknown>,
+    claimId: string
+): Promise<boolean> {
+    const entries = Object.entries(fields);
+    if (entries.length === 0) return true;
+    const assignments = entries.map(([key]) => `${key} = ?`).join(', ');
+    const writeNow = nowSeconds();
+    const guard = 'EXISTS (SELECT 1 FROM sources WHERE id = ? AND claim_id = ? AND claim_until >= ?)';
+    const results = await db.batch([
+        db.prepare(`UPDATE sources SET ${assignments}, updated_at = ? WHERE id = ? AND claim_id = ? AND claim_until >= ? RETURNING id`)
+            .bind(...entries.map(([, value]) => value), writeNow, id, claimId, writeNow),
+        ...outputInvalidationStatementsForSource(db, id, {
+            clearCaches: false, now: writeNow, guard, guardParams: [id, claimId, writeNow],
+        }),
+    ]);
+    return Boolean(results[0]?.results[0]);
 }
 
 // ---------- templates ----------
@@ -155,29 +262,42 @@ export async function createTemplate(db: D1DatabaseLike, input: PolicyTemplateIn
     return row;
 }
 
-export async function updateTemplate(db: D1DatabaseLike, id: number, input: PolicyTemplateInput, expectedVersion: number): Promise<Row | null> {
+export async function updateTemplate(
+    db: D1DatabaseLike,
+    id: number,
+    input: PolicyTemplateInput,
+    expectedVersion: number,
+    options: { invalidateOutputs?: boolean; clearCaches?: boolean } = {}
+): Promise<Row | null> {
     const now = nowSeconds();
+    const basePreset = input.base_preset ?? 'balanced';
+    const groupByCountry = input.group_by_country === false ? 0 : 1;
+    const autoSelect = input.auto_select === false ? 0 : 1;
+    const customRulesJson = input.custom_rules_json ?? '[]';
     const update = db.prepare(
         `UPDATE policy_templates SET name = ?, desc = ?, is_default = ?, base_preset = ?, group_by_country = ?, auto_select = ?,
          custom_rules_json = ?, version = version + 1, updated_at = ?
          WHERE id = ? AND version = ? RETURNING *`
     ).bind(
         input.name, input.desc ?? null, input.is_default ? 1 : 0,
-        input.base_preset ?? 'balanced', input.group_by_country === false ? 0 : 1,
-        input.auto_select === false ? 0 : 1, input.custom_rules_json ?? '[]', now, id, expectedVersion
+        basePreset, groupByCountry, autoSelect, customRulesJson, now, id, expectedVersion
     );
-    if (!input.is_default) {
-        const updated = await update.first<Row>();
-        return updated ?? null;
-    }
-    const results = await db.batch([
-        update,
-        db.prepare(
+    const statements: D1PreparedStatement[] = [update];
+    if (input.is_default) {
+        statements.push(db.prepare(
             `UPDATE policy_templates SET is_default = 0, version = version + 1, updated_at = ?
              WHERE id != ? AND is_default = 1
                AND EXISTS (SELECT 1 FROM policy_templates WHERE id = ? AND version = ? AND is_default = 1)`
-        ).bind(now, id, id, expectedVersion + 1),
-    ]);
+        ).bind(now, id, id, expectedVersion + 1));
+    }
+    if (options.invalidateOutputs) {
+        const guard = 'EXISTS (SELECT 1 FROM policy_templates WHERE id = ? AND version = ? AND base_preset = ? AND group_by_country = ? AND auto_select = ? AND custom_rules_json = ?)';
+        const guardParams = [id, expectedVersion + 1, basePreset, groupByCountry, autoSelect, customRulesJson];
+        statements.push(...templateInvalidationStatements(db, id, {
+            clearCaches: options.clearCaches === true, now, guard, guardParams,
+        }));
+    }
+    const results = await db.batch(statements);
     const updated = results[0]?.results[0];
     if (!updated) return null;
     return updated;
@@ -193,10 +313,19 @@ export async function templateReferenceCount(db: D1DatabaseLike, id: number): Pr
     return row?.n ?? 0;
 }
 
-export async function markOutputsDirtyForTemplate(db: D1DatabaseLike, templateId: number): Promise<void> {
-    await db.prepare("UPDATE outputs SET cache_state = 'dirty', updated_at = ? WHERE policy_template_id = ? AND enabled = 1")
-        .bind(nowSeconds(), templateId)
-        .run();
+export async function markOutputsDirtyForTemplate(
+    db: D1DatabaseLike,
+    templateId: number,
+    options: { clearCaches?: boolean } = {}
+): Promise<number> {
+    const results = await db.batch(templateInvalidationStatements(db, templateId, {
+        clearCaches: options.clearCaches === true, now: nowSeconds(),
+    }));
+    return Number((results[0]?.meta as { changes?: number } | undefined)?.changes ?? 0);
+}
+
+export async function deletePrevCache(db: D1DatabaseLike, outputId: number): Promise<void> {
+    await db.prepare('DELETE FROM output_cache_prev WHERE output_id = ?').bind(outputId).run();
 }
 
 // ---------- outputs ----------
@@ -259,13 +388,28 @@ export async function updateOutputColumns(db: D1DatabaseLike, id: number, fields
         .run();
 }
 
-export async function updateOutputCas(db: D1DatabaseLike, id: number, fields: Record<string, unknown>, expectedVersion: number): Promise<Row | null> {
+export async function updateOutputCas(
+    db: D1DatabaseLike,
+    id: number,
+    fields: Record<string, unknown>,
+    expectedVersion: number,
+    clearPrevCache = false
+): Promise<Row | null> {
     const entries = Object.entries(fields);
     if (entries.length === 0) return getOutputById(db, id);
     const assignments = entries.map(([key]) => `${key} = ?`).join(', ');
-    return db.prepare(`UPDATE outputs SET ${assignments}, updated_at = ? WHERE id = ? AND version = ? RETURNING *`)
-        .bind(...entries.map(([, value]) => value), nowSeconds(), id, expectedVersion)
-        .first<Row>();
+    const statement = db.prepare(`UPDATE outputs SET ${assignments}, updated_at = ? WHERE id = ? AND version = ? RETURNING *`)
+        .bind(...entries.map(([, value]) => value), nowSeconds(), id, expectedVersion);
+    if (!clearPrevCache) return statement.first<Row>();
+    const resultingVersion = fields.version !== undefined ? Number(fields.version) : expectedVersion;
+    const results = await db.batch([
+        statement,
+        db.prepare(
+            `DELETE FROM output_cache_prev WHERE output_id = ?
+             AND EXISTS (SELECT 1 FROM outputs WHERE id = ? AND version = ? AND cache_key IS NULL)`
+        ).bind(id, id, resultingVersion),
+    ]);
+    return (results[0]?.results[0] as Row | undefined) ?? null;
 }
 
 export async function claimRenderAndRotatePrev(

@@ -3,8 +3,7 @@ import { SingboxConfigBuilder } from '../builders/SingboxConfigBuilder.js';
 import { SurgeConfigBuilder } from '../builders/SurgeConfigBuilder.js';
 import { CLASH_CONFIG, SING_BOX_CONFIG, SURGE_CONFIG, parseCustomRules } from '../config/index.js';
 import { deepCopy, encodeBase64 } from '../utils.js';
-import { buildGroupPlan } from '../builders/helpers/groupPlan.js';
-import { createTranslator } from '../i18n/index.js';
+import yaml from 'js-yaml';
 import { proxyToShareLink } from './v2rayLinks.js';
 import type { NormalizedNode, OutputFormat } from './types.js';
 import type { ClashConfig, SingboxConfig, SurgeConfig } from '../types/index.js';
@@ -103,21 +102,11 @@ export async function renderFromNodesAndTemplate(
     return builder.renderConfig();
 }
 
-export function previewGroupPlan(nodes: NormalizedNode[], template: RenderTemplate): Array<{ name: string; members: string[] }> {
-    const t = createTranslator('zh-CN');
-    const plan = buildGroupPlan({
-        proxyList: nodes.map(node => node.name),
-        translator: t,
-        groupByCountry: Boolean(template.group_by_country),
-        includeAutoSelect: Boolean(template.auto_select),
-        includeReject: true,
-        outbounds: [],
-        customRules: templateCustomRules(template),
-        countryByName: Object.fromEntries(nodes.map(node => [node.name, node.country])),
-    });
-    const groups: Array<{ name: string; members: string[] }> = [{ name: plan.nodeSelect.name, members: plan.nodeSelect.members }];
-    for (const country of plan.countryGroups) groups.push({ name: country.name, members: country.proxies });
-    for (const item of plan.outboundGroups) groups.push({ name: item.name, members: item.members });
-    for (const item of plan.customRuleGroups) groups.push({ name: item.name, members: item.members });
-    return groups;
+export async function previewGroupPlan(nodes: NormalizedNode[], template: RenderTemplate): Promise<Array<{ name: string; members: string[] }>> {
+    const rendered = await renderFromNodesAndTemplate(nodes, template, 'clash');
+    const config = yaml.load(rendered) as { 'proxy-groups'?: Array<{ name?: unknown; proxies?: unknown }> } | null;
+    return (config?.['proxy-groups'] ?? []).map(group => ({
+        name: String(group.name ?? ''),
+        members: Array.isArray(group.proxies) ? group.proxies.map(String) : [],
+    }));
 }

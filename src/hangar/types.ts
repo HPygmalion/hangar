@@ -10,6 +10,7 @@ export interface NormalizedNode {
 
 export interface HangarSourceOperator {
     op: 'filter_exclude' | 'filter_include' | 'regex_replace' | 'region_badge' | 'rename_template' | 'sort' | 'dedupe' | 'remove_flag';
+    enabled?: boolean;
     pattern?: string;
     replacement?: string;
     template?: string;

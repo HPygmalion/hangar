@@ -3,8 +3,8 @@ import { normalizeProxies, parseSubscriptionUserinfo } from './intake.js';
 import { applyOperators } from './operators.js';
 import { safeFetchText, SafeFetchError } from './safeFetch.js';
 import {
-    cleanupPulls, getSource, markOutputsDirtyForSource, nowSeconds, pickDueSourceId,
-    releaseClaim, tryClaimSource, updateSource, type Row,
+    cleanupPulls, getSource, nowSeconds, outputInvalidationStatementsForSource, pickDueSourceId,
+    releaseClaim, tryClaimSource, updateSource, updateSourceWithClaimAndInvalidateOutputs, type Row,
 } from './store.js';
 import { parseSubscriptionContent } from '../parsers/subscription/subscriptionContentParser.js';
 import { ProxyParser } from '../parsers/ProxyParser.js';
@@ -12,6 +12,12 @@ import { decodeBase64, tryDecodeSubscriptionLines } from '../utils.js';
 import { HANGAR_LIMITS } from '../config/hangarLimits.js';
 import type { D1DatabaseLike, HangarSourceOperator, NormalizedNode, TrafficInfo } from './types.js';
 import type { ProxyNode } from '../types/index.js';
+
+const SIZE_ENCODER = new TextEncoder();
+
+function textBytes(value: unknown): number {
+    return typeof value === 'string' ? SIZE_ENCODER.encode(value).byteLength : 0;
+}
 
 export class ConflictError extends Error {
     code = 409;
@@ -127,6 +133,11 @@ export async function refreshSource(
         }
         const proxies = await parseSubscriptionText(text);
         const normalized = await normalizeProxies(proxies);
+        const rawNodesJson = JSON.stringify(normalized);
+        const rawBytes = textBytes(rawNodesJson);
+        if (rawBytes > HANGAR_LIMITS.maxSourceNodesJsonBytes) {
+            return await fail('payload_too_large', 'Source raw nodes snapshot exceeds the size limit');
+        }
         let operators: HangarSourceOperator[] = [];
         try { operators = JSON.parse(String(source.ops_json ?? '[]')) as HangarSourceOperator[]; } catch { operators = []; }
         const processed = applyOperators(normalized, operators);
@@ -135,7 +146,8 @@ export async function refreshSource(
             return await fail('payload_too_large', `Source has ${processed.length} nodes, limit is ${HANGAR_LIMITS.maxSourceNodes}`);
         }
         const nodesJson = JSON.stringify(processed);
-        if (new TextEncoder().encode(nodesJson).byteLength > HANGAR_LIMITS.maxSourceNodesJsonBytes) {
+        const processedBytes = textBytes(nodesJson);
+        if (processedBytes > HANGAR_LIMITS.maxSourceNodesJsonBytes) {
             return await fail('payload_too_large', 'Source nodes_json exceeds the size limit');
         }
         const opsVersion = Number(source.ops_version ?? 1);
@@ -145,11 +157,29 @@ export async function refreshSource(
             : { traffic_json: source.traffic_json ?? null, traffic_at: source.traffic_at ?? null, traffic_stale_at: source.traffic_json ? now : null };
         const refreshMinutes = Number(source.refresh_minutes ?? 0);
         const nextDue = refreshMinutes > 0 ? now + refreshMinutes * 60 : null;
+        const metadataBytes = textBytes(source.payload_enc) + textBytes(source.ops_json)
+            + textBytes(trafficFields.traffic_json) + textBytes(source.name) + 512;
+        if (rawBytes + processedBytes + metadataBytes > HANGAR_LIMITS.maxSourceRowBytes) {
+            return await fail('payload_too_large', 'Source row would exceed the size limit');
+        }
 
         const oldNodes: NormalizedNode[] = source.nodes_json ? JSON.parse(String(source.nodes_json)) as NormalizedNode[] : [];
         if (oldNodes.length > 0) {
             const diff = diffSummary(oldNodes.map(n => n.nodeKey), processed.map(n => n.nodeKey));
             if (diff.droppedRatio > 0.5 || diff.changedRatio > 0.5) {
+                const diffSummaryJson = JSON.stringify({
+                    oldCount: oldNodes.length,
+                    newCount: processed.length,
+                    dropped: diff.dropped,
+                    added: diff.added,
+                    droppedRatio: diff.droppedRatio,
+                    changedRatio: diff.changedRatio,
+                });
+                const pendingRowBytes = textBytes(source.raw_nodes_json) + textBytes(source.nodes_json)
+                    + rawBytes + processedBytes + metadataBytes + textBytes(diffSummaryJson);
+                if (pendingRowBytes > HANGAR_LIMITS.maxSourceRowBytes) {
+                    return await fail('payload_too_large', 'Pending source row would exceed the size limit');
+                }
                 const wrotePending = await updateSource(db, sourceId, {
                     ...trafficFields,
                     status: 'pending_review',
@@ -158,16 +188,10 @@ export async function refreshSource(
                     last_fetch_at: now,
                     next_due_at: nextDue,
                     pending_ops_version: opsVersion,
+                    pending_raw_nodes_json: rawNodesJson,
                     pending_nodes_json: nodesJson,
                     pending_snapshot_hash: snapshotHash,
-                    pending_diff_summary: JSON.stringify({
-                        oldCount: oldNodes.length,
-                        newCount: processed.length,
-                        dropped: diff.dropped,
-                        added: diff.added,
-                        droppedRatio: diff.droppedRatio,
-                        changedRatio: diff.changedRatio,
-                    }),
+                    pending_diff_summary: diffSummaryJson,
                 }, claimId);
                 if (!wrotePending) {
                     await releaseClaim(db, sourceId, claimId);
@@ -179,7 +203,7 @@ export async function refreshSource(
         }
 
         const snapshotChanged = snapshotHash !== String(source.snapshot_hash ?? '');
-        const wroteSnapshot = await updateSource(db, sourceId, {
+        const snapshotFields = {
             ...trafficFields,
             status: 'idle',
             last_status: 'ok',
@@ -188,22 +212,24 @@ export async function refreshSource(
             next_due_at: nextDue,
             next_retry_at: null,
             retry_count: 0,
+            raw_nodes_json: rawNodesJson,
             nodes_json: nodesJson,
             node_count: processed.length,
             snapshot_hash: snapshotHash,
             pending_ops_version: null,
+            pending_raw_nodes_json: null,
             pending_nodes_json: null,
             pending_snapshot_hash: null,
             pending_diff_summary: null,
-        }, claimId);
+        };
+        const wroteSnapshot = snapshotChanged
+            ? await updateSourceWithClaimAndInvalidateOutputs(db, sourceId, snapshotFields, claimId)
+            : await updateSource(db, sourceId, snapshotFields, claimId);
         if (!wroteSnapshot) {
             await releaseClaim(db, sourceId, claimId);
             throw new ConflictError('Refresh claim lost before snapshot was saved');
         }
         await releaseClaim(db, sourceId, claimId);
-        if (snapshotChanged) {
-            try { await markOutputsDirtyForSource(db, sourceId); } catch { /* cache_key mismatch still invalidates */ }
-        }
         return { status: 'ok', sourceId, nodeCount: processed.length, snapshotHash };
     } catch (error) {
         if (error instanceof RefreshError || error instanceof ConflictError) throw error;
@@ -212,25 +238,31 @@ export async function refreshSource(
 }
 
 export async function acceptPendingSource(db: D1DatabaseLike, sourceId: number, expectedOpsVersion: number, expectedSnapshotHash: string): Promise<boolean> {
-    const row = await db.prepare(
+    const now = nowSeconds();
+    const guard = 'EXISTS (SELECT 1 FROM sources WHERE id = ? AND status = ? AND snapshot_hash = ? AND updated_at = ?)';
+    const guardParams = [sourceId, 'idle', expectedSnapshotHash, now];
+    const statements = [db.prepare(
         `UPDATE sources SET nodes_json = pending_nodes_json,
+           raw_nodes_json = pending_raw_nodes_json,
            node_count = json_array_length(pending_nodes_json),
            snapshot_hash = pending_snapshot_hash,
-           status = 'idle', pending_ops_version = NULL, pending_nodes_json = NULL,
+           status = 'idle', pending_ops_version = NULL, pending_raw_nodes_json = NULL, pending_nodes_json = NULL,
            pending_snapshot_hash = NULL, pending_diff_summary = NULL, updated_at = ?
          WHERE id = ? AND status = 'pending_review' AND ops_version = ? AND pending_ops_version = ? AND pending_snapshot_hash = ?
          RETURNING id`
-    ).bind(nowSeconds(), sourceId, expectedOpsVersion, expectedOpsVersion, expectedSnapshotHash)
-        .first<Row>();
-    if (!row) return false;
-    try { await markOutputsDirtyForSource(db, sourceId); } catch { /* cache_key mismatch still invalidates */ }
-    return true;
+    ).bind(now, sourceId, expectedOpsVersion, expectedOpsVersion, expectedSnapshotHash)];
+    statements.push(...outputInvalidationStatementsForSource(db, sourceId, {
+        clearCaches: true, now, guard, guardParams,
+    }));
+    const results = await db.batch(statements);
+    return Boolean(results[0]?.results[0]);
 }
 
 export async function discardPendingSource(db: D1DatabaseLike, sourceId: number): Promise<void> {
     await updateSource(db, sourceId, {
         status: 'idle',
         pending_ops_version: null,
+        pending_raw_nodes_json: null,
         pending_nodes_json: null,
         pending_snapshot_hash: null,
         pending_diff_summary: null,

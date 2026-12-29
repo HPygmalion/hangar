@@ -2,6 +2,45 @@ import type { HangarSourceOperator, NormalizedNode } from './types.js';
 
 const MAX_PATTERN_LENGTH = 200;
 const MAX_NAME_LENGTH = 256;
+const VALID_OPS = new Set([
+    'filter_exclude', 'filter_include', 'regex_replace', 'region_badge',
+    'rename_template', 'sort', 'dedupe', 'remove_flag',
+]);
+
+export function validateOperators(input: unknown): HangarSourceOperator[] {
+    if (!Array.isArray(input)) throw new Error('operators must be an array');
+    return input.map((raw, index) => {
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+            throw new Error(`Operator #${index + 1} is invalid`);
+        }
+        const operator = raw as HangarSourceOperator;
+        if (typeof operator.op !== 'string' || !VALID_OPS.has(operator.op)) {
+            throw new Error(`Operator #${index + 1} has an unsupported op`);
+        }
+        if (operator.enabled !== undefined && typeof operator.enabled !== 'boolean') {
+            throw new Error(`Operator #${index + 1} has an invalid enabled flag`);
+        }
+        for (const field of ['pattern', 'replacement', 'template', 'value', 'field', 'order'] as const) {
+            if (operator[field] !== undefined && typeof operator[field] !== 'string') {
+                throw new Error(`Operator #${index + 1} has an invalid ${field}`);
+            }
+        }
+        if (operator.op === 'regex_replace') {
+            compileSafeRegex(operator.pattern ?? '', true);
+        } else if ((operator.op === 'filter_exclude' || operator.op === 'filter_include') && operator.pattern) {
+            compileSafeRegex(operator.pattern);
+        }
+        if (operator.op === 'sort') {
+            if (operator.field !== undefined && operator.field !== 'name' && operator.field !== 'country') {
+                throw new Error(`Operator #${index + 1} has an invalid sort field`);
+            }
+            if (operator.order !== undefined && operator.order !== 'asc' && operator.order !== 'desc') {
+                throw new Error(`Operator #${index + 1} has an invalid sort order`);
+            }
+        }
+        return operator;
+    });
+}
 
 function compileSafeRegex(pattern: string, global = false): RegExp {
     if (pattern.length > MAX_PATTERN_LENGTH) throw new Error('Operator pattern is too long');
@@ -33,6 +72,8 @@ function cleanName(name: string): string {
 export function applyOperators(nodes: NormalizedNode[], operators: HangarSourceOperator[]): NormalizedNode[] {
     let result = nodes.map(node => ({ ...node, name: cleanName(node.name) }));
     for (const operator of operators) {
+        if (!operator || typeof operator !== 'object') continue;
+        if (operator.enabled === false) continue;
         switch (operator.op) {
             case 'filter_exclude': {
                 const regex = operator.pattern ? compileSafeRegex(operator.pattern) : null;

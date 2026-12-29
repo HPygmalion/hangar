@@ -37,7 +37,20 @@ export function parseOutputSelection(raw: unknown): OutputSelection {
 }
 
 export function selectionSourceIds(selection: OutputSelection): number[] {
-    return Array.isArray(selection.sources) ? selection.sources.map(Number) : [];
+    if (!Array.isArray(selection.sources)) return [];
+    return [...new Set(selection.sources.map(Number))];
+}
+
+export function filterNodesForSelection<T extends Pick<NormalizedNode, 'name' | 'nodeKey'>>(nodes: T[], selection: OutputSelection): T[] {
+    let selected = nodes;
+    if (selection.mode === 'pins' && Array.isArray(selection.pins)) {
+        const pins = new Set(selection.pins);
+        selected = selected.filter(node => pins.has(node.nodeKey));
+    } else if (selection.mode === 'filter') {
+        if (selection.keyword) selected = selected.filter(node => node.name.includes(selection.keyword!));
+        if (selection.excludeKeyword) selected = selected.filter(node => !node.name.includes(selection.excludeKeyword!));
+    }
+    return selected;
 }
 
 export async function loadNodesForSelection(db: D1DatabaseLike, selection: OutputSelection): Promise<NormalizedNode[]> {
@@ -54,15 +67,7 @@ async function loadSelectedNodesForSelection(db: D1DatabaseLike, selection: Outp
         hashes.push(`${sourceId}:${String(source.snapshot_hash ?? source.updated_at ?? '')}`);
         nodes.push(...(JSON.parse(String(source.nodes_json)) as NormalizedNode[]));
     }
-    let selected = nodes;
-    if (selection.mode === 'pins' && Array.isArray(selection.pins)) {
-        const pins = new Set(selection.pins);
-        selected = nodes.filter(node => pins.has(node.nodeKey));
-    } else if (selection.mode === 'filter') {
-        if (selection.keyword) selected = selected.filter(node => node.name.includes(selection.keyword!));
-        if (selection.excludeKeyword) selected = selected.filter(node => !node.name.includes(selection.excludeKeyword!));
-    }
-    return { nodes: selected, snapshotPart: hashes.join('|') };
+    return { nodes: filterNodesForSelection(nodes, selection), snapshotPart: hashes.join('|') };
 }
 
 export async function loadSelectedNodesForOutput(db: D1DatabaseLike, output: Row): Promise<{ nodes: NormalizedNode[]; snapshotPart: string }> {

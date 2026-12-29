@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { env } from 'cloudflare:test';
+import yaml from 'js-yaml';
 import { CryptoBox, sha256Hex, timingSafeEqual } from '../src/hangar/crypto.js';
 import { applyOperators } from '../src/hangar/operators.js';
 import { normalizeProxies } from '../src/hangar/intake.js';
@@ -8,7 +9,7 @@ import { renderFromNodesAndTemplate } from '../src/hangar/render.js';
 import { createHangarApp, applyHangarMigrations, deriveOutputStatus } from '../src/hangar/app.js';
 import {
     claimRenderAndRotatePrev, createOutput, createTemplate, getPrevCache, listSources, quotaCount,
-    tryConsumeQuota, updateOutputRenderCas, updateTemplate, type Row,
+    tryConsumeQuota, updateOutputRenderCas, updateSourceWithClaimAndInvalidateOutputs, updateTemplate, type Row,
 } from '../src/hangar/store.js';
 import { handleSubPull } from '../src/hangar/gateway.js';
 import { randomToken } from '../src/hangar/crypto.js';
@@ -104,6 +105,8 @@ async function createTestOutput(database: D1DatabaseLike, token: string, input: 
     sourceIds: number[];
     mode?: string;
     pins?: string[];
+    keyword?: string;
+    excludeKeyword?: string;
     format?: string;
     policyTemplateId?: number | null;
     quotaMode?: string;
@@ -115,6 +118,8 @@ async function createTestOutput(database: D1DatabaseLike, token: string, input: 
     const policyTemplateId = input.policyTemplateId === undefined ? await defaultTemplateId(database) : input.policyTemplateId;
     const selection: Record<string, unknown> = { sources: input.sourceIds, mode: input.mode ?? 'all' };
     if (input.pins) selection.pins = input.pins;
+    if (input.keyword !== undefined) selection.keyword = input.keyword;
+    if (input.excludeKeyword !== undefined) selection.excludeKeyword = input.excludeKeyword;
     return createOutput(database, await sha256Hex(token), token.slice(-4), {
         name: 'Test output',
         format: input.format ?? 'clash',
@@ -150,6 +155,20 @@ function interceptFirst(database: D1DatabaseLike, queryPart: string, onCall: () 
             return wrap(base);
         },
         batch(statements: D1PreparedStatement[]) { return database.batch(statements); },
+    };
+}
+
+function interceptBatch(database: D1DatabaseLike, onCall: () => Promise<void>): D1DatabaseLike {
+    let fired = false;
+    return {
+        prepare(query: string) { return database.prepare(query); },
+        async batch(statements: D1PreparedStatement[]) {
+            if (!fired) {
+                fired = true;
+                await onCall();
+            }
+            return database.batch(statements);
+        },
     };
 }
 
@@ -222,6 +241,17 @@ describe('Hangar operators', () => {
         const surge = await renderFromNodesAndTemplate(nodes, { base_preset: 'minimal', group_by_country: true, auto_select: true, custom_rules_json: '[]' }, 'surge');
         expect(surge.split('\n').filter(line => line.trim() === '[Rule]')).toHaveLength(1);
         expect(surge).not.toContain('\r');
+    });
+
+    it('skips disabled operators while keeping them in the saved chain', async () => {
+        const nodes = await normalizeProxies([{
+            tag: 'HK-Test', type: 'shadowsocks', server: 'hk.example.com', server_port: 443, method: 'aes-128-gcm', password: 'pw',
+        }]);
+        const result = applyOperators(nodes, [
+            { op: 'rename_template', template: 'VIP-{name}', enabled: false },
+            { op: 'rename_template', template: 'LIVE-{name}', enabled: true },
+        ]);
+        expect(result[0]?.name).toBe('LIVE-HK-Test');
     });
 });
 
@@ -304,7 +334,10 @@ describe('Hangar app + D1 gateway', () => {
         const added = await addRes.json() as { source: { id: number } };
         const detail = await app.fetch(new Request(`http://hangar.test/admin/sources/${added.source.id}`, { headers: { Cookie: cookie } }), env);
         expect(detail.status).toBe(200);
-        assertScriptsCompile(await detail.text(), '/admin/sources/:id');
+        const detailHtml = await detail.text();
+        expect(detailHtml).toContain('opsVisual');
+        expect(detailHtml).toContain('/operators/preview');
+        assertScriptsCompile(detailHtml, '/admin/sources/:id');
         const templatesRes2 = await app.fetch(new Request('http://hangar.test/admin/api/templates', { headers: { Cookie: cookie } }), env);
         const templates = await templatesRes2.json() as { templates: Array<{ id: number }> };
         const createdOut = await app.fetch(new Request('http://hangar.test/admin/api/outputs', {
@@ -317,6 +350,8 @@ describe('Hangar app + D1 gateway', () => {
         expect(editPage.status).toBe(200);
         const editHtml = await editPage.text();
         expect(editHtml).toContain('编辑出口');
+        expect(editHtml).toContain('data-edit-tab');
+        expect(editHtml).toContain('diagBox');
         assertScriptsCompile(editHtml, '/admin/outputs/:id/edit');
         const overviewPage = await app.fetch(new Request('http://hangar.test/admin', { headers: { Cookie: cookie } }), env);
         const overviewHtml = await overviewPage.text();
@@ -329,7 +364,9 @@ describe('Hangar app + D1 gateway', () => {
         expect(outputsHtml).toContain('out-toggle');
         expect(outputsHtml).toContain('data-version="1"');
         const templatesPage = await app.fetch(new Request('http://hangar.test/admin/templates', { headers: { Cookie: cookie } }), env);
-        expect(await templatesPage.text()).toContain('tpl-card');
+        const templatesHtml = await templatesPage.text();
+        expect(templatesHtml).toContain('tpl-card');
+        expect(templatesHtml).toContain('tplCustomForm');
         const loginPageHtml = await (await app.fetch(new Request('http://hangar.test/login'), env)).text();
         expect(loginPageHtml).toContain('auth-split');
     });
@@ -1194,5 +1231,449 @@ describe('Hangar third review regressions', () => {
         expect(Number(usage?.n ?? 0)).toBe(0);
         const row = await database.prepare('SELECT * FROM outputs WHERE id = ?').bind(outputId).first<Row>();
         expect(Number(row?.version)).toBe(2);
+    });
+});
+
+describe('Hangar fourth review regressions', () => {
+    it('clears removed-source caches so render backoff cannot serve the old A+B config', async () => {
+        await resetDb();
+        const database = db();
+        const app = createHangarApp();
+        const env = hangarEnv();
+        const cookie = await loginCookie(app);
+        const sourceA = await insertSourceRow(database, { name: 'Source A', nodes: await makeNodes('HK', 1) });
+        const sourceB = await insertSourceRow(database, { name: 'Source B', nodes: await makeNodes('JP', 1) });
+        const templateId = await defaultTemplateId(database);
+        const token = randomToken('hgr_');
+        const output = await createTestOutput(database, token, {
+            sourceIds: [sourceA, sourceB], policyTemplateId: templateId, quotaMode: 'pulls', quotaLimit: 5,
+        });
+        const first = await handleSubPull(database, token, {});
+        expect(first.status).toBe(200);
+        expect(first.body).toContain('HK-001');
+        expect(first.body).toContain('JP-001');
+        const usageAfterFirst = await database.prepare('SELECT COALESCE(SUM(ok_count), 0) AS n FROM output_quota_usage WHERE output_id = ?')
+            .bind(output.id).first<{ n: number }>();
+        await database.prepare(
+            "INSERT OR REPLACE INTO output_cache_prev (output_id, cache_key, rendered_cache, cache_bytes, rendered_at) VALUES (?, 'old', 'OLD-A-B', 7, 1)"
+        ).bind(output.id).run();
+        await database.prepare("UPDATE policy_templates SET custom_rules_json = 'not-json' WHERE id = ?").bind(templateId).run();
+
+        const disabled = await app.fetch(new Request(`http://hangar.test/admin/api/sources/${sourceA}`, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json', Cookie: cookie },
+            body: JSON.stringify({ enabled: false }),
+        }), env);
+        expect(disabled.status).toBe(200);
+        const row = await database.prepare('SELECT * FROM outputs WHERE id = ?').bind(output.id).first<Row>();
+        expect(Number(row?.version)).toBe(2);
+        expect(row?.rendered_cache).toBeNull();
+        expect(row?.cache_key).toBeNull();
+        expect(await getPrevCache(database, Number(output.id))).toBeNull();
+
+        const second = await handleSubPull(database, token, {});
+        expect(second.status).toBe(503);
+        expect(second.body).not.toContain('HK-001');
+        expect(second.body).not.toContain('JP-001');
+        const third = await handleSubPull(database, token, {});
+        expect(third.status).toBe(503);
+        const usage = await database.prepare('SELECT COALESCE(SUM(ok_count), 0) AS n FROM output_quota_usage WHERE output_id = ?')
+            .bind(output.id).first<{ n: number }>();
+        expect(Number(usage?.n ?? 0)).toBe(Number(usageAfterFirst?.n ?? 0));
+    });
+
+    it('rechecks source changes before the render claim and retries with current sources', async () => {
+        await resetDb();
+        const database = db();
+        const app = createHangarApp();
+        const env = hangarEnv();
+        const cookie = await loginCookie(app);
+        const sourceA = await insertSourceRow(database, { name: 'Race A', nodes: await makeNodes('HK', 1) });
+        const sourceB = await insertSourceRow(database, { name: 'Race B', nodes: await makeNodes('JP', 1) });
+        const token = randomToken('hgr_');
+        const output = await createTestOutput(database, token, { sourceIds: [sourceA, sourceB] });
+        const racingDb = interceptBatch(database, async () => {
+            const res = await app.fetch(new Request(`http://hangar.test/admin/api/sources/${sourceA}`, {
+                method: 'PUT',
+                headers: { 'Content-Type': 'application/json', Cookie: cookie },
+                body: JSON.stringify({ enabled: false }),
+            }), env);
+            expect(res.status).toBe(200);
+        });
+        const pulled = await handleSubPull(racingDb, token, {});
+        expect(pulled.status).toBe(200);
+        expect(pulled.body).toContain('JP-001');
+        expect(pulled.body).not.toContain('HK-001');
+        const row = await database.prepare('SELECT * FROM outputs WHERE id = ?').bind(output.id).first<Row>();
+        expect(Number(row?.version)).toBe(2);
+    });
+
+    it('rechecks template changes before the render claim and retries with the new policy', async () => {
+        await resetDb();
+        const database = db();
+        const app = createHangarApp();
+        const env = hangarEnv();
+        const cookie = await loginCookie(app);
+        const sourceId = await insertSourceRow(database, { name: 'Template race', nodes: await makeNodes('HK', 1) });
+        const templateId = await defaultTemplateId(database);
+        const token = randomToken('hgr_');
+        const output = await createTestOutput(database, token, { sourceIds: [sourceId], policyTemplateId: templateId });
+        const racingDb = interceptBatch(database, async () => {
+            const template = await database.prepare('SELECT * FROM policy_templates WHERE id = ?').bind(templateId).first<Row>();
+            const res = await app.fetch(new Request(`http://hangar.test/admin/api/templates/${templateId}`, {
+                method: 'PUT',
+                headers: { 'Content-Type': 'application/json', Cookie: cookie },
+                body: JSON.stringify({
+                    name: String(template?.name ?? 'Template'), desc: null,
+                    is_default: Number(template?.is_default ?? 1) === 1,
+                    base_preset: String(template?.base_preset ?? 'balanced'),
+                    group_by_country: Number(template?.group_by_country ?? 1) === 1,
+                    auto_select: Number(template?.auto_select ?? 1) === 1,
+                    custom_rules_json: JSON.stringify([{ name: 'FreshRule', domain_suffix: ['fresh.example'] }]),
+                    version: Number(template?.version ?? 1),
+                }),
+            }), env);
+            expect(res.status).toBe(200);
+        });
+        const pulled = await handleSubPull(racingDb, token, {});
+        expect(pulled.status).toBe(200);
+        expect(pulled.body).toContain('FreshRule');
+        const row = await database.prepare('SELECT * FROM outputs WHERE id = ?').bind(output.id).first<Row>();
+        expect(Number(row?.version)).toBe(2);
+    });
+
+    it('fences final quota consumption when a source is disabled during render', async () => {
+        await resetDb();
+        const database = db();
+        const app = createHangarApp();
+        const env = hangarEnv();
+        const cookie = await loginCookie(app);
+        const sourceA = await insertSourceRow(database, { name: 'Final A', nodes: await makeNodes('HK', 1) });
+        const sourceB = await insertSourceRow(database, { name: 'Final B', nodes: await makeNodes('JP', 1) });
+        const token = randomToken('hgr_');
+        const output = await createTestOutput(database, token, {
+            sourceIds: [sourceA, sourceB], quotaMode: 'pulls', quotaLimit: 5,
+        });
+        const racingDb = interceptFirst(database, 'INSERT INTO output_quota_usage', async () => {
+            const res = await app.fetch(new Request(`http://hangar.test/admin/api/sources/${sourceA}`, {
+                method: 'PUT',
+                headers: { 'Content-Type': 'application/json', Cookie: cookie },
+                body: JSON.stringify({ enabled: false }),
+            }), env);
+            expect(res.status).toBe(200);
+        });
+        const pulled = await handleSubPull(racingDb, token, {});
+        expect(pulled.status).toBe(200);
+        expect(pulled.body).toContain('JP-001');
+        expect(pulled.body).not.toContain('HK-001');
+        const usage = await database.prepare('SELECT COALESCE(SUM(ok_count), 0) AS n FROM output_quota_usage WHERE output_id = ?')
+            .bind(output.id).first<{ n: number }>();
+        expect(Number(usage?.n ?? 0)).toBe(1);
+        const row = await database.prepare('SELECT * FROM outputs WHERE id = ?').bind(output.id).first<Row>();
+        expect(Number(row?.version)).toBe(2);
+    });
+
+    it('uses raw normalized nodes for operator preview instead of re-processing the saved snapshot', async () => {
+        await resetDb();
+        const app = createHangarApp();
+        const env = hangarEnv();
+        const cookie = await loginCookie(app);
+        const headers = { 'Content-Type': 'application/json', Cookie: cookie };
+        const createRes = await app.fetch(new Request('http://hangar.test/admin/api/sources', {
+            method: 'POST', headers,
+            body: JSON.stringify({
+                name: 'Raw preview', kind: 'self',
+                payload: 'ss://YWVzLTEyOC1nY206cHdyZDE=@raw.example.com:443#HK-Test',
+                refreshMinutes: 0,
+                operators: [{ op: 'rename_template', template: 'VIP-{name}' }],
+            }),
+        }), env);
+        expect(createRes.status).toBe(201);
+        const created = await createRes.json() as { source: { id: number } };
+        const sourceId = Number(created.source.id);
+        const sourceRes = await app.fetch(new Request(`http://hangar.test/admin/api/sources/${sourceId}`, { headers: { Cookie: cookie } }), env);
+        const sourceData = await sourceRes.json() as { nodes: Array<{ name: string }> };
+        expect(sourceData.nodes[0]?.name).toBe('VIP-HK-Test');
+
+        const preview = () => app.fetch(new Request(`http://hangar.test/admin/api/sources/${sourceId}/operators/preview`, {
+            method: 'POST', headers,
+            body: JSON.stringify({ operators: [{ op: 'rename_template', template: 'VIP-{name}' }] }),
+        }), env);
+        for (let i = 0; i < 2; i++) {
+            const res = await preview();
+            expect(res.status).toBe(200);
+            const data = await res.json() as { rows: Array<{ raw: string; name: string | null; keep: boolean }>; keptCount: number };
+            expect(data.keptCount).toBe(1);
+            expect(data.rows[0]).toEqual({ raw: 'HK-Test', name: 'VIP-HK-Test', keep: true });
+        }
+    });
+
+    it('rejects actively removing the last valid pin while keeping stale pins', async () => {
+        await resetDb();
+        const database = db();
+        const app = createHangarApp();
+        const env = hangarEnv();
+        const cookie = await loginCookie(app);
+        const headers = { 'Content-Type': 'application/json', Cookie: cookie };
+        const nodes = await makeNodes('HK', 2);
+        const sourceId = await insertSourceRow(database, { name: 'Pins active', nodes });
+        const templateId = await defaultTemplateId(database);
+        const validPin = nodes[0]!.nodeKey;
+        const stalePin = 'missing-pin';
+        const createRes = await app.fetch(new Request('http://hangar.test/admin/api/outputs', {
+            method: 'POST', headers,
+            body: JSON.stringify({
+                name: 'Pins test', format: 'clash', selection: { sources: [sourceId], mode: 'pins', pins: [validPin, stalePin] },
+                policyTemplateId: templateId, quotaMode: 'none', userinfoMode: 'none',
+            }),
+        }), env);
+        expect(createRes.status).toBe(201);
+        const created = await createRes.json() as { output: { id: number; version: number } };
+        const putSelection = (pins: string[]) => app.fetch(new Request(`http://hangar.test/admin/api/outputs/${created.output.id}`, {
+            method: 'PUT', headers,
+            body: JSON.stringify({ version: created.output.version, selection: { sources: [sourceId], mode: 'pins', pins } }),
+        }), env);
+        expect((await putSelection([stalePin])).status).toBe(400);
+
+        await database.prepare('UPDATE sources SET nodes_json = ?, node_count = 1, snapshot_hash = ? WHERE id = ?')
+            .bind(JSON.stringify([nodes[1]]), 'natural-drop', sourceId).run();
+        expect((await putSelection([validPin, stalePin])).status).toBe(200);
+    });
+
+    it('computes mobile flow chips from the actual filtered contribution per source', async () => {
+        await resetDb();
+        const database = db();
+        const app = createHangarApp();
+        const env = hangarEnv();
+        const cookie = await loginCookie(app);
+        const nodes = [...await makeNodes('HK', 2), ...await makeNodes('JP', 1)];
+        const sourceId = await insertSourceRow(database, { name: 'FilterSrc', nodes });
+        const token = randomToken('hgr_');
+        await createTestOutput(database, token, { sourceIds: [sourceId], mode: 'filter', keyword: 'HK' });
+        const page = await app.fetch(new Request('http://hangar.test/admin', { headers: { Cookie: cookie } }), env);
+        const html = await page.text();
+        expect(html).toContain('<span class="flow-chip">FilterSrc 2</span>');
+    });
+
+    it('keeps template preview group plan identical to real rendered Clash groups', async () => {
+        await resetDb();
+        const database = db();
+        const app = createHangarApp();
+        const env = hangarEnv();
+        const cookie = await loginCookie(app);
+        const nodes = [...await makeNodes('HK', 1), ...await makeNodes('JP', 1)];
+        const sourceId = await insertSourceRow(database, { name: 'Preview groups', nodes });
+        for (const preset of ['minimal', 'balanced', 'comprehensive']) {
+            const draft = {
+                base_preset: preset, group_by_country: true, auto_select: true, custom_rules_json: '[]',
+            };
+            const res = await app.fetch(new Request('http://hangar.test/admin/api/templates/preview', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', Cookie: cookie },
+                body: JSON.stringify({ ...draft, sourceIds: [sourceId] }),
+            }), env);
+            expect(res.status).toBe(200);
+            const preview = await res.json() as { groups: Array<{ name: string; members: string[] }> };
+            const actualText = await renderFromNodesAndTemplate(nodes, draft, 'clash');
+            const actual = yaml.load(actualText) as { 'proxy-groups'?: Array<{ name?: unknown; proxies?: unknown }> };
+            const actualNames = (actual['proxy-groups'] ?? []).map(group => String(group.name ?? ''));
+            expect(preview.groups.map(group => group.name)).toEqual(actualNames);
+            if (preset !== 'balanced') expect(preview.groups.length).toBeGreaterThan(2);
+        }
+    });
+
+    it('preserves raw upstream quota bytes on name-only output edits', async () => {
+        await resetDb();
+        const database = db();
+        const app = createHangarApp();
+        const env = hangarEnv();
+        const cookie = await loginCookie(app);
+        const sourceId = await insertSourceRow(database, { name: 'Airport bytes', kind: 'airport', nodes: await makeNodes('HK', 1) });
+        const templateId = await defaultTemplateId(database);
+        const token = randomToken('hgr_');
+        const output = await createTestOutput(database, token, {
+            sourceIds: [sourceId], policyTemplateId: templateId,
+            quotaMode: 'upstream', quotaLimitBytes: 1234567,
+            userinfoMode: 'pinned', userinfoSourceId: sourceId,
+        });
+        const editPage = await app.fetch(new Request(`http://hangar.test/admin/outputs/${Number(output.id)}/edit`, {
+            headers: { Cookie: cookie },
+        }), env);
+        const html = await editPage.text();
+        expect(html).toContain(`const initialQuotaGiB=${JSON.stringify(String(1234567 / 1073741824))}`);
+        const updated = await app.fetch(new Request(`http://hangar.test/admin/api/outputs/${Number(output.id)}`, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json', Cookie: cookie },
+            body: JSON.stringify({
+                version: Number(output.version), name: 'Renamed output', enabled: true,
+                selection: { sources: [sourceId], mode: 'all' }, policyTemplateId: templateId,
+                quotaMode: 'upstream', quotaPeriod: 'monthly',
+                userinfoMode: 'pinned', userinfoSourceId: sourceId,
+            }),
+        }), env);
+        expect(updated.status).toBe(200);
+        const row = await database.prepare('SELECT quota_limit_bytes FROM outputs WHERE id = ?').bind(output.id).first<{ quota_limit_bytes: number }>();
+        expect(Number(row?.quota_limit_bytes)).toBe(1234567);
+    });
+
+    it('deduplicates repeated source ids when loading output nodes', async () => {
+        await resetDb();
+        const database = db();
+        const app = createHangarApp();
+        const env = hangarEnv();
+        const cookie = await loginCookie(app);
+        const sourceId = await insertSourceRow(database, { name: 'Dup source', nodes: await makeNodes('HK', 1) });
+        const templateId = await defaultTemplateId(database);
+        const created = await app.fetch(new Request('http://hangar.test/admin/api/outputs', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Cookie: cookie },
+            body: JSON.stringify({
+                name: 'Duplicate ids', format: 'clash',
+                selection: { sources: [sourceId, sourceId], mode: 'all' },
+                policyTemplateId: templateId, quotaMode: 'none', userinfoMode: 'none',
+            }),
+        }), env);
+        expect(created.status).toBe(201);
+        const data = await created.json() as { output: { id: number } };
+        const preview = await app.fetch(new Request(`http://hangar.test/admin/api/outputs/${data.output.id}/preview`, {
+            method: 'POST', headers: { 'Content-Type': 'application/json', Cookie: cookie }, body: '{}',
+        }), env);
+        expect(preview.status).toBe(200);
+        const previewData = await preview.json() as { nodeCount: number };
+        expect(previewData.nodeCount).toBe(1);
+    });
+
+    it('clears output caches and promotes raw snapshots when accepting a pending source', async () => {
+        await resetDb();
+        const database = db();
+        const app = createHangarApp();
+        const env = hangarEnv();
+        const cookie = await loginCookie(app);
+        const sourceId = await insertSourceRow(database, { name: 'Pending accept', nodes: await makeNodes('HK', 1) });
+        const templateId = await defaultTemplateId(database);
+        const token = randomToken('hgr_');
+        const output = await createTestOutput(database, token, {
+            sourceIds: [sourceId], policyTemplateId: templateId, quotaMode: 'pulls', quotaLimit: 5,
+        });
+        const first = await handleSubPull(database, token, {});
+        expect(first.status).toBe(200);
+        expect(first.body).toContain('HK-001');
+        await database.prepare(
+            "INSERT OR REPLACE INTO output_cache_prev (output_id, cache_key, rendered_cache, cache_bytes, rendered_at) VALUES (?, 'old', 'OLD-HK', 6, 1)"
+        ).bind(output.id).run();
+
+        const pendingNodes = await makeNodes('JP', 1);
+        const pendingJson = JSON.stringify(pendingNodes);
+        await database.prepare(
+            `UPDATE sources SET status = 'pending_review', pending_ops_version = ops_version,
+               pending_raw_nodes_json = ?, pending_nodes_json = ?, pending_snapshot_hash = 'pending-hash',
+               pending_diff_summary = '{}' WHERE id = ?`
+        ).bind(pendingJson, pendingJson, sourceId).run();
+        const accept = await app.fetch(new Request(`http://hangar.test/admin/api/sources/${sourceId}/accept-pending`, {
+            method: 'POST', headers: { 'Content-Type': 'application/json', Cookie: cookie }, body: '{}',
+        }), env);
+        expect(accept.status).toBe(200);
+
+        const sourceRow = await database.prepare('SELECT raw_nodes_json, nodes_json, status FROM sources WHERE id = ?')
+            .bind(sourceId).first<{ raw_nodes_json: string; nodes_json: string; status: string }>();
+        expect(sourceRow?.status).toBe('idle');
+        expect(sourceRow?.raw_nodes_json).toBe(pendingJson);
+        expect(sourceRow?.nodes_json).toBe(pendingJson);
+        const outputRow = await database.prepare('SELECT * FROM outputs WHERE id = ?').bind(output.id).first<Row>();
+        expect(Number(outputRow?.version)).toBe(2);
+        expect(outputRow?.rendered_cache).toBeNull();
+        expect(outputRow?.cache_key).toBeNull();
+        expect(await getPrevCache(database, Number(output.id))).toBeNull();
+
+        const second = await handleSubPull(database, token, {});
+        expect(second.status).toBe(200);
+        expect(second.body).toContain('JP-001');
+        expect(second.body).not.toContain('HK-001');
+    });
+
+    it('invalidates outputs that start referencing a source before its disable batch commits', async () => {
+        await resetDb();
+        const database = db();
+        const app = createHangarApp();
+        const env = hangarEnv();
+        const cookie = await loginCookie(app);
+        const sourceId = await insertSourceRow(database, { name: 'Late ref', nodes: await makeNodes('HK', 1) });
+        const templateId = await defaultTemplateId(database);
+        let lateOutputId = 0;
+        const racingDb = interceptBatch(database, async () => {
+            const created = await app.fetch(new Request('http://hangar.test/admin/api/outputs', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', Cookie: cookie },
+                body: JSON.stringify({
+                    name: 'Late output', format: 'clash',
+                    selection: { sources: [sourceId], mode: 'all' },
+                    policyTemplateId: templateId, quotaMode: 'none', userinfoMode: 'none',
+                }),
+            }), env);
+            expect(created.status).toBe(201);
+            lateOutputId = Number(((await created.json()) as { output: { id: number } }).output.id);
+        });
+        const res = await app.fetch(new Request(`http://hangar.test/admin/api/sources/${sourceId}`, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json', Cookie: cookie },
+            body: JSON.stringify({ enabled: false }),
+        }), { ...env, DB: racingDb });
+        expect(res.status).toBe(200);
+        expect(lateOutputId).toBeGreaterThan(0);
+        const row = await database.prepare('SELECT version, cache_state, rendered_cache, cache_key FROM outputs WHERE id = ?')
+            .bind(lateOutputId).first<Row>();
+        expect(Number(row?.version)).toBe(2);
+        expect(row?.cache_state).toBe('dirty');
+        expect(row?.rendered_cache).toBeNull();
+        expect(row?.cache_key).toBeNull();
+    });
+
+    it('rejects refresh snapshot writes after the source claim lease expires', async () => {
+        await resetDb();
+        const database = db();
+        const sourceId = await insertSourceRow(database, { name: 'Expired lease', nodes: await makeNodes('HK', 1) });
+        const token = randomToken('hgr_');
+        const output = await createTestOutput(database, token, { sourceIds: [sourceId] });
+        const expiredAt = Math.floor(Date.now() / 1000) - 10;
+        await database.prepare('UPDATE sources SET claim_id = ?, claim_until = ? WHERE id = ?')
+            .bind('stale-claim', expiredAt, sourceId).run();
+        const replacement = JSON.stringify(await makeNodes('JP', 1));
+        const wrote = await updateSourceWithClaimAndInvalidateOutputs(
+            database, sourceId, { nodes_json: replacement, node_count: 1 }, 'stale-claim'
+        );
+        expect(wrote).toBe(false);
+        const sourceRow = await database.prepare('SELECT nodes_json FROM sources WHERE id = ?')
+            .bind(sourceId).first<{ nodes_json: string }>();
+        expect(sourceRow?.nodes_json).not.toBe(replacement);
+        const outputRow = await database.prepare('SELECT version FROM outputs WHERE id = ?')
+            .bind(output.id).first<{ version: number }>();
+        expect(Number(outputRow?.version)).toBe(1);
+    });
+
+    it('does not keep an old raw snapshot when accepting a pending snapshot without raw nodes', async () => {
+        await resetDb();
+        const database = db();
+        const app = createHangarApp();
+        const env = hangarEnv();
+        const cookie = await loginCookie(app);
+        const oldNodes = JSON.stringify(await makeNodes('HK', 1));
+        const sourceId = await insertSourceRow(database, { name: 'Legacy pending', nodes: await makeNodes('HK', 1) });
+        await database.prepare("UPDATE sources SET raw_nodes_json = ?, ops_json = '[{\"op\":\"rename_template\",\"template\":\"X-{name}\"}]' WHERE id = ?")
+            .bind(oldNodes, sourceId).run();
+        const pendingNodes = await makeNodes('JP', 1);
+        const pendingJson = JSON.stringify(pendingNodes);
+        await database.prepare(
+            `UPDATE sources SET status = 'pending_review', pending_ops_version = ops_version,
+               pending_raw_nodes_json = NULL, pending_nodes_json = ?, pending_snapshot_hash = 'legacy-pending',
+               pending_diff_summary = '{}' WHERE id = ?`
+        ).bind(pendingJson, sourceId).run();
+        const accept = await app.fetch(new Request(`http://hangar.test/admin/api/sources/${sourceId}/accept-pending`, {
+            method: 'POST', headers: { 'Content-Type': 'application/json', Cookie: cookie }, body: '{}',
+        }), env);
+        expect(accept.status).toBe(200);
+        const row = await database.prepare('SELECT raw_nodes_json, nodes_json FROM sources WHERE id = ?')
+            .bind(sourceId).first<{ raw_nodes_json: string | null; nodes_json: string }>();
+        expect(row?.raw_nodes_json).toBeNull();
+        expect(row?.nodes_json).toBe(pendingJson);
     });
 });
