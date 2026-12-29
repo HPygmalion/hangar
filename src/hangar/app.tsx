@@ -137,7 +137,7 @@ export function createHangarApp(deps: { fetchText?: typeof safeFetchText } = {})
     app.get('/hangar.css', (c) => new Response('', { headers: { 'content-type': 'text/css' } }));
 
     app.get('/login', (c) => c.html(
-        <Shell title="登录" active="">
+        <Shell title="登录" active="" bare>
             <div style="max-width:420px;margin:8vh auto">
                 <div class="card">
                     <div class="row" style="align-items:center"><HangarLogo /><h1 style="margin:0;font-size:22px">Hangar</h1></div>
@@ -149,7 +149,7 @@ export function createHangarApp(deps: { fetchText?: typeof safeFetchText } = {})
                     <p class="sub" style="font-size:12px;margin-top:14px">忘记密码时，在 Cloudflare 里重新设置 ADMIN_PASSWORD。</p>
                 </div>
             </div>
-            <script>{`const go=async()=>{try{const r=await fetch('/admin/api/session',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password:document.getElementById('pw').value})});const j=await r.json().catch(()=>({}));if(!r.ok)throw new Error(j.error||'登录失败');location.href='/admin'}catch(e){document.getElementById('msg').textContent=e.message}};document.getElementById('loginBtn').onclick=go;document.getElementById('pw').addEventListener('keydown',e=>{if(e.key==='Enter')go()})`}</script>
+            <script dangerouslySetInnerHTML={{ __html: `const go=async()=>{try{const r=await fetch('/admin/api/session',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password:document.getElementById('pw').value})});const j=await r.json().catch(()=>({}));if(!r.ok)throw new Error(j.error||'登录失败');location.href='/admin'}catch(e){document.getElementById('msg').textContent=e.message}};document.getElementById('loginBtn').onclick=go;document.getElementById('pw').addEventListener('keydown',e=>{if(e.key==='Enter')go()})`}} />
         </Shell>
     ));
 
@@ -785,10 +785,10 @@ function renderSourcesPage(sources: Row[], budget: number) {
                     {sources.length === 0 && <tr><td colspan={6} class="sub">还没有订阅源，先在上方添加。</td></tr>}
                 </tbody>
             </table>
-            <script>{CLIENT_SCRIPT + `
+            <script dangerouslySetInnerHTML={{ __html: CLIENT_SCRIPT + `
 document.getElementById('addSourceBtn').onclick=async()=>{const m=document.getElementById('srcMsg');try{const j=await api('/admin/api/sources',{method:'POST',body:JSON.stringify({name:document.getElementById('srcName').value,kind:document.getElementById('srcKind').value,payload:document.getElementById('srcPayload').value,refreshMinutes:Number(document.getElementById('srcRefresh').value||0)})});m.innerHTML='<span class=ok>已保存，刷新结果：'+esc(j.refresh.status)+(j.refresh.nodeCount!==undefined?'，'+j.refresh.nodeCount+' 个节点':'')+(j.refresh.error?'，'+esc(j.refresh.error):'')+'</span>'+(j.overBudget?' <span class=warn>今日预计 '+j.dailyBudget+' 次，已超 24 次预算，将顺延。</span>':'');setTimeout(()=>location.reload(),900)}catch(e){m.innerHTML='<span class=err>'+esc(e.message)+'</span>'}};
 document.querySelectorAll('.refresh-btn').forEach(b=>b.onclick=async()=>{b.disabled=true;try{const j=await api('/admin/api/sources/'+b.dataset.id+'/refresh',{method:'POST',body:'{}'});location.reload()}catch(e){alert(e.message);b.disabled=false}});
-`}</script>
+`}} />
         </Shell>
     );
 }
@@ -853,7 +853,7 @@ function renderSourceDetailPage(source: Row) {
                     {nodes.length === 0 && <tr><td colspan={3} class="sub">暂无节点，先刷新一次。</td></tr>}
                 </tbody></table>
             </div>
-            <script>{CLIENT_SCRIPT + `
+            <script dangerouslySetInnerHTML={{ __html: CLIENT_SCRIPT + `
 const id=${Number(source.id)};
 async function saveConn(){const m=document.getElementById('connMsg');try{await api('/admin/api/sources/'+id,{method:'PUT',body:JSON.stringify({name:document.getElementById('editName').value,refreshMinutes:Number(document.getElementById('editRefresh').value||0),enabled:document.getElementById('editEnabled').value==='1'})});m.innerHTML='<span class=ok>已保存</span>'}catch(e){m.innerHTML='<span class=err>'+esc(e.message)+'</span>'}}
 document.getElementById('saveConnBtn').onclick=saveConn;
@@ -863,7 +863,7 @@ document.querySelectorAll('.preset-op').forEach(b=>b.onclick=()=>{const ta=docum
 document.getElementById('saveOpsBtn').onclick=async()=>{const m=document.getElementById('opsMsg');try{const ops=JSON.parse(document.getElementById('opsJson').value||'[]');const j=await api('/admin/api/sources/'+id+'/operators',{method:'PUT',body:JSON.stringify({operators:ops})});m.innerHTML='<span class=ok>规则已保存（版本 '+j.opsVersion+'），重算：'+esc(j.refreshStatus)+'</span>';setTimeout(()=>location.reload(),700)}catch(e){m.innerHTML='<span class=err>'+esc(e.message)+'</span>'}};
 const acceptBtn=document.getElementById('acceptBtn');if(acceptBtn)acceptBtn.onclick=async()=>{try{await api('/admin/api/sources/'+id+'/accept-pending',{method:'POST',body:'{}'});location.reload()}catch(e){alert(e.message)}};
 const discardBtn=document.getElementById('discardBtn');if(discardBtn)discardBtn.onclick=async()=>{try{await api('/admin/api/sources/'+id+'/discard-pending',{method:'POST',body:'{}'});location.reload()}catch(e){alert(e.message)}};
-`}</script>
+`}} />
         </Shell>
     );
 }
@@ -904,14 +904,14 @@ function renderTemplatesPage(templates: Row[]) {
                     <div id="tplPreview"><p class="sub">点击“预览分组”后，这里显示客户端里会看到的分组。</p></div>
                 </div>
             </div>
-            <script>{CLIENT_SCRIPT + `
+            <script dangerouslySetInnerHTML={{ __html: CLIENT_SCRIPT + `
 const templates=${JSON.stringify(templates)};
 document.querySelectorAll('.tpl-pick').forEach(b=>b.onclick=()=>{const t=templates.find(x=>String(x.id)===b.dataset.id);if(!t)return;document.getElementById('tplId').value=t.id;document.getElementById('tplVersion').value=t.version;document.getElementById('tplName').value=t.name;document.getElementById('tplPreset').value=t.base_preset;document.getElementById('tplCountry').checked=Number(t.group_by_country)===1;document.getElementById('tplAuto').checked=Number(t.auto_select)===1;document.getElementById('tplDefault').checked=Number(t.is_default)===1;document.getElementById('tplRules').value=t.custom_rules_json||'[]'});
 document.querySelectorAll('.tpl-del').forEach(b=>b.onclick=async()=>{if(!confirm('确定删除这个模板？'))return;try{await api('/admin/api/templates/'+b.dataset.id,{method:'DELETE'});location.reload()}catch(e){alert(e.message)}});
 function tplBody(){return {name:document.getElementById('tplName').value.trim(),base_preset:document.getElementById('tplPreset').value,group_by_country:document.getElementById('tplCountry').checked,auto_select:document.getElementById('tplAuto').checked,is_default:document.getElementById('tplDefault').checked,custom_rules_json:document.getElementById('tplRules').value.trim()||'[]'}}
 document.getElementById('tplSave').onclick=async()=>{const m=document.getElementById('tplMsg');try{const id=document.getElementById('tplId').value;if(id){await api('/admin/api/templates/'+id,{method:'PUT',body:JSON.stringify({...tplBody(),version:Number(document.getElementById('tplVersion').value||1)})})}else{await api('/admin/api/templates',{method:'POST',body:JSON.stringify(tplBody())})}location.reload()}catch(e){m.innerHTML='<span class=err>'+esc(e.message)+'</span>'}};
 document.getElementById('tplPreviewBtn').onclick=async()=>{const box=document.getElementById('tplPreview');try{const j=await api('/admin/api/templates/preview',{method:'POST',body:JSON.stringify({...tplBody(),templateId:document.getElementById('tplId').value?Number(document.getElementById('tplId').value):undefined})});box.innerHTML='<p class=sub>共 '+j.groups.length+' 个分组，用 '+j.nodeCount+' 个节点预览</p>'+j.groups.map(g=>'<p><strong>'+esc(g.name)+'</strong> <span class=sub>'+g.members.length+' 个</span></p>').join('')}catch(e){box.innerHTML='<span class=err>'+esc(e.message)+'</span>'}};
-`}</script>
+`}} />
         </Shell>
     );
 }
@@ -948,7 +948,7 @@ function renderOutputsPage(outputs: Row[]) {
             </table>
             <p class="sub" style="margin-top:12px">订阅链接只在创建或重新生成时显示一次。丢失后请重新生成，旧链接会立即失效（7 天内访问旧链返回 410）。</p>
             <div class="card" id="previewBox" style="display:none"><h3 style="margin-top:0">配置预览</h3><pre class="code" id="previewText"></pre></div>
-            <script>{CLIENT_SCRIPT + `
+            <script dangerouslySetInnerHTML={{ __html: CLIENT_SCRIPT + `
 document.querySelectorAll('.out-act').forEach(b=>b.onclick=async()=>{const id=b.dataset.id;const box=document.querySelector('.out-result[data-id="'+id+'"]');const show=html=>{box.innerHTML=html};
 try{
 if(b.dataset.act==='preview'){const j=await api('/admin/api/outputs/'+id+'/preview',{method:'POST',body:'{}'});document.getElementById('previewBox').style.display='block';document.getElementById('previewText').textContent=j.text;window.scrollTo(0,document.body.scrollHeight)}
@@ -957,7 +957,7 @@ else if(b.dataset.act==='regenerate-token'){if(!confirm('重新生成后旧链�
 else if(b.dataset.act==='toggle'){const cur=await api('/admin/api/outputs/'+id);await api('/admin/api/outputs/'+id,{method:'PUT',body:JSON.stringify({version:Number(cur.output.version),enabled:b.dataset.enabled!=='1'})});location.reload()}
 else if(b.dataset.act==='delete'){if(!confirm('确定删除这个出口？'))return;await api('/admin/api/outputs/'+id,{method:'DELETE'});location.reload()}
 }catch(e){show('<p class=err>'+esc(e.message)+'</p>')}});
-`}</script>
+`}} />
         </Shell>
     );
 }
@@ -1012,7 +1012,7 @@ function renderNewOutputPage(sources: Row[], templates: Row[]) {
                 <p class="mono" id="newUrl" style="background:#F6F7F8;border:1px solid #D5DADD;border-radius:8px;padding:12px;user-select:all"></p>
                 <p><button class="btn" id="copyUrlBtn" type="button">复制链接</button> <a class="btn ghost" href="/admin/outputs">我已保存，返回列表</a></p>
             </div>
-            <script>{CLIENT_SCRIPT + `
+            <script dangerouslySetInnerHTML={{ __html: CLIENT_SCRIPT + `
 function gotoStep(n){document.querySelectorAll('.step').forEach(s=>s.classList.toggle('on',s.dataset.step===String(n)));document.querySelectorAll('[data-dot]').forEach(d=>d.classList.toggle('on',Number(d.dataset.dot)<=n))}
 document.querySelectorAll('[data-back]').forEach(b=>b.onclick=()=>gotoStep(Number(b.dataset.back)));
 async function loadNodes(){const ids=[...document.querySelectorAll('.src-check:checked')].map(x=>Number(x.value));const j=await api('/admin/api/nodes');const pool=j.nodes.filter(n=>ids.includes(n.sourceId));const box=document.getElementById('nodePool');if(!pool.length){box.innerHTML='<span class=sub>暂无可选节点</span>';return}box.innerHTML=pool.map((n,i)=>'<label style="color:var(--ink);display:block"><input type=checkbox class=pin-check value="'+esc(n.nodeKey)+'" style="width:auto" /> <span class=badge>'+esc(n.country)+'</span> '+esc(n.name)+' <span class=sub>'+esc(n.proto)+' · '+esc(n.sourceName)+'</span></label>').join('')}
@@ -1030,7 +1030,7 @@ const j=await api('/admin/api/outputs',{method:'POST',body:JSON.stringify(body)}
 document.getElementById('newUrl').textContent=new URL(j.url,location.origin).href;gotoStep(4);
 }catch(e){m.innerHTML='<span class=err>'+esc(e.message)+'</span>'}};
 document.getElementById('copyUrlBtn').onclick=async()=>{try{await navigator.clipboard.writeText(document.getElementById('newUrl').textContent);document.getElementById('copyUrlBtn').textContent='已复制'}catch{document.getElementById('copyUrlBtn').textContent='请手动复制'}};
-`}</script>
+`}} />
         </Shell>
     );
 }

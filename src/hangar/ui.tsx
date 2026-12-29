@@ -38,10 +38,24 @@ export function HangarLogo() {
     );
 }
 
-export function Shell(props: { title: string; active: string; children: Child }) {
+export function Shell(props: { title: string; active: string; bare?: boolean; children: Child }) {
     const item = (href: string, key: string, label: string) => (
         <a class={props.active === key ? 'on' : ''} href={href}>{label}</a>
     );
+    if (props.bare) {
+        return (
+            <html lang="zh-CN">
+                <head>
+                    <meta charset="utf-8" />
+                    <meta name="viewport" content="width=device-width, initial-scale=1" />
+                    <title>{props.title} · Hangar</title>
+                    <link rel="icon" href="/favicon.svg" />
+                    <style dangerouslySetInnerHTML={{ __html: CSS }} />
+                </head>
+                <body>{props.children}</body>
+            </html>
+        );
+    }
     return (
         <html lang="zh-CN">
             <head>
@@ -49,7 +63,7 @@ export function Shell(props: { title: string; active: string; children: Child })
                 <meta name="viewport" content="width=device-width, initial-scale=1" />
                 <title>{props.title} · Hangar</title>
                 <link rel="icon" href="/favicon.svg" />
-                <style>{CSS}</style>
+                <style dangerouslySetInnerHTML={{ __html: CSS }} />
             </head>
             <body>
                 <div class="shell">
@@ -68,7 +82,7 @@ export function Shell(props: { title: string; active: string; children: Child })
                     </aside>
                     <main class="main">{props.children}</main>
                 </div>
-                <script>{`document.getElementById('logoutBtn')?.addEventListener('click',async()=>{await fetch('/admin/api/session',{method:'DELETE'});location.href='/login'})`}</script>
+                <script dangerouslySetInnerHTML={{ __html: `document.getElementById('logoutBtn')?.addEventListener('click',async()=>{await fetch('/admin/api/session',{method:'DELETE'});location.href='/login'})`}} />
             </body>
         </html>
     );

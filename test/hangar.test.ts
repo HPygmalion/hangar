@@ -165,6 +165,39 @@ describe('Hangar app + D1 gateway', () => {
         expect(res.status).toBe(401);
     });
 
+    it('all inline page scripts compile without HTML entity escaping', async () => {
+        await resetDb();
+        const app = createHangarApp();
+        const env = hangarEnv();
+        const cookie = await loginCookie(app);
+        const assertScriptsCompile = (html: string, label: string, minScripts = 1) => {
+            const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(m => m[1] ?? '');
+            expect(scripts.length, label).toBeGreaterThanOrEqual(minScripts);
+            for (const script of scripts) {
+                expect(() => new Function(script), label).not.toThrow();
+            }
+        };
+        const loginRes = await app.fetch(new Request('http://hangar.test/login'), env);
+        const loginHtml = await loginRes.text();
+        expect(loginHtml).not.toContain('logoutBtn');
+        assertScriptsCompile(loginHtml, '/login');
+        for (const path of ['/', '/admin', '/admin/sources', '/admin/templates', '/admin/outputs', '/admin/outputs/new', '/admin/pulls']) {
+            const headers = path.startsWith('/admin') ? { Cookie: cookie } : {};
+            const res = await app.fetch(new Request(`http://hangar.test${path}`, { headers }), env);
+            expect(res.status, path).toBe(200);
+            assertScriptsCompile(await res.text(), path, path === '/' ? 0 : 1);
+        }
+        const addRes = await app.fetch(new Request('http://hangar.test/admin/api/sources', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Cookie: cookie },
+            body: JSON.stringify({ name: 'Script-Check', kind: 'self', payload: SELF_TEXT, refreshMinutes: 0 }),
+        }), env);
+        const added = await addRes.json() as { source: { id: number } };
+        const detail = await app.fetch(new Request(`http://hangar.test/admin/sources/${added.source.id}`, { headers: { Cookie: cookie } }), env);
+        expect(detail.status).toBe(200);
+        assertScriptsCompile(await detail.text(), '/admin/sources/:id');
+    });
+
     it('login, add self source, create output, pull formats, quota and rotation work end to end', async () => {
         await resetDb();
         const app = createHangarApp();
