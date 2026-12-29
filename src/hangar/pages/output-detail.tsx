@@ -42,7 +42,7 @@ export function renderOutputDetailPage(data: OutputDetailData) {
                     <p class="lead">{formatLabel} · v{Number(output.version)} · 尾号 …{String(output.token_hint ?? '')}</p>
                 </div>
                 <div class="page-actions">
-                    <a class="btn" href={`/admin/outputs/${id}/edit`}>复制配置</a>
+                    <a class="btn" href={`/admin/outputs/new?clone=${id}`}>复制配置</a>
                     <a class="btn primary" href={`/admin/outputs/${id}/edit`}>编辑配置</a>
                 </div>
             </div>

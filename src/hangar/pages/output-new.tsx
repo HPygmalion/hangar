@@ -8,10 +8,24 @@ import { deriveSourceState } from '../delivery.js';
 import { getRuleCatalog } from '../../config/rules.js';
 import type { Row } from '../store.js';
 
+export interface CloneConfig {
+    name: string;
+    format: string;
+    selection: import('../delivery.js').OutputSelection;
+    policyTemplateId: number | null;
+    quotaMode: string;
+    quotaPeriod: string;
+    quotaLimit: number | null;
+    quotaLimitBytes: number | null;
+    userinfoMode: string;
+    userinfoSourceId: number | null;
+}
+
 export interface OutputNewData {
     sources: Row[];
     templates: Row[];
     defaults: { default_format: string; default_template_id: number | null; default_refresh_minutes: number };
+    clone: CloneConfig | null;
 }
 
 const FORMAT_CARDS = [
@@ -22,7 +36,7 @@ const FORMAT_CARDS = [
 ];
 
 export function renderNewOutputPage(data: OutputNewData) {
-    const { sources, templates, defaults } = data;
+    const { sources, templates, defaults, clone } = data;
     const catalog = getRuleCatalog();
     const tplLite = templates.map(t => {
         let customCount = 0;
@@ -192,7 +206,7 @@ export function renderNewOutputPage(data: OutputNewData) {
             </div>
 
             <script src="/hangar-qrcode.js"></script>
-            <script type="application/json" id="wizData" dangerouslySetInnerHTML={{ __html: JSON.stringify({ sources: srcLite, templates: tplLite, catalog, defaults }).replace(/</g, '\\u003c') }} />
+            <script type="application/json" id="wizData" dangerouslySetInnerHTML={{ __html: JSON.stringify({ sources: srcLite, templates: tplLite, catalog, defaults, clone }).replace(/</g, '\\u003c') }} />
             <script dangerouslySetInnerHTML={{ __html: CLIENT_SCRIPT + SOURCE_DRAWER_SCRIPT + WIZARD_SCRIPT }} />
         </Shell>
     );
@@ -409,14 +423,14 @@ $('addSourceInWiz').onclick=()=>openAddSourceDrawer({
   }
 });
 // node selection mode
-document.querySelectorAll('#selModeSeg button').forEach(b=>b.onclick=()=>{
-  document.querySelectorAll('#selModeSeg button').forEach(x=>x.classList.toggle('on',x===b));
-  selMode=b.dataset.mode;
+function setSelMode(mode){
+  selMode=mode;
+  document.querySelectorAll('#selModeSeg button').forEach(x=>x.classList.toggle('on',x.dataset.mode===mode));
   $('filterBox').hidden=selMode!=='filter';
   $('pinsBox').hidden=selMode!=='pins';
   $('allModeHint').style.display=selMode==='all'?'':'none';
-  setDirty(true);updateSummary();scheduleDryRun();
-});
+}
+document.querySelectorAll('#selModeSeg button').forEach(b=>b.onclick=()=>{setSelMode(b.dataset.mode);setDirty(true);updateSummary();scheduleDryRun()});
 $('kwInclude').addEventListener('input',()=>{setDirty(true);updateSummary();scheduleDryRun()});
 $('kwExclude').addEventListener('input',()=>{setDirty(true);updateSummary();scheduleDryRun()});
 const pinSearchEl=$('pinSearch');if(pinSearchEl)pinSearchEl.addEventListener('input',renderPinPool);
@@ -495,7 +509,29 @@ $('nodeDetailBtn').onclick=()=>{
   let tplId=defaults.default_template_id||0;
   if(!tplId){const def=templatesState.find(t=>t.is_default);tplId=def?def.id:(templatesState[0]?templatesState[0].id:0)}
   if(tplId)$('outTemplate').value=String(tplId);
+  const clone=W.clone||null;
+  if(clone){
+    $('outName').value=clone.name||'';
+    if(clone.format&&FORMAT_NAMES[clone.format]){
+      format=clone.format;
+      document.querySelectorAll('[data-format]').forEach(x=>{const on=x.dataset.format===format;x.classList.toggle('on',on);x.setAttribute('aria-pressed',String(on))});
+    }
+    if(clone.policyTemplateId)$('outTemplate').value=String(clone.policyTemplateId);
+    const sel=clone.selection||{};
+    const srcIds=new Set((sel.sources||[]).map(Number));
+    document.querySelectorAll('.src-check').forEach(cb=>{cb.checked=srcIds.has(Number(cb.value))});
+    setSelMode(sel.mode||'all');
+    if(sel.keyword!==undefined)$('kwInclude').value=sel.keyword||'';
+    if(sel.excludeKeyword!==undefined)$('kwExclude').value=sel.excludeKeyword||'';
+    if(Array.isArray(sel.pins))sel.pins.forEach(p=>pinsChecked.add(p));
+    quotaModeVal=clone.quotaMode||'none';uiMode=clone.userinfoMode||'none';
+    if(clone.quotaLimit!==null&&clone.quotaLimit!==undefined)$('quotaLimit').value=String(clone.quotaLimit);
+    if(clone.quotaPeriod)$('quotaPeriod').value=clone.quotaPeriod;
+    if(clone.quotaLimitBytes)$('quotaGiB').value=String(clone.quotaLimitBytes/1073741824);
+  }
   if(format==='v2ray'){$('templateBox').hidden=true;$('v2rayNotice').hidden=false}
-  syncSrcCardsWiz();syncQuotaUI();showStep(1);loadPool();setDirty(false);
+  syncSrcCardsWiz();syncQuotaUI();
+  if(clone&&clone.userinfoSourceId){const us=$('userinfoSource');if([...us.options].some(o=>o.value===String(clone.userinfoSourceId)))us.value=String(clone.userinfoSourceId);updateSummary()}
+  showStep(1);loadPool();setDirty(!!clone);
 })();
 `;

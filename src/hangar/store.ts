@@ -666,11 +666,12 @@ export async function recordPull(db: D1DatabaseLike, input: {
         .run();
 }
 
-export async function listPulls(db: D1DatabaseLike, outputId?: number, limit = 100, status?: string): Promise<Row[]> {
+export async function listPulls(db: D1DatabaseLike, outputId?: number, limit = 100, status?: string, sinceTs = 0): Promise<Row[]> {
     const conditions: string[] = [];
     const params: unknown[] = [];
     if (outputId) { conditions.push('output_id = ?'); params.push(outputId); }
     if (status && status !== 'all') { conditions.push('status = ?'); params.push(status); }
+    if (sinceTs > 0) { conditions.push('ts >= ?'); params.push(sinceTs); }
     const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
     return all(db, `SELECT * FROM pulls ${where} ORDER BY ts DESC, id DESC LIMIT ?`, ...params, limit);
 }

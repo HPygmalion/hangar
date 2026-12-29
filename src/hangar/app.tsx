@@ -418,7 +418,27 @@ export function createHangarApp(deps: { fetchText?: typeof safeFetchText } = {})
         const sources = await listSources(db);
         const templates = await listTemplates(db);
         const defaults = await readSettings(db);
-        return c.html(renderNewOutputPage({ sources, templates, defaults }));
+        let clone: import('./pages/output-new.js').CloneConfig | null = null;
+        const cloneId = Number(c.req.query('clone') ?? 0);
+        if (cloneId > 0) {
+            const original = await getOutputById(db, cloneId);
+            if (original) {
+                const recovered = await recoverOutputPinMeta(db, original);
+                clone = {
+                    name: `${String(original.name)} 副本`,
+                    format: String(original.format),
+                    selection: recovered,
+                    policyTemplateId: original.policy_template_id ? Number(original.policy_template_id) : null,
+                    quotaMode: String(original.quota_mode ?? 'none'),
+                    quotaPeriod: String(original.quota_period ?? 'monthly'),
+                    quotaLimit: original.quota_limit ? Number(original.quota_limit) : null,
+                    quotaLimitBytes: original.quota_limit_bytes ? Number(original.quota_limit_bytes) : null,
+                    userinfoMode: String(original.userinfo_mode ?? 'none'),
+                    userinfoSourceId: original.userinfo_source_id ? Number(original.userinfo_source_id) : null,
+                };
+            }
+        }
+        return c.html(renderNewOutputPage({ sources, templates, defaults, clone }));
     });
 
     app.get('/admin/outputs/:id', async (c) => {
@@ -501,9 +521,11 @@ export function createHangarApp(deps: { fetchText?: typeof safeFetchText } = {})
         const db = (c.env as HangarEnv).DB!;
         const filter = c.req.query('status') ?? 'all';
         const outputFilter = c.req.query('output') ?? 'all';
-        const pulls = await listPulls(db, outputFilter !== 'all' ? Number(outputFilter) : undefined, 200, filter !== 'all' ? filter : undefined);
+        const hours = [0, 1, 24, 168, 720].includes(Number(c.req.query('hours') ?? 0)) ? Number(c.req.query('hours') ?? 0) : 0;
+        const sinceTs = hours > 0 ? nowSeconds() - hours * 3600 : 0;
+        const pulls = await listPulls(db, outputFilter !== 'all' ? Number(outputFilter) : undefined, 200, filter !== 'all' ? filter : undefined, sinceTs);
         const outputs = (await listOutputs(db)).map(o => ({ id: Number(o.id), name: String(o.name) }));
-        return c.html(renderPullsPage({ pulls, filter, outputs, outputFilter }));
+        return c.html(renderPullsPage({ pulls, filter, outputs, outputFilter, hours }));
     });
 
     app.get('/admin/settings', async (c) => {
@@ -1360,7 +1382,8 @@ export function createHangarApp(deps: { fetchText?: typeof safeFetchText } = {})
     app.get('/admin/api/pulls', async (c) => {
         const db = (c.env as HangarEnv).DB!;
         const status = c.req.query('status');
-        const pulls = await listPulls(db, undefined, 200, status && status !== 'all' ? status : undefined);
+        const hours = Math.max(0, Number(c.req.query('hours') ?? 0) || 0);
+        const pulls = await listPulls(db, undefined, 200, status && status !== 'all' ? status : undefined, hours > 0 ? nowSeconds() - hours * 3600 : 0);
         return c.json({ pulls });
     });
 

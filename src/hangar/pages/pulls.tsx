@@ -10,7 +10,16 @@ export interface PullsData {
     filter: string;
     outputs: Array<{ id: number; name: string }>;
     outputFilter: string;
+    hours: number;
 }
+
+const TIME_OPTIONS = [
+    { v: 0, label: '全部时间' },
+    { v: 1, label: '最近 1 小时' },
+    { v: 24, label: '最近 24 小时' },
+    { v: 168, label: '最近 7 天' },
+    { v: 720, label: '最近 30 天' },
+];
 
 const TABS = [
     { key: 'all', label: '全部' },
@@ -20,11 +29,11 @@ const TABS = [
 ];
 
 export function renderPullsPage(data: PullsData) {
-    const { pulls, filter, outputs, outputFilter } = data;
+    const { pulls, filter, outputs, outputFilter, hours } = data;
     const nameOf = (id: unknown) => outputs.find(o => o.id === Number(id))?.name;
     const statusTag = (s: string) =>
         s === 'ok' ? <span class="tag good">成功</span> : s === 'blocked' ? <span class="tag warning">被拦截</span> : <span class="tag bad">出错</span>;
-    const hrefFor = (status: string, out: string) => `/admin/pulls?status=${status}${out && out !== 'all' ? `&output=${out}` : ''}`;
+    const hrefFor = (status: string, out: string) => `/admin/pulls?status=${status}${out && out !== 'all' ? `&output=${out}` : ''}${hours ? `&hours=${hours}` : ''}`;
 
     return (
         <Shell title="拉取记录" active="pulls">
@@ -40,6 +49,9 @@ export function renderPullsPage(data: PullsData) {
                     {TABS.map(t => <a class={filter === t.key ? 'btn small black' : 'btn small'} href={hrefFor(t.key, outputFilter)} role="tab">{t.label}</a>)}
                 </div>
                 <span class="spacer"></span>
+                <select id="pullTimeFilter" aria-label="按时间筛选" style="width:auto;max-width:170px">
+                    {TIME_OPTIONS.map(o => <option value={String(o.v)} selected={hours === o.v}>{o.label}</option>)}
+                </select>
                 <select id="pullOutputFilter" aria-label="按出口筛选" style="width:auto;max-width:240px">
                     <option value="all" selected={outputFilter === 'all'}>全部出口</option>
                     {outputs.map(o => <option value={String(o.id)} selected={String(o.id) === outputFilter}>{o.name}</option>)}
@@ -74,12 +86,17 @@ export function renderPullsPage(data: PullsData) {
             </table></div></div>
 
             <script dangerouslySetInnerHTML={{ __html: CLIENT_SCRIPT + `
+function reloadPulls(){
+  const q=new URLSearchParams(location.search);
+  const status=q.get('status')||'all';
+  const out=document.getElementById('pullOutputFilter').value;
+  const hrs=document.getElementById('pullTimeFilter').value;
+  location.href='/admin/pulls?status='+encodeURIComponent(status)+(out&&out!=='all'?'&output='+encodeURIComponent(out):'')+(hrs&&hrs!=='0'?'&hours='+encodeURIComponent(hrs):'');
+}
 const outSel=document.getElementById('pullOutputFilter');
-if(outSel)outSel.onchange=()=>{
-  const status=new URLSearchParams(location.search).get('status')||'all';
-  const v=outSel.value;
-  location.href='/admin/pulls?status='+encodeURIComponent(status)+(v&&v!=='all'?'&output='+encodeURIComponent(v):'');
-};
+if(outSel)outSel.onchange=reloadPulls;
+const timeSel=document.getElementById('pullTimeFilter');
+if(timeSel)timeSel.onchange=reloadPulls;
 const uaSearch=document.getElementById('pullUaSearch');
 if(uaSearch)uaSearch.addEventListener('input',()=>{
   const q=uaSearch.value.toLowerCase();

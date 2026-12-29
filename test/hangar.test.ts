@@ -3180,3 +3180,42 @@ describe('Hangar UI rebuild contracts', () => {
         expect(row?.internal_reason).toContain('soft_limit_fail_open:refresh_failed');
     });
 });
+
+describe('Hangar clone config and pull time filter', () => {
+    it('prefills the creation wizard from a cloned output without reusing its token', async () => {
+        await resetDb();
+        const database = db();
+        const app = createHangarApp();
+        const env = hangarEnv();
+        const cookie = await loginCookie(app);
+        const sourceId = await insertSourceRow(database, { name: 'Clone source', nodes: await makeNodes('HK', 1) });
+        const token = randomToken('hgr_');
+        const original = await createOutput(database, await sha256Hex(token), token.slice(-4), {
+            name: 'Original output', format: 'singbox', selection: { sources: [sourceId], mode: 'all' },
+            policyTemplateId: await defaultTemplateId(database), quotaMode: 'pulls', quotaPeriod: 'total',
+            quotaLimit: 9, quotaLimitBytes: null, userinfoMode: 'none', userinfoSourceId: null,
+        });
+        const res = await app.fetch(new Request(`http://hangar.test/admin/outputs/new?clone=${original.id}`, { headers: { Cookie: cookie } }), env);
+        expect(res.status).toBe(200);
+        const html = await res.text();
+        expect(html).toContain('Original output 副本');
+        expect(html).toContain('&quot;format&quot;:&quot;singbox&quot;'.replaceAll('&quot;', '"'));
+        expect(html).not.toContain(token);
+    });
+
+    it('listPulls honors the since timestamp bound', async () => {
+        await resetDb();
+        const database = db();
+        const { listPulls } = await import('../src/hangar/store.js');
+        const now = Math.floor(Date.now() / 1000);
+        for (const ts of [now, now - 8 * 86400]) {
+            await database.prepare('INSERT INTO pulls (output_id, ts, status) VALUES (?, ?, ?)').bind(1, ts, 'ok').run();
+        }
+        const hour = await listPulls(database, undefined, 100, undefined, now - 3600);
+        expect(hour).toHaveLength(1);
+        const week = await listPulls(database, undefined, 100, undefined, now - 7 * 86400);
+        expect(week).toHaveLength(1);
+        const all = await listPulls(database, undefined, 100, undefined, 0);
+        expect(all).toHaveLength(2);
+    });
+});
