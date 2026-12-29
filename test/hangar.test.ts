@@ -318,6 +318,20 @@ describe('Hangar app + D1 gateway', () => {
         const editHtml = await editPage.text();
         expect(editHtml).toContain('编辑出口');
         assertScriptsCompile(editHtml, '/admin/outputs/:id/edit');
+        const overviewPage = await app.fetch(new Request('http://hangar.test/admin', { headers: { Cookie: cookie } }), env);
+        const overviewHtml = await overviewPage.text();
+        expect(overviewHtml).toContain('flow-desktop');
+        expect(overviewHtml).toContain('flow-path');
+        expect(overviewHtml).toContain('flow-mobile');
+        const outputsPage = await app.fetch(new Request('http://hangar.test/admin/outputs', { headers: { Cookie: cookie } }), env);
+        const outputsHtml = await outputsPage.text();
+        expect(outputsHtml).toContain('out-item');
+        expect(outputsHtml).toContain('out-toggle');
+        expect(outputsHtml).toContain('data-version="1"');
+        const templatesPage = await app.fetch(new Request('http://hangar.test/admin/templates', { headers: { Cookie: cookie } }), env);
+        expect(await templatesPage.text()).toContain('tpl-card');
+        const loginPageHtml = await (await app.fetch(new Request('http://hangar.test/login'), env)).text();
+        expect(loginPageHtml).toContain('auth-split');
     });
 
     it('login, add self source, create output, pull formats, quota and rotation work end to end', async () => {
