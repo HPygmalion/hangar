@@ -146,7 +146,7 @@ export async function createTemplate(db: D1DatabaseLike, input: PolicyTemplateIn
         insert,
         db.prepare(
             `UPDATE policy_templates SET is_default = 0, version = version + 1, updated_at = ?
-             WHERE id != last_insert_rowid()
+             WHERE id != last_insert_rowid() AND is_default = 1
                AND EXISTS (SELECT 1 FROM policy_templates WHERE id = last_insert_rowid() AND is_default = 1)`
         ).bind(now),
     ]);
@@ -174,7 +174,7 @@ export async function updateTemplate(db: D1DatabaseLike, id: number, input: Poli
         update,
         db.prepare(
             `UPDATE policy_templates SET is_default = 0, version = version + 1, updated_at = ?
-             WHERE id != ?
+             WHERE id != ? AND is_default = 1
                AND EXISTS (SELECT 1 FROM policy_templates WHERE id = ? AND version = ? AND is_default = 1)`
         ).bind(now, id, id, expectedVersion + 1),
     ]);

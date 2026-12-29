@@ -1025,6 +1025,7 @@ describe('Hangar third review regressions', () => {
         const initial = await database.prepare('SELECT * FROM policy_templates ORDER BY id ASC').all<Row>();
         const firstDefault = initial.results.find(row => Number(row.is_default) === 1)!;
         const other = initial.results.find(row => Number(row.is_default) !== 1)!;
+        const bystander = await createTemplate(database, { name: 'Bystander', is_default: false });
         const switched = await updateTemplate(database, Number(other.id), {
             name: String(other.name), is_default: true, base_preset: String(other.base_preset),
             group_by_country: Number(other.group_by_country) === 1, auto_select: Number(other.auto_select) === 1,
@@ -1034,6 +1035,8 @@ describe('Hangar third review regressions', () => {
         const demoted = await database.prepare('SELECT * FROM policy_templates WHERE id = ?').bind(firstDefault.id).first<Row>();
         expect(Number(demoted?.is_default)).toBe(0);
         expect(Number(demoted?.version)).toBe(Number(firstDefault.version) + 1);
+        const bystanderAfterSwitch = await database.prepare('SELECT version FROM policy_templates WHERE id = ?').bind(bystander.id).first<{ version: number }>();
+        expect(Number(bystanderAfterSwitch?.version)).toBe(Number(bystander.version));
         const stale = await updateTemplate(database, Number(firstDefault.id), {
             name: String(firstDefault.name), is_default: true, base_preset: String(firstDefault.base_preset),
             group_by_country: Number(firstDefault.group_by_country) === 1, auto_select: Number(firstDefault.auto_select) === 1,
@@ -1048,6 +1051,8 @@ describe('Hangar third review regressions', () => {
         expect(Number(demotedCurrent?.is_default)).toBe(0);
         expect(Number(demotedCurrent?.version)).toBe(Number(currentDefault?.version) + 1);
         expect(Number(created.is_default)).toBe(1);
+        const bystanderAfterCreate = await database.prepare('SELECT version FROM policy_templates WHERE id = ?').bind(bystander.id).first<{ version: number }>();
+        expect(Number(bystanderAfterCreate?.version)).toBe(Number(bystander.version));
     });
 
     it('alerts admins and records pulls when upstream soft-limit data is abnormal but fails open', async () => {
