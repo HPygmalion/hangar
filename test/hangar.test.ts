@@ -3025,3 +3025,158 @@ describe('Hangar ninth review regressions', () => {
         expect(row?.claim_id).toBeNull();
     });
 });
+
+describe('Hangar UI rebuild contracts', () => {
+    it('exposes the rule catalog and stores an explicit normalized rule selection', async () => {
+        await resetDb();
+        const database = db();
+        const app = createHangarApp();
+        const env = hangarEnv();
+        const cookie = await loginCookie(app);
+        const headers = { 'Content-Type': 'application/json', Cookie: cookie };
+
+        const list = await (await app.fetch(new Request('http://hangar.test/admin/api/templates', { headers }), env)).json() as {
+            templates: unknown[];
+            catalog: { rules: Array<{ id: string }>; presets: Array<{ id: string }> };
+        };
+        expect(list.catalog.rules).toHaveLength(18);
+        expect(list.catalog.presets.map(p => p.id)).toEqual(['minimal', 'balanced', 'comprehensive']);
+
+        const created = await app.fetch(new Request('http://hangar.test/admin/api/templates', {
+            method: 'POST', headers,
+            body: JSON.stringify({ name: 'Subset', selected_rules_json: ['Google', 'Youtube'] }),
+        }), env);
+        expect(created.status).toBe(201);
+        const createdData = await created.json() as { template: { id: number; selected_rules_json: string } };
+        expect(JSON.parse(createdData.template.selected_rules_json)).toEqual(['Youtube', 'Google']);
+
+        const empty = await app.fetch(new Request('http://hangar.test/admin/api/templates', {
+            method: 'POST', headers,
+            body: JSON.stringify({ name: 'Empty', selected_rules_json: [] }),
+        }), env);
+        expect(empty.status).toBe(400);
+
+        const bogusPreset = await app.fetch(new Request('http://hangar.test/admin/api/templates', {
+            method: 'POST', headers,
+            body: JSON.stringify({ name: 'Bogus', base_preset: 'nope' }),
+        }), env);
+        expect(bogusPreset.status).toBe(400);
+
+        const sourceId = await insertSourceRow(database, { name: 'Subset source', nodes: await makeNodes('HK', 1) });
+        const token = randomToken('hgr_');
+        await createOutput(database, await sha256Hex(token), token.slice(-4), {
+            name: 'Subset output', format: 'clash', selection: { sources: [sourceId], mode: 'all' },
+            policyTemplateId: createdData.template.id, quotaMode: 'none', quotaPeriod: 'monthly',
+            quotaLimit: null, quotaLimitBytes: null, userinfoMode: 'none', userinfoSourceId: null,
+        });
+        const pull = await handleSubPull(database, token, {});
+        expect(pull.status).toBe(200);
+        expect(pull.body).toContain('油管视频');
+        expect(pull.body).not.toContain('哔哩哔哩');
+    });
+
+    it('keeps every rotated token in its 7-day 410 window, not just the latest', async () => {
+        await resetDb();
+        const database = db();
+        const app = createHangarApp();
+        const env = hangarEnv();
+        const cookie = await loginCookie(app);
+        const headers = { 'Content-Type': 'application/json', Cookie: cookie };
+        const sourceId = await insertSourceRow(database, { name: 'Rotate source', nodes: await makeNodes('JP', 1) });
+        const createRes = await app.fetch(new Request('http://hangar.test/admin/api/outputs', {
+            method: 'POST', headers,
+            body: JSON.stringify({
+                name: 'Rotate output', format: 'clash', selection: { sources: [sourceId], mode: 'all' },
+                policyTemplateId: await defaultTemplateId(database), quotaMode: 'none', userinfoMode: 'none',
+            }),
+        }), env);
+        const created = await createRes.json() as { output: { id: number; version: number }; url: string };
+        const rotate = async (version: number) => {
+            const res = await app.fetch(new Request(`http://hangar.test/admin/api/outputs/${created.output.id}/regenerate-token`, {
+                method: 'POST', headers, body: JSON.stringify({ version }),
+            }), env);
+            return res.json() as Promise<{ url: string; version: number }>;
+        };
+        const second = await rotate(created.output.version);
+        const third = await rotate(second.version);
+        expect((await handleSubPull(database, created.url.split('/sub/')[1]!, {})).status).toBe(410);
+        expect((await handleSubPull(database, second.url.split('/sub/')[1]!, {})).status).toBe(410);
+        expect((await handleSubPull(database, third.url.split('/sub/')[1]!, {})).status).toBe(200);
+    });
+
+    it('dry-run reports format-specific exported and dropped counts', async () => {
+        await resetDb();
+        const database = db();
+        const app = createHangarApp();
+        const env = hangarEnv();
+        const cookie = await loginCookie(app);
+        const good = await makeNodes('HK', 1);
+        const legacy: NormalizedNode = {
+            name: 'Legacy-001', country: 'HK', nodeKey: 'f'.repeat(64), matchIndex: 'e'.repeat(64),
+            proxy: { type: 'made-up-protocol', tag: 'Legacy-001', server: 'legacy.example.com', server_port: 443 } as NormalizedNode['proxy'],
+        };
+        const sourceId = await insertSourceRow(database, { name: 'Dry source', nodes: [...good, legacy] });
+        const headers = { 'Content-Type': 'application/json', Cookie: cookie };
+        const dry = await app.fetch(new Request('http://hangar.test/admin/api/outputs/dry-run', {
+            method: 'POST', headers,
+            body: JSON.stringify({ format: 'v2ray', selection: { sources: [sourceId], mode: 'all' } }),
+        }), env);
+        expect(dry.status).toBe(200);
+        const data = await dry.json() as { nodeCount: number; exported: number; droppedCount: number };
+        expect(data).toMatchObject({ nodeCount: 2, exported: 1, droppedCount: 1 });
+    });
+
+    it('persists creation defaults via settings API and rejects invalid values', async () => {
+        await resetDb();
+        const app = createHangarApp();
+        const env = hangarEnv();
+        const cookie = await loginCookie(app);
+        const headers = { 'Content-Type': 'application/json', Cookie: cookie };
+        const put = await app.fetch(new Request('http://hangar.test/admin/api/settings', {
+            method: 'PUT', headers,
+            body: JSON.stringify({ default_format: 'surge', default_refresh_minutes: 120 }),
+        }), env);
+        expect(put.status).toBe(200);
+        const got = await (await app.fetch(new Request('http://hangar.test/admin/api/settings', { headers }), env)).json() as {
+            settings: { default_format: string; default_refresh_minutes: number };
+        };
+        expect(got.settings.default_format).toBe('surge');
+        expect(got.settings.default_refresh_minutes).toBe(120);
+        const bad = await app.fetch(new Request('http://hangar.test/admin/api/settings', {
+            method: 'PUT', headers, body: JSON.stringify({ default_format: 'nope' }),
+        }), env);
+        expect(bad.status).toBe(400);
+    });
+
+    it('overview health excludes refresh-failed sources and soft limit fails open on them', async () => {
+        await resetDb();
+        const database = db();
+        const app = createHangarApp();
+        const env = hangarEnv();
+        const cookie = await loginCookie(app);
+        const headers = { 'Content-Type': 'application/json', Cookie: cookie };
+        await insertSourceRow(database, { name: 'Healthy', nodes: await makeNodes('HK', 1) });
+        const airportId = await insertSourceRow(database, { name: 'Failed airport', kind: 'airport', nodes: await makeNodes('JP', 1) });
+        await database.prepare("UPDATE sources SET last_status = 'error', traffic_json = ?, traffic_at = 1, traffic_stale_at = NULL WHERE id = ?")
+            .bind(JSON.stringify({ upload: 9999999999, download: 0, total: 1073741824, expire: 9999999999 }), airportId).run();
+
+        const overview = await (await app.fetch(new Request('http://hangar.test/admin/api/overview', { headers }), env)).json() as {
+            sources: number; healthySources: number;
+        };
+        expect(overview).toMatchObject({ sources: 2, healthySources: 1 });
+
+        const nodeSourceId = await insertSourceRow(database, { name: 'Node source', nodes: await makeNodes('SG', 1) });
+        const token = randomToken('hgr_');
+        await createOutput(database, await sha256Hex(token), token.slice(-4), {
+            name: 'Soft limit output', format: 'clash',
+            selection: { sources: [nodeSourceId, airportId], mode: 'all' },
+            policyTemplateId: await defaultTemplateId(database),
+            quotaMode: 'upstream', quotaPeriod: 'monthly', quotaLimit: null, quotaLimitBytes: 1024,
+            userinfoMode: 'pinned', userinfoSourceId: airportId,
+        });
+        const pull = await handleSubPull(database, token, {});
+        expect(pull.status).toBe(200);
+        const row = await database.prepare('SELECT internal_reason FROM pulls ORDER BY id DESC LIMIT 1').first<{ internal_reason: string }>();
+        expect(row?.internal_reason).toContain('soft_limit_fail_open:refresh_failed');
+    });
+});

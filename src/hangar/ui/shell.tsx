@@ -74,6 +74,9 @@ export function Shell(props: { title: string; active: string; bare?: boolean; ch
                 <link rel="stylesheet" href="/hangar.css" />
             </head>
             <body>
+                <div id="modalRoot"></div>
+                <div id="drawerRoot"></div>
+                <div class="toast-wrap" id="toastWrap"></div>
                 <div class="topbar">
                     <button type="button" class="x-btn" id="menuBtn" aria-label="打开导航">{ICONS.menu}</button>
                     <a class="brand" href="/admin"><HangarLogo />Hangar</a>
@@ -94,9 +97,6 @@ export function Shell(props: { title: string; active: string; bare?: boolean; ch
                     </aside>
                     <main class="main">{props.children}</main>
                 </div>
-                <div id="modalRoot"></div>
-                <div id="drawerRoot"></div>
-                <div class="toast-wrap" id="toastWrap"></div>
                 <script dangerouslySetInnerHTML={{ __html: `
 document.querySelectorAll('.logout-btn').forEach(b=>b.addEventListener('click',async()=>{await fetch('/admin/api/session',{method:'DELETE'});location.href='/login'}));
 const mb=document.getElementById('menuBtn'),sn=document.getElementById('sideNav');

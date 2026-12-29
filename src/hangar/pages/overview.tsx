@@ -35,7 +35,7 @@ export function renderOverviewPage(data: OverviewData) {
         if (!d) continue;
         const href = `/admin/outputs/${o.id}`;
         if (d.status === 'quota_exceeded') todos.push({ tone: 'bad', title: String(o.name), desc: '配额耗尽，已停止下发', action: '调整配额', href: `${href}/edit?tab=quota` });
-        else if (d.status === 'prev_cache') todos.push({ tone: 'warning', title: String(o.name), desc: '使用上一版缓存，仍可拉取', action: '查看诊断', href: `${href}?tab=overview` });
+        else if (d.status === 'prev_cache') todos.push({ tone: 'warning', title: String(o.name), desc: d.detail || '待重新生成，仍可拉取', action: '查看诊断', href: `${href}?tab=overview` });
         else if (d.status !== 'ok') todos.push({ tone: 'bad', title: String(o.name), desc: d.detail || '已停止下发', action: '查看诊断', href: `${href}?tab=overview` });
         else if (d.alerts.length > 0) todos.push({ tone: 'warning', title: String(o.name), desc: '软限告警：' + d.alerts.join('；'), action: '查看诊断', href: `${href}?tab=overview` });
     }

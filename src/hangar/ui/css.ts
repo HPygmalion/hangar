@@ -184,7 +184,7 @@ table.data tbody tr.clickable{cursor:pointer}
 table.data tbody tr.clickable:hover{background:#f7fafc}
 
 /* ---------- modal / drawer / toast ---------- */
-.overlay{position:fixed;inset:0;background:rgba(16,27,40,.5);z-index:60;display:flex;align-items:flex-start;justify-content:center;padding:8vh 16px 16px;overflow-y:auto}
+.overlay{position:fixed;inset:0;background:rgba(16,27,40,.5);z-index:80;display:flex;align-items:flex-start;justify-content:center;padding:8vh 16px 16px;overflow-y:auto}
 .modal{background:#fff;border-radius:14px;max-width:480px;width:100%;box-shadow:0 20px 60px rgba(0,0,0,.25);max-height:86vh;display:flex;flex-direction:column}
 .modal.wide{max-width:640px}
 .modal-head{padding:18px 22px 0;display:flex;align-items:flex-start;gap:12px}

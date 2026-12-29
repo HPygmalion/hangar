@@ -8,6 +8,7 @@ function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&l
 function toast(msg){const w=document.getElementById('toastWrap');if(!w)return;const d=document.createElement('div');d.className='toast';d.textContent=msg;w.appendChild(d);setTimeout(()=>d.remove(),2900)}
 function fmtBytes(n){n=Number(n||0);if(n<1024)return n+' B';if(n<1024*1024)return (n/1024).toFixed(1)+' KiB';return (n/1024/1024).toFixed(2)+' MiB'}
 function timeAgo(ts){if(!ts)return '暂无';const s=Math.max(0,Math.floor(Date.now()/1000)-Number(ts));if(s<60)return '刚刚';if(s<3600)return Math.floor(s/60)+' 分钟前';if(s<86400)return Math.floor(s/3600)+' 小时前';return Math.floor(s/86400)+' 天前'}
+function fmtTime(ts){if(!ts)return '暂无';return new Date(Number(ts)*1000).toLocaleString('zh-CN',{hour12:false})}
 function fmtDate(ts){if(!ts)return '暂无';const d=new Date(Number(ts)*1000);const p=n=>String(n).padStart(2,'0');return d.getFullYear()+'-'+p(d.getMonth()+1)+'-'+p(d.getDate())+' '+p(d.getHours())+':'+p(d.getMinutes())}
 async function copyText(text,okMsg){
   try{await navigator.clipboard.writeText(text);toast(okMsg||'已复制');return true}

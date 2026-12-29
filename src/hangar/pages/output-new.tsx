@@ -384,7 +384,7 @@ function showSuccess(j,body){
 document.addEventListener('click',async e=>{
   if(!linkShown||linkSaved)return;
   const a=e.target.closest?e.target.closest('a[href^="/admin"]'):null;
-  if(!a)return;
+  if(!a||a.id==='savedLinkBtn')return;
   e.preventDefault();e.stopPropagation();
   if(await confirmModal('已保存订阅链接？','关闭后无法再次查看这条链接。','已保存，离开',false)){linkSaved=true;location.href=a.getAttribute('href')}
 },true);

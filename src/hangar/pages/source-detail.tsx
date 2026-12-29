@@ -297,7 +297,7 @@ async function openSnapshot(){
   let diff=null;try{diff=JSON.parse(document.getElementById('diffData')?.textContent||'null')}catch{}
   const oldCount=diff&&typeof diff.oldCount==='number'?diff.oldCount:'?';
   const newCount=diff&&typeof diff.newCount==='number'?diff.newCount:'?';
-  const dropped=diff&&Array.isArray(diff.dropped)?diff.dropped.length:0;
+  const dropped=diff?((typeof diff.dropped==='number')?diff.dropped:(Array.isArray(diff.dropped)?diff.dropped.length:0)):0;
   const affected=${JSON.stringify(affectedOutputs.map(o => o.name))};
   const d=openDrawer('确认节点变化',\`
     <div class="notice warn"><div class="grow">当前 \${oldCount} 个节点，候选快照 \${newCount} 个。确认前继续使用原节点，机场用量独立更新。</div></div>
