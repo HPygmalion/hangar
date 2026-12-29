@@ -84,14 +84,15 @@ export interface RefreshResult {
     diff?: ReturnType<typeof diffSummary>;
 }
 
-export async function rebuildSnapshotFieldsFromRaw(source: Row): Promise<{ ok: true; pending: boolean; fields: Record<string, unknown> } | { ok: false; message: string }> {
-    if (!source.raw_nodes_json) return { ok: false, message: '该源缺少原始节点快照，无法应用新算子，请先刷新源' };
-    let rawNodes: NormalizedNode[];
-    try {
-        rawNodes = JSON.parse(String(source.raw_nodes_json)) as NormalizedNode[];
-    } catch {
-        return { ok: false, message: '原始节点快照损坏，请刷新源' };
-    }
+type RebuildResult = { ok: true; pending: boolean; fields: Record<string, unknown> } | { ok: false; message: string };
+
+async function buildRecomputedSnapshot(
+    source: Row,
+    rawNodesJson: string,
+    rawNodes: NormalizedNode[],
+    snapshotContentVersion: number,
+    extraFields: Record<string, unknown> = {}
+): Promise<RebuildResult> {
     let operators: HangarSourceOperator[] = [];
     try { operators = JSON.parse(String(source.ops_json ?? '[]')) as HangarSourceOperator[]; } catch { operators = []; }
     let processed: NormalizedNode[];
@@ -105,13 +106,16 @@ export async function rebuildSnapshotFieldsFromRaw(source: Row): Promise<{ ok: t
         return { ok: false, message: `处理结果超过 ${HANGAR_LIMITS.maxSourceNodes} 个节点上限` };
     }
     const nodesJson = JSON.stringify(processed);
-    const rawBytes = textBytes(String(source.raw_nodes_json));
+    const rawBytes = textBytes(rawNodesJson);
     const processedBytes = textBytes(nodesJson);
+    if (rawBytes > HANGAR_LIMITS.maxSourceNodesJsonBytes) {
+        return { ok: false, message: 'Source raw nodes snapshot exceeds the size limit' };
+    }
     if (processedBytes > HANGAR_LIMITS.maxSourceNodesJsonBytes) {
         return { ok: false, message: 'Source nodes_json exceeds the size limit' };
     }
     const metadataBytes = textBytes(source.payload_enc) + textBytes(source.ops_json)
-        + textBytes(source.traffic_json) + textBytes(source.name) + 512;
+        + textBytes(extraFields.traffic_json ?? source.traffic_json) + textBytes(source.name) + 512;
     if (rawBytes + processedBytes + metadataBytes > HANGAR_LIMITS.maxSourceRowBytes) {
         return { ok: false, message: 'Source row would exceed the size limit' };
     }
@@ -134,16 +138,16 @@ export async function rebuildSnapshotFieldsFromRaw(source: Row): Promise<{ ok: t
             if (pendingRowBytes > HANGAR_LIMITS.maxSourceRowBytes) {
                 return { ok: false, message: 'Pending source row would exceed the size limit' };
             }
-            const snapshotContentVersion = Number(source.snapshot_content_version ?? source.content_version ?? 1);
             return {
                 ok: true,
                 pending: true,
                 fields: {
+                    ...extraFields,
                     status: 'pending_review',
                     last_status: 'pending_review',
                     pending_ops_version: opsVersion,
                     pending_content_version: snapshotContentVersion,
-                    pending_raw_nodes_json: String(source.raw_nodes_json),
+                    pending_raw_nodes_json: rawNodesJson,
                     pending_nodes_json: nodesJson,
                     pending_snapshot_hash: snapshotHash,
                     pending_diff_summary: diffSummaryJson,
@@ -155,12 +159,68 @@ export async function rebuildSnapshotFieldsFromRaw(source: Row): Promise<{ ok: t
         ok: true,
         pending: false,
         fields: {
+            ...extraFields,
+            raw_nodes_json: rawNodesJson,
             nodes_json: nodesJson,
             node_count: processed.length,
             snapshot_hash: snapshotHash,
             snapshot_ops_version: opsVersion,
+            snapshot_content_version: snapshotContentVersion,
         },
     };
+}
+
+export async function rebuildSnapshotFieldsFromRaw(source: Row): Promise<RebuildResult> {
+    if (!source.raw_nodes_json) return { ok: false, message: '该源缺少原始节点快照，无法应用新算子，请先刷新源' };
+    let rawNodes: NormalizedNode[];
+    try {
+        rawNodes = JSON.parse(String(source.raw_nodes_json)) as NormalizedNode[];
+    } catch {
+        return { ok: false, message: '原始节点快照损坏，请刷新源' };
+    }
+    const snapshotContentVersion = Number(source.snapshot_content_version ?? source.content_version ?? 1);
+    return buildRecomputedSnapshot(source, String(source.raw_nodes_json), rawNodes, snapshotContentVersion);
+}
+
+export async function rebuildSnapshotFromCurrentContent(
+    source: Row,
+    cryptoBox: CryptoBox,
+    fetchText?: typeof safeFetchText
+): Promise<RebuildResult> {
+    if (!source.payload_enc) return { ok: false, message: 'Source has no payload' };
+    const sourceId = Number(source.id);
+    const kind = String(source.kind);
+    let payload: string;
+    try {
+        payload = await cryptoBox.decrypt(String(source.payload_enc), `source:${sourceId}:${kind}`);
+    } catch {
+        return { ok: false, message: 'Source payload could not be decrypted' };
+    }
+    let text = payload;
+    let traffic: TrafficInfo | null = null;
+    if (kind === 'airport') {
+        try {
+            const fetched = await (fetchText ?? safeFetchText)(payload.trim(), { userAgent: 'Hangar/1.0' });
+            text = fetched.text;
+            traffic = parseSubscriptionUserinfo(fetched.subscriptionUserinfo);
+        } catch (error) {
+            return { ok: false, message: error instanceof Error ? error.message : 'network error' };
+        }
+    }
+    let proxies: ProxyNode[];
+    let normalized: NormalizedNode[];
+    try {
+        proxies = await parseSubscriptionText(text);
+        normalized = await normalizeProxies(proxies);
+    } catch (error) {
+        return { ok: false, message: error instanceof Error ? error.message : 'parse_error' };
+    }
+    const rawNodesJson = JSON.stringify(normalized);
+    const trafficFields = traffic
+        ? { traffic_json: JSON.stringify(traffic), traffic_at: nowSeconds(), traffic_stale_at: null }
+        : {};
+    const contentVersion = Number(source.content_version ?? 1);
+    return buildRecomputedSnapshot(source, rawNodesJson, normalized, contentVersion, trafficFields);
 }
 
 export async function refreshSource(

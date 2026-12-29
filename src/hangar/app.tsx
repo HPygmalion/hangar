@@ -4,7 +4,7 @@ import { Hono } from 'hono';
 import type { Context } from 'hono';
 import { CryptoBox, hmacHex, randomToken, sha256Hex, timingSafeEqual } from './crypto.js';
 import { handleSubPull, userinfoHeader } from './gateway.js';
-import { refreshSource, acceptPendingSource, discardPendingSource, rebuildSnapshotFieldsFromRaw, runScheduledRefresh, ConflictError, RefreshError } from './refresh.js';
+import { refreshSource, acceptPendingSource, discardPendingSource, rebuildSnapshotFieldsFromRaw, rebuildSnapshotFromCurrentContent, runScheduledRefresh, ConflictError, RefreshError } from './refresh.js';
 import { renderFromNodesAndTemplate, parseClashGroups, previewGroupPlan } from './render.js';
 import {
     assessOutputCache, buildPinMeta, diagnoseOutput, filterNodesForSelection, loadNodesForSelection, parseOutputSelection,
@@ -21,7 +21,7 @@ import {
     deleteSourceAndInvalidateOutputs, ensureSeedTemplates, getOutputById, getPrevCache, getSource, getTemplate, listOutputs, listPulls, listSources, listTemplates,
     nowSeconds, reserveLoginAttempt, resetLoginFailures,
     saveSourceOperatorsAndClaim, templateReferenceCount, updateSource, updateTemplate, type Row,
-    updateOutputCas, updateOutputColumns, updateSourceAndInvalidateOutputs,
+    updateOutputCas, updateOutputPinMetaCas, updateSourceAndInvalidateOutputs,
 } from './store.js';
 import { CLIENT_SCRIPT, CountryBadge, HangarLogo, Shell } from './ui.js';
 import type { D1DatabaseLike, HangarEnv, HangarSourceOperator, NormalizedNode, OutputFormat } from './types.js';
@@ -144,8 +144,9 @@ async function loadRawNameMapForSources(db: D1DatabaseLike, sourceIds: number[])
 }
 
 function pinMetaFromNode(node: NormalizedNode): OutputPinMeta {
+    const rawName = typeof node.proxy?.tag === 'string' && node.proxy.tag ? node.proxy.tag : node.name;
     return {
-        name: node.name,
+        name: rawName,
         country: node.country,
         proto: String(node.proxy.type ?? ''),
         matchIndex: node.matchIndex,
@@ -181,10 +182,19 @@ async function recoverOutputPinMeta(db: D1DatabaseLike, output: Row): Promise<Ou
     }
     if (Object.keys(recovered).length === 0) return selection;
     const merged: OutputSelection = { ...selection, pinMeta: { ...existing, ...recovered } };
+    const originalSelectionJson = String(output.selection_json ?? '{}');
+    const originalVersion = Number(output.version ?? 0);
+    let written = false;
     try {
-        await updateOutputColumns(db, Number(output.id), { selection_json: JSON.stringify(merged) });
-    } catch { /* still expose recovered metadata in this response */ }
-    return merged;
+        written = await updateOutputPinMetaCas(db, Number(output.id), originalVersion, originalSelectionJson, JSON.stringify(merged));
+    } catch { written = false; }
+    if (written) return merged;
+    const latest = await getOutputById(db, Number(output.id));
+    if (latest) {
+        Object.assign(output, latest);
+        return parseOutputSelection(latest.selection_json);
+    }
+    return selection;
 }
 
 export type { OutputDerivedStatus } from './delivery.js';
@@ -383,8 +393,8 @@ export function createHangarApp(deps: { fetchText?: typeof safeFetchText } = {})
         output.selection_json = JSON.stringify(recoveredSelection);
         const sources = await listSources(db);
         const templates = await listTemplates(db);
-        const allNodes: Array<{ sourceId: number; sourceName: string; name: string; country: string; nodeKey: string; proto: string; matchIndex: string }> = [];
-        const enabledRebindNodes: Array<NormalizedNode & { rawName?: string }> = [];
+        const allNodes: Array<{ sourceId: number; sourceName: string; name: string; rawName: string; country: string; nodeKey: string; proto: string; matchIndex: string }> = [];
+        const enabledRebindNodes: Array<NormalizedNode & { rawName?: string; sourceId: number }> = [];
         for (const source of sources) {
             if (Number(source.enabled) !== 1) continue;
             const full = await getSource(db, Number(source.id), true);
@@ -397,8 +407,10 @@ export function createHangarApp(deps: { fetchText?: typeof safeFetchText } = {})
                 } catch { /* ignore broken raw snapshot */ }
             }
             for (const node of nodes) {
-                allNodes.push({ sourceId: Number(source.id), sourceName: String(source.name), name: node.name, country: node.country, nodeKey: node.nodeKey, proto: String(node.proxy.type ?? ''), matchIndex: node.matchIndex });
-                enabledRebindNodes.push(rawNames.has(node.nodeKey) ? { ...node, rawName: rawNames.get(node.nodeKey) } : node);
+                const rawName = rawNames.get(node.nodeKey)
+                    ?? (typeof node.proxy?.tag === 'string' && node.proxy.tag ? node.proxy.tag : node.name);
+                allNodes.push({ sourceId: Number(source.id), sourceName: String(source.name), name: node.name, rawName, country: node.country, nodeKey: node.nodeKey, proto: String(node.proxy.type ?? ''), matchIndex: node.matchIndex });
+                enabledRebindNodes.push({ ...node, rawName, sourceId: Number(source.id) });
             }
         }
         const rebindNodes = recoveredSelection.mode === 'pins' ? enabledRebindNodes : [];
@@ -576,15 +588,20 @@ export function createHangarApp(deps: { fetchText?: typeof safeFetchText } = {})
         let expectedOpsGuard: number | undefined;
         if (enabling && existing.status !== 'pending_review') {
             const opsVersion = Number(existing.ops_version ?? 1);
-            const snapshotVersion = Number(existing.snapshot_ops_version ?? opsVersion);
-            const opsMismatch = snapshotVersion !== opsVersion;
-            if (existing.raw_nodes_json) {
-                const rebuilt = await rebuildSnapshotFieldsFromRaw(existing);
+            const contentVersion = Number(existing.content_version ?? 1);
+            const snapshotContentVersion = Number(existing.snapshot_content_version ?? contentVersion);
+            let rebuilt: Awaited<ReturnType<typeof rebuildSnapshotFieldsFromRaw>> | null = null;
+            if (snapshotContentVersion !== contentVersion) {
+                rebuilt = await rebuildSnapshotFromCurrentContent(existing, cryptoBox(c.env as HangarEnv), deps.fetchText);
+            } else if (existing.raw_nodes_json) {
+                rebuilt = await rebuildSnapshotFieldsFromRaw(existing);
+            } else if (Number(existing.snapshot_ops_version ?? opsVersion) !== opsVersion) {
+                return jsonError(c, 409, '该源缺少原始节点快照，无法应用新算子，请先刷新源');
+            }
+            if (rebuilt) {
                 if ('message' in rebuilt) return jsonError(c, 409, rebuilt.message);
                 Object.assign(fields, rebuilt.fields);
                 expectedOpsGuard = opsVersion;
-            } else if (opsMismatch) {
-                return jsonError(c, 409, '该源缺少原始节点快照，无法应用新算子，请先刷新源');
             }
         }
         const updated = await updateSourceAndInvalidateOutputs(db, id, expectedVersion, fields, enabledChanged, expectedOpsGuard);
@@ -860,7 +877,11 @@ export function createHangarApp(deps: { fetchText?: typeof safeFetchText } = {})
             if (selection.mode === 'pins' && Array.isArray(selection.pins)) {
                 const nodes = await loadNodesForSelection(db, { sources: selection.sources ?? [], mode: 'all' });
                 const rawNames = await loadRawNameMapForSources(db, selectionSourceIds(selection));
-                const candidates = nodes.map(node => rawNames.has(node.nodeKey) ? { ...node, rawName: rawNames.get(node.nodeKey) } : node);
+                const candidates = nodes.map(node => {
+                    const rawName = rawNames.get(node.nodeKey)
+                        ?? (typeof node.proxy?.tag === 'string' && node.proxy.tag ? node.proxy.tag : node.name);
+                    return { ...node, rawName };
+                });
                 stalePins = stalePinDetails(selection, candidates) as unknown as Array<Record<string, unknown>>;
             }
         } catch { stalePins = []; }
@@ -1841,13 +1862,17 @@ document.getElementById('copyUrlBtn').onclick=async()=>{try{await navigator.clip
     );
 }
 
-function renderOutputEditPage(output: Row, sources: Row[], templates: Row[], allNodes: Array<{ sourceId: number; sourceName: string; name: string; country: string; nodeKey: string; proto: string; matchIndex?: string }>, rebindNodes: Array<NormalizedNode & { rawName?: string }> = []) {
+function renderOutputEditPage(output: Row, sources: Row[], templates: Row[], allNodes: Array<{ sourceId: number; sourceName: string; name: string; rawName: string; country: string; nodeKey: string; proto: string; matchIndex?: string }>, rebindNodes: Array<NormalizedNode & { rawName?: string; sourceId?: number }> = []) {
     const selection = parseOutputSelection(output.selection_json);
     const selectedSources = new Set((selection.sources ?? []).map(Number));
     const pins = new Set(selection.pins ?? []);
     const mode = selection.mode ?? 'all';
-    const stalePinList = stalePinDetails(selection, rebindNodes);
+    const selectedEnabledNodes = rebindNodes.filter(node => node.sourceId !== undefined && selectedSources.has(node.sourceId));
+    const stalePinList = stalePinDetails(selection, selectedEnabledNodes);
     const nodeSourceIds = new Map(allNodes.map(node => [node.nodeKey, node.sourceId]));
+    const editNodesJson = JSON.stringify(allNodes).replace(/</g, '\\u003c');
+    const pinMetaJson = JSON.stringify(selection.pinMeta ?? {}).replace(/</g, '\\u003c');
+    const pinsJson = JSON.stringify([...pins]).replace(/</g, '\\u003c');
     const initialGiB = output.quota_limit_bytes ? String(Number(output.quota_limit_bytes) / 1073741824) : '';
     const gib = output.quota_limit_bytes ? initialGiB : '50';
     return (
@@ -1881,7 +1906,7 @@ function renderOutputEditPage(output: Row, sources: Row[], templates: Row[], all
                         <div><label>名称不包含</label><input id="kwExclude" value={String(selection.excludeKeyword ?? '')} /></div>
                     </div>
                     <label style="color:var(--ink)"><input type="radio" name="selMode" value="pins" checked={mode === 'pins'} style="width:auto" /> 手动选择</label>
-                    <div>
+                    <div id="pinPool">
                         {allNodes.map(node => (
                             <label class="pin-node" style={`color:var(--ink);display:${selectedSources.has(node.sourceId) ? 'block' : 'none'}`} data-source-id={String(node.sourceId)}>
                                 <input type="checkbox" class="pin-check" value={node.nodeKey} checked={pins.has(node.nodeKey)} style="width:auto" />{' '}
@@ -1890,12 +1915,13 @@ function renderOutputEditPage(output: Row, sources: Row[], templates: Row[], all
                         ))}
                         {allNodes.length === 0 && <p class="sub">暂无可选节点。</p>}
                     </div>
+                    <div id="stalePinsBox">
                     {stalePinList.length > 0 && (
                         <div>
                             <h3>已失效的手选节点（{stalePinList.length}）</h3>
-                            <p class="sub">这些节点当前不在任何启用源中。默认保留选择，节点恢复后会自动重新命中；取消勾选才会移除。</p>
+                            <p class="sub">这些节点当前不在选中的启用来源中。默认保留选择，节点恢复后会自动重新命中；取消勾选才会移除。</p>
                             {stalePinList.map(detail => (
-                                <div style="margin:8px 0">
+                                <div class="stale-pin-row" style="margin:8px 0">
                                     <label style="color:var(--ink);display:block">
                                         <input type="checkbox" class="pin-check-stale" value={detail.pin} checked style="width:auto" />{' '}
                                         <span class="warn">已失效</span>{' '}
@@ -1906,9 +1932,8 @@ function renderOutputEditPage(output: Row, sources: Row[], templates: Row[], all
                                             <div class="rebind-title">建议重绑（人工确认，保存后生效）：</div>
                                             {detail.suggestions.map(s => {
                                                 const targetSourceId = nodeSourceIds.get(s.nodeKey);
-                                                const targetVisible = targetSourceId !== undefined && selectedSources.has(targetSourceId);
                                                 return (
-                                                    <div class="rebind-item" data-source-id={targetSourceId === undefined ? '' : String(targetSourceId)} style={targetVisible ? undefined : 'display:none'}>
+                                                    <div class="rebind-item" data-source-id={targetSourceId === undefined ? '' : String(targetSourceId)}>
                                                         <span class="rebind-info">候选：<strong>{s.name}</strong> · {s.proto}{s.reason === 'match_index' ? '（同协议/服务器/端口）' : '（同名同协议）'}</span>
                                                         <button type="button" class="btn small ghost pin-rebind" data-stale={detail.pin} data-target={s.nodeKey}>改用</button>
                                                     </div>
@@ -1921,6 +1946,7 @@ function renderOutputEditPage(output: Row, sources: Row[], templates: Row[], all
                             ))}
                         </div>
                     )}
+                    </div>
                 </div>
                 <div class="seg-panel" data-edit-panel="quota">
                     <h3 style="margin-top:0">用量与配额</h3>
@@ -1961,16 +1987,25 @@ const airportEnabledIds=new Set(${JSON.stringify(sources.filter(s => s.kind === 
 const initialQuotaMode=${JSON.stringify(String(output.quota_mode))};const initialQuotaGiB=${JSON.stringify(initialGiB)};
 document.querySelectorAll('[data-edit-tab]').forEach(b=>b.onclick=()=>{document.querySelectorAll('[data-edit-tab]').forEach(x=>x.classList.toggle('on',x===b));document.querySelectorAll('[data-edit-panel]').forEach(p=>p.classList.toggle('on',p.dataset.editPanel===b.dataset.editTab))});
 function syncUserinfo(resetMode){const selected=new Set([...document.querySelectorAll('.src-check:checked')].map(x=>x.value));const sel=document.getElementById('userinfoSource');const current=sel.value;let valid=false;[...sel.options].forEach(o=>{if(!o.value)return;const keep=selected.has(o.value)&&airportEnabledIds.has(Number(o.value));o.hidden=!keep;o.disabled=!keep;if(keep&&o.value===current)valid=true});if(current&&!valid){sel.value='';if(resetMode)document.getElementById('userinfoMode').value='none'}}
-function syncPinPool(){const selected=new Set([...document.querySelectorAll('.src-check:checked')].map(x=>x.value));document.querySelectorAll('.pin-node').forEach(l=>{const on=selected.has(l.dataset.sourceId);l.style.display=on?'block':'none';if(!on){const cb=l.querySelector('.pin-check');if(cb)cb.checked=false}});document.querySelectorAll('.rebind-item').forEach(i=>{i.style.display=(i.dataset.sourceId&&selected.has(i.dataset.sourceId))?'flex':'none'})}
-document.querySelectorAll('.src-check').forEach(x=>x.onchange=()=>{if(!x.checked){document.querySelectorAll('.pin-check').forEach(p=>{const label=p.closest('label');if(label&&label.dataset.sourceId===x.value)p.checked=false})}syncPinPool();syncUserinfo(true)});
+const editNodes=${editNodesJson};const editPinMeta=${pinMetaJson};const selectedPins=new Set(${pinsJson});
+function metaForPin(pin){if(editPinMeta[pin])return editPinMeta[pin];const n=editNodes.find(x=>x.nodeKey===pin);if(!n)return null;return {name:n.rawName||n.name,proto:n.proto,country:n.country,matchIndex:n.matchIndex}}
+function selectedSourceIdSet(){return new Set([...document.querySelectorAll('.src-check:checked')].map(x=>x.value))}
+function availableEditNodes(){const s=selectedSourceIdSet();return editNodes.filter(n=>s.has(String(n.sourceId)))}
+function syncPinPool(){const s=selectedSourceIdSet();document.querySelectorAll('.pin-node').forEach(l=>{const on=s.has(l.dataset.sourceId);l.style.display=on?'block':'none';const cb=l.querySelector('.pin-check');if(cb)cb.checked=selectedPins.has(cb.value)})}
+function editSuggestions(pin){const meta=metaForPin(pin);if(!meta)return [];const avail=availableEditNodes();const valid=new Set(avail.filter(n=>selectedPins.has(n.nodeKey)).map(n=>n.nodeKey));const out=[];for(const n of avail){if(valid.has(n.nodeKey))continue;const byMatch=Boolean(meta.matchIndex&&n.matchIndex===meta.matchIndex);const byName=Boolean(meta.name&&(!meta.proto||n.proto===meta.proto)&&(n.name===meta.name||n.rawName===meta.name));if(!byMatch&&!byName)continue;out.push({n,reason:byMatch?'match_index':'name_proto'})}out.sort((a,b)=>a.reason===b.reason?a.n.name.localeCompare(b.n.name):a.reason==='match_index'?-1:1);return out.slice(0,5)}
+function renderStalePins(){const box=document.getElementById('stalePinsBox');if(!box)return;const avail=availableEditNodes();const availKeys=new Set(avail.map(n=>n.nodeKey));const stale=[...selectedPins].filter(p=>!availKeys.has(p));if(!stale.length){box.innerHTML='';return}let html='<h3>已失效的手选节点（'+stale.length+'）</h3><p class="sub">这些节点当前不在选中的启用来源中。默认保留选择，节点恢复后会自动重新命中；取消勾选才会移除。</p>';for(const pin of stale){const meta=metaForPin(pin);const sugs=editSuggestions(pin);html+='<div class="stale-pin-row" style="margin:8px 0"><label style="color:var(--ink);display:block"><input type="checkbox" class="pin-check-stale" value="'+esc(pin)+'" checked style="width:auto"> <span class="warn">已失效</span> ';html+=meta?'<span class="pin-stale-meta">'+esc(meta.name)+' <span class="sub">· '+esc(meta.proto||'')+' · '+esc(meta.country||'')+'</span></span>':'<span class="mono">'+esc(pin.slice(0,12))+'…</span>';html+='</label>';if(sugs.length){html+='<div class="rebind-list"><div class="rebind-title">建议重绑（人工确认，保存后生效）：</div>';for(const s of sugs){const n=s.n;html+='<div class="rebind-item" data-source-id="'+esc(String(n.sourceId))+'" data-node-key="'+esc(n.nodeKey)+'"><span class="rebind-info">候选：<strong>'+esc(n.name)+'</strong> · '+esc(n.proto)+(s.reason==='match_index'?'（同协议/服务器/端口）':'（同名同协议）')+'</span><button type="button" class="btn small ghost pin-rebind" data-stale="'+esc(pin)+'" data-target="'+esc(n.nodeKey)+'">改用</button></div>'}html+='</div>'}else if(meta){html+='<p class="sub" style="margin:2px 0 0 24px">未找到匹配的现有节点，可手动勾选上方节点。</p>'}html+='</div>'}box.innerHTML=html}
+function refreshEditCandidates(){syncPinPool();renderStalePins()}
+const editPinPool=document.getElementById('pinPool');if(editPinPool)editPinPool.addEventListener('change',e=>{const cb=e.target.closest('.pin-check');if(!cb)return;if(cb.checked)selectedPins.add(cb.value);else selectedPins.delete(cb.value);refreshEditCandidates()});
+const stalePinsBox=document.getElementById('stalePinsBox');if(stalePinsBox){stalePinsBox.addEventListener('change',e=>{const cb=e.target.closest('.pin-check-stale');if(!cb)return;if(cb.checked)selectedPins.add(cb.value);else selectedPins.delete(cb.value);refreshEditCandidates()});stalePinsBox.addEventListener('click',e=>{const b=e.target.closest('.pin-rebind');if(!b)return;const target=availableEditNodes().find(n=>n.nodeKey===b.dataset.target);if(!target){alert('目标节点当前不可选，请刷新页面');return}selectedPins.delete(b.dataset.stale);selectedPins.add(b.dataset.target);dirty=true;refreshEditCandidates()})}
+document.querySelectorAll('.src-check').forEach(x=>x.onchange=()=>{syncUserinfo(true);refreshEditCandidates()});
 document.getElementById('userinfoMode').onchange=()=>syncUserinfo(false);
-syncPinPool();syncUserinfo(false);
+refreshEditCandidates();syncUserinfo(false);
 let dirty=false;document.querySelectorAll('input,select,textarea').forEach(el=>el.addEventListener('input',()=>{dirty=true}));document.querySelectorAll('input,select,textarea').forEach(el=>el.addEventListener('change',()=>{dirty=true}));
 window.addEventListener('beforeunload',e=>{if(dirty){e.preventDefault();e.returnValue=''}});
 document.getElementById('saveOutBtn').onclick=async()=>{const m=document.getElementById('editMsg');try{
 const mode=document.querySelector('input[name=selMode]:checked').value;
 const selection={sources:[...document.querySelectorAll('.src-check:checked')].map(x=>Number(x.value)),mode};
-if(mode==='pins')selection.pins=[...document.querySelectorAll('.pin-check:checked,.pin-check-stale:checked')].map(x=>x.value);
+if(mode==='pins')selection.pins=[...selectedPins];
 if(mode==='filter'){selection.keyword=document.getElementById('kwInclude').value.trim();selection.excludeKeyword=document.getElementById('kwExclude').value.trim()}
 const quotaMode=document.getElementById('quotaMode').value;const gib=Number(document.getElementById('quotaGiB').value||0);
 const quotaRaw=document.getElementById('quotaGiB').value;
@@ -1983,7 +2018,6 @@ location.href='/admin/outputs';
 const diagOutputId=Number(document.getElementById('outId').value);
 async function runDiagnosis(){const box=document.getElementById('diagBox');if(!box)return;try{const j=await api('/admin/api/outputs/'+diagOutputId+'/test-pull',{method:'POST',body:'{}'});const cls=j.status===200?'ok':j.status===403?'err':'warn';box.innerHTML='<p style="margin:10px 0 4px"><span class="'+cls+'">HTTP '+j.status+'</span> · <strong>'+esc(j.reason||'ok')+'</strong></p><p class="sub" style="margin:2px 0">'+esc(j.detail||j.publicMsg||'')+'</p>'+(j.internalReason?'<p class="sub" style="margin:2px 0">内部原因：'+esc(j.internalReason)+'</p>':'')+((j.alerts&&j.alerts.length)?'<p class="warn" style="margin:4px 0">'+esc(j.alerts.join('；'))+'</p>':'')}catch(e){box.innerHTML='<p class=err>'+esc(e.message)+'</p>'}}
 document.getElementById('diagBtn').onclick=runDiagnosis;runDiagnosis();
-document.querySelectorAll('.pin-rebind').forEach(b=>b.onclick=()=>{const target=[...document.querySelectorAll('.pin-check')].find(x=>x.value===b.dataset.target);if(!target){alert('目标节点当前不可选，请刷新页面');return}[...document.querySelectorAll('.pin-check,.pin-check-stale')].filter(x=>x.value===b.dataset.stale).forEach(x=>{x.checked=false});target.checked=true;dirty=true;b.textContent='已勾选，记得保存'});
 `}} />
         </Shell>
     );

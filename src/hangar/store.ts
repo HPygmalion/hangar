@@ -454,6 +454,20 @@ export async function updateOutputColumns(db: D1DatabaseLike, id: number, fields
         .run();
 }
 
+export async function updateOutputPinMetaCas(
+    db: D1DatabaseLike,
+    id: number,
+    expectedVersion: number,
+    expectedSelectionJson: string,
+    nextSelectionJson: string
+): Promise<boolean> {
+    const row = await db.prepare(
+        `UPDATE outputs SET selection_json = ?, updated_at = ?
+         WHERE id = ? AND version = ? AND selection_json = ? RETURNING id`
+    ).bind(nextSelectionJson, nowSeconds(), id, expectedVersion, expectedSelectionJson).first<Row>();
+    return Boolean(row);
+}
+
 export async function updateOutputCas(
     db: D1DatabaseLike,
     id: number,

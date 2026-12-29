@@ -89,8 +89,9 @@ export function buildPinMeta(
         const rawNode = rawByKey.get(pin);
         const node = rawNode ?? byKey.get(pin);
         if (node) {
+            const rawName = typeof node.proxy?.tag === 'string' && node.proxy.tag ? node.proxy.tag : node.name;
             result[pin] = {
-                name: node.name,
+                name: rawName,
                 country: node.country,
                 proto: String(node.proxy.type ?? ''),
                 matchIndex: node.matchIndex,
@@ -144,6 +145,10 @@ async function loadSelectedNodesForSelection(db: D1DatabaseLike, selection: Outp
     for (const sourceId of selectionSourceIds(selection)) {
         const source = await getSource(db, sourceId, true);
         if (!source || Number(source.enabled) !== 1 || !source.nodes_json) continue;
+        const contentVersion = Number(source.content_version ?? 1);
+        const snapshotContentVersion = source.snapshot_content_version === undefined || source.snapshot_content_version === null
+            ? contentVersion : Number(source.snapshot_content_version);
+        if (snapshotContentVersion !== contentVersion) continue;
         hashes.push(`${sourceId}:${String(source.snapshot_hash ?? source.updated_at ?? '')}`);
         nodes.push(...(JSON.parse(String(source.nodes_json)) as NormalizedNode[]));
     }
