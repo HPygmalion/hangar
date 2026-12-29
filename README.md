@@ -43,9 +43,9 @@ Hangar 只面向 Cloudflare Workers。静态资源位于 `public/`，通过 Stat
 点击上方的 **Deploy to Cloudflare** 按钮，登录 Cloudflare 和 GitHub 后：
 
 1. 确认 Cloudflare 为你复制出的新仓库名称和 Worker 名称。
-2. 接受自动创建 D1 数据库（默认名 `hangar`）。
+2. 在 **Select D1 数据库** 中选择已有数据库，或选择 **+ 新建** 创建（建议命名 `hangar`）。
 3. 按页面提示填写 `ADMIN_PASSWORD`、`SESSION_SECRET` 和 `ENCRYPTION_KEY`。
-4. 点击部署。Cloudflare 会自动创建 D1、更新 `database_id`、执行 `migrations/` 中的迁移并部署 Worker。
+4. 点击部署。Cloudflare 会把选中的 D1 写入新仓库的 `wrangler.toml`，执行 `migrations/` 中的迁移并部署 Worker。
 5. 部署后如需自定义域名，打开 Worker → **Settings → Domains & Routes → Add → Custom Domain** 添加即可。
 
 该方式不需要在本机安装 Node.js 或 Wrangler。
