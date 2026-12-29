@@ -1,5 +1,6 @@
 # Cloudflare Worker name: hanger. D1 database name: hangar.
 # Copy to wrangler.toml, create your own D1 database, and replace the id.
+# Create D1 in the Cloudflare Dashboard or with `wrangler d1 create hangar`.
 #:schema node_modules/wrangler/config-schema.json
 name = "hanger"
 main = "src/worker.ts"

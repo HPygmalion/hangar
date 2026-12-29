@@ -26,21 +26,44 @@
 
 Hangar 只面向 Cloudflare Workers。静态资源位于 `public/`，通过 Static Assets 提供；`wrangler.toml.example` 给出完整的 D1、Cron 与资源绑定示例。
 
-## 快速部署
+## 部署
+
+### 方式 A：Cloudflare Dashboard（Fork 后自动构建）
+
+不想在本机安装 Wrangler 时，可以直接在 Cloudflare 控制台完成：
+
+1. **Fork 本项目**：在 GitHub Fork 本仓库。
+2. **创建 D1 并填写 `database_id`**：在 Cloudflare Dashboard 打开 **Workers & Pages → 存储和数据库（Storage & databases）→ D1 SQL database**，新建数据库 `hangar`（也可以使用其他名称）。复制该数据库的 Database ID，在你 Fork 的 `wrangler.toml` 中把 `[[d1_databases]]` 下的 `database_id` 改为这个 ID；如果数据库名称不是 `hangar`，同时修改 `database_name`。然后提交并推送。
+   - 如需修改 Worker 名称，同时修改 `wrangler.toml` 的 `name = "hanger"`。Cloudflare 创建的 Worker 名称必须与它完全一致。
+3. **初始化 D1 表结构**：首次部署前，按文件名顺序执行 `migrations/` 中的全部 SQL 文件（当前为 `0001_init.sql` 至 `0009_unverifiable_legacy_snapshot.sql`）。
+   - 全程使用控制台：打开 D1 数据库 → **Console**，依次粘贴每个文件的内容并执行。
+   - 或者只在这一步使用 CLI：在项目目录运行 `npx wrangler d1 migrations apply DB --remote`。
+4. **创建 Worker 并连接 Fork**：打开 **Workers & Pages → 创建应用程序（Create application）→ Continue with GitHub**，授权后选择你的 Fork。生产分支选 `main`，根目录保持 `/`，**Build command 留空**，**Deploy command 保持 `npx wrangler deploy`**，然后确认部署。之后每次向 `main` 推送都会自动构建并部署。
+   - `wrangler.toml` 会带上 `DB` 绑定、Static Assets 和每小时 Cron，不需要在控制台重复添加。
+5. **填写密钥**：部署完成后，打开这个 Worker → **Settings → Variables and Secrets → Add → Secret**，添加以下三项并保存部署：
+   - `ADMIN_PASSWORD`：管理员登录密码。
+   - `SESSION_SECRET`：会话签名密钥，可用 `openssl rand -hex 32` 或密码管理器生成 32 字节随机值。
+   - `ENCRYPTION_KEY`：订阅源加密密钥，用同样的方式生成 32 字节随机值。
+   - 这些是 **Worker 运行时密钥**，请填写在 **Variables and Secrets**，不要填到 Build variables and secrets。轮换所需的可选 `ENCRYPTION_KEY_PREV` 也在同一位置添加。
+6. **配置自定义域名（可选）**：打开 Worker → **Settings → Domains & Routes → Add → Custom Domain**，输入已托管在同一个 Cloudflare 账号下的域名（例如 `hangar.example.com`），确认添加。Cloudflare 会自动创建 DNS 记录并签发证书。暂时不绑定域名时可直接使用 `https://<Worker 名称>.<你的子域>.workers.dev`；若只想使用自定义域名，可在 `wrangler.toml` 中把 `workers_dev` 改为 `false` 后重新部署。
+7. **登录**：打开 `https://<你的域名或 workers.dev 地址>/login`，使用 `ADMIN_PASSWORD` 登录。
+
+> 仓库根目录的 `wrangler.toml` 默认使用全零占位 `database_id`，部署前必须替换为自己的 D1 ID。
+>
+> Worker 名称注意：仓库名是 `hangar`，但配置中的 Worker 名是 `hanger`。在 Dashboard 创建 Worker 时请把名称设为 `hanger`；如果 Dashboard 已创建为 `hangar` 或其他名字，就把 `wrangler.toml` 的 `name` 改成相同值后再部署。
+
+### 方式 B：Wrangler CLI（可选）
 
 前置条件：Node.js 20+、Cloudflare 账号。
 
 ```bash
 npm ci
-cp wrangler.toml.example wrangler.toml
 
-# 创建 D1，并把返回的 database_id 填入 wrangler.toml
-npx wrangler d1 create hangar
-
-# 应用数据库迁移
+# 如果尚未创建 D1，先运行下面的命令并把返回的 database_id 填入 wrangler.toml
+# npx wrangler d1 create hangar
 npx wrangler d1 migrations apply DB --remote
 
-# 设置三项必需密钥（不要把真实值写入仓库）
+# 生成并设置三项必需密钥（不要把真实值写入仓库）
 openssl rand -base64 24 | npx wrangler secret put ADMIN_PASSWORD
 openssl rand -hex 32 | npx wrangler secret put SESSION_SECRET
 openssl rand -hex 32 | npx wrangler secret put ENCRYPTION_KEY
@@ -48,7 +71,7 @@ openssl rand -hex 32 | npx wrangler secret put ENCRYPTION_KEY
 npm run deploy
 ```
 
-部署后访问 `https://<你的 Worker 域名>/login`，使用 `ADMIN_PASSWORD` 登录。`wrangler.toml.example` 默认启用 `workers_dev`，并注册每小时一次的 Cron（每次最多刷新 1 个到期源）。
+部署后访问 `https://<你的 Worker 域名>/login`，使用 `ADMIN_PASSWORD` 登录。也可以在部署后通过控制台配置自定义域名，步骤同方式 A。
 
 ### 本地开发
 
