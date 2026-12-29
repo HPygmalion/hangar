@@ -4,7 +4,7 @@ import { renderFromNodesAndTemplate } from './render.js';
 import {
     getOutputByPrevTokenHash, getOutputByTokenHash, getPrevCache, getSource, getTemplate,
     nowSeconds, periodKeyFor, quotaCount, recordPull, setPrevCache, tryConsumeQuota,
-    updateOutputColumns, type Row,
+    updateOutputColumns, updateOutputRenderCas, type Row,
 } from './store.js';
 import type { D1DatabaseLike, NormalizedNode, OutputFormat, TrafficInfo } from './types.js';
 
@@ -162,7 +162,8 @@ export async function handleSubPull(db: D1DatabaseLike, token: string, meta: Pul
         const seq = Number(output.render_seq ?? 0);
         const backoffUntil = Number(output.render_backoff_until ?? 0);
         const renderingStale = state === 'rendering' && (startedAt === 0 || now - startedAt > RENDER_LEASE_SECONDS);
-        const inBackoff = backoffUntil > now || (state === 'rendering' && !renderingStale);
+        const inferredBackoffUntil = renderingStale && startedAt > 0 && seq > 0 ? startedAt + backoffSeconds(seq) : 0;
+        const inBackoff = backoffUntil > now || inferredBackoffUntil > now || (state === 'rendering' && !renderingStale);
         if (!inBackoff && nodes.length > 0 && (template || format === 'v2ray')) {
             // Persist the render attempt BEFORE rendering so a hard kill can
             // be inferred (and backed off) by the next request.
@@ -181,7 +182,7 @@ export async function handleSubPull(db: D1DatabaseLike, token: string, meta: Pul
                     if (typeof output.rendered_cache === 'string' && output.rendered_cache.length > 0) {
                         await setPrevCache(db, outputId, String(output.cache_key ?? ''), String(output.rendered_cache), Number(output.cache_rendered_at ?? now));
                     }
-                    await updateOutputColumns(db, outputId, {
+                    await updateOutputRenderCas(db, outputId, {
                         rendered_cache: rendered,
                         cache_bytes: bytes,
                         cache_key: cacheKey,
@@ -189,15 +190,15 @@ export async function handleSubPull(db: D1DatabaseLike, token: string, meta: Pul
                         cache_rendered_at: now,
                         render_started_at: null,
                         render_backoff_until: null,
-                    });
+                    }, Number(claimed.render_seq));
                     body = rendered;
                     cachePath = 'lazy';
                 } catch (error) {
-                    await updateOutputColumns(db, outputId, {
+                    await updateOutputRenderCas(db, outputId, {
                         cache_state: 'dirty',
                         render_backoff_until: now + backoffSeconds(Number(claimed.render_seq)),
                         render_started_at: null,
-                    });
+                    }, Number(claimed.render_seq));
                     body = prevBody;
                     cachePath = prevBody ? 'prev' : 'none';
                     if (!body) {
@@ -219,6 +220,7 @@ export async function handleSubPull(db: D1DatabaseLike, token: string, meta: Pul
         }
     }
 
+    const userinfo = await userinfoHeader(db, output).catch(() => undefined);
     if (String(output.quota_mode) === 'pulls' && output.quota_limit) {
         const consumed = await tryConsumeQuota(db, outputId, periodKey, Number(output.quota_limit));
         if (!consumed) {
@@ -227,8 +229,8 @@ export async function handleSubPull(db: D1DatabaseLike, token: string, meta: Pul
         }
     }
 
-    await recordPull(db, { outputId, status: 'ok', cachePath, bytes: byteLength(body), ua: meta.ua, ip: meta.ip });
-    await updateOutputColumns(db, outputId, { last_pull_at: now });
+    try { await recordPull(db, { outputId, status: 'ok', cachePath, bytes: byteLength(body), ua: meta.ua, ip: meta.ip }); } catch { /* quota already consumed; delivery must not depend on logging */ }
+    try { await updateOutputColumns(db, outputId, { last_pull_at: now }); } catch { /* non-critical */ }
     const contentType = format === 'clash' ? 'text/yaml; charset=utf-8' : format === 'singbox' ? 'application/json; charset=utf-8' : 'text/plain; charset=utf-8';
-    return { status: 200, body, contentType, cachePath, subscriptionUserinfo: await userinfoHeader(db, output) };
+    return { status: 200, body, contentType, cachePath, subscriptionUserinfo: userinfo };
 }

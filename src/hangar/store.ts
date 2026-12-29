@@ -146,10 +146,7 @@ export async function createTemplate(db: D1DatabaseLike, input: PolicyTemplateIn
 
 export async function updateTemplate(db: D1DatabaseLike, id: number, input: PolicyTemplateInput, expectedVersion: number): Promise<Row | null> {
     const now = nowSeconds();
-    if (input.is_default) {
-        await db.prepare('UPDATE policy_templates SET is_default = 0 WHERE id != ?').bind(id).run();
-    }
-    return db.prepare(
+    const updated = await db.prepare(
         `UPDATE policy_templates SET name = ?, desc = ?, is_default = ?, base_preset = ?, group_by_country = ?, auto_select = ?,
          custom_rules_json = ?, version = version + 1, updated_at = ?
          WHERE id = ? AND version = ? RETURNING *`
@@ -158,6 +155,11 @@ export async function updateTemplate(db: D1DatabaseLike, id: number, input: Poli
         input.base_preset ?? 'balanced', input.group_by_country === false ? 0 : 1,
         input.auto_select === false ? 0 : 1, input.custom_rules_json ?? '[]', now, id, expectedVersion
     ).first<Row>();
+    if (!updated) return null;
+    if (input.is_default) {
+        await db.prepare('UPDATE policy_templates SET is_default = 0 WHERE id != ?').bind(id).run();
+    }
+    return updated;
 }
 
 export async function deleteTemplate(db: D1DatabaseLike, id: number): Promise<boolean> {
@@ -235,6 +237,25 @@ export async function updateOutputColumns(db: D1DatabaseLike, id: number, fields
         .run();
 }
 
+export async function updateOutputCas(db: D1DatabaseLike, id: number, fields: Record<string, unknown>, expectedVersion: number): Promise<Row | null> {
+    const entries = Object.entries(fields);
+    if (entries.length === 0) return getOutputById(db, id);
+    const assignments = entries.map(([key]) => `${key} = ?`).join(', ');
+    return db.prepare(`UPDATE outputs SET ${assignments}, updated_at = ? WHERE id = ? AND version = ? RETURNING *`)
+        .bind(...entries.map(([, value]) => value), nowSeconds(), id, expectedVersion)
+        .first<Row>();
+}
+
+export async function updateOutputRenderCas(db: D1DatabaseLike, id: number, fields: Record<string, unknown>, renderSeq: number): Promise<boolean> {
+    const entries = Object.entries(fields);
+    if (entries.length === 0) return true;
+    const assignments = entries.map(([key]) => `${key} = ?`).join(', ');
+    const row = await db.prepare(`UPDATE outputs SET ${assignments}, updated_at = ? WHERE id = ? AND render_seq = ? RETURNING id`)
+        .bind(...entries.map(([, value]) => value), nowSeconds(), id, renderSeq)
+        .first<Row>();
+    return Boolean(row);
+}
+
 export async function deleteOutput(db: D1DatabaseLike, id: number): Promise<void> {
     await db.batch([
         db.prepare('DELETE FROM output_cache_prev WHERE output_id = ?').bind(id),
@@ -289,11 +310,13 @@ export async function recordPull(db: D1DatabaseLike, input: {
         .run();
 }
 
-export async function listPulls(db: D1DatabaseLike, outputId?: number, limit = 100): Promise<Row[]> {
-    if (outputId) {
-        return all(db, 'SELECT * FROM pulls WHERE output_id = ? ORDER BY ts DESC, id DESC LIMIT ?', outputId, limit);
-    }
-    return all(db, 'SELECT * FROM pulls ORDER BY ts DESC, id DESC LIMIT ?', limit);
+export async function listPulls(db: D1DatabaseLike, outputId?: number, limit = 100, status?: string): Promise<Row[]> {
+    const conditions: string[] = [];
+    const params: unknown[] = [];
+    if (outputId) { conditions.push('output_id = ?'); params.push(outputId); }
+    if (status && status !== 'all') { conditions.push('status = ?'); params.push(status); }
+    const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
+    return all(db, `SELECT * FROM pulls ${where} ORDER BY ts DESC, id DESC LIMIT ?`, ...params, limit);
 }
 
 export async function cleanupPulls(db: D1DatabaseLike, cutoff: number, maxRows = 5000): Promise<number> {

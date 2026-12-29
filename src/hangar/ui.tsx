@@ -26,15 +26,12 @@ pre.code{background:var(--dark);color:#ECEEEF;padding:14px;border-radius:8px;ove
 .mono{font-family:ui-monospace,Menlo,monospace;word-break:break-all}.grid2{display:grid;grid-template-columns:1fr 1fr;gap:14px}
 .tabs{display:flex;gap:8px;margin-bottom:14px}.tabs a{padding:6px 12px;border:1px solid var(--edge);border-radius:6px;text-decoration:none;background:var(--card)}.tabs a.on{background:var(--dark);color:#fff;border-color:var(--dark)}
 .step{display:none}.step.on{display:block}.stepdots{display:flex;gap:8px;margin-bottom:14px}.stepdots span{padding:5px 12px;border-radius:99px;border:1px solid var(--edge);background:var(--card)}.stepdots span.on{background:var(--dark);color:#fff}
-@media(max-width:760px){.shell{flex-direction:column}.side{width:auto;flex:none;flex-direction:row;flex-wrap:wrap;align-items:center}.side .foot{display:none}.main{padding:18px 14px}.grid2{grid-template-columns:1fr}}
+@media(max-width:760px){.shell{flex-direction:column}.side{width:auto;flex:none;flex-direction:row;flex-wrap:wrap;align-items:center;padding:10px 12px}.logo{margin:0 8px 0 0}.nav{display:flex;flex-wrap:wrap;gap:4px}.nav a{padding:6px 9px}.side .foot{margin:0 0 0 auto}.main{padding:16px 12px;min-width:0}.main h1{font-size:21px}.grid2{grid-template-columns:1fr}table.t{display:block;overflow-x:auto;white-space:nowrap}table.t td,table.t th{white-space:nowrap}.row>*{min-width:140px}pre.code{max-width:100%}}
 `;
 
 export function HangarLogo() {
     return (
-        <svg width="28" height="26" viewBox="0 0 28 26" aria-hidden="true">
-            <path d="M0 24V13C0 6 6 1 14 1s14 5 14 12v11h-6V14c0-4.5-3.5-8-8-8s-8 3.5-8 8v10z" fill="#1A2127" />
-            <rect x="12.2" y="12" width="3.6" height="12" fill="#F8C800" />
-        </svg>
+        <img src="/hangar-icon.svg" width="28" height="28" alt="" />
     );
 }
 
@@ -77,12 +74,12 @@ export function Shell(props: { title: string; active: string; bare?: boolean; ch
                             {item('/admin/pulls', 'pulls', '拉取记录')}
                         </nav>
                         <div class="foot">
-                            <button class="btn ghost small" id="logoutBtn" type="button">退出登录</button>
+                            <button class="btn ghost small logout-btn" type="button">退出登录</button>
                         </div>
                     </aside>
                     <main class="main">{props.children}</main>
                 </div>
-                <script dangerouslySetInnerHTML={{ __html: `document.getElementById('logoutBtn')?.addEventListener('click',async()=>{await fetch('/admin/api/session',{method:'DELETE'});location.href='/login'})`}} />
+                <script dangerouslySetInnerHTML={{ __html: `document.querySelectorAll('.logout-btn').forEach(b=>b.addEventListener('click',async()=>{await fetch('/admin/api/session',{method:'DELETE'});location.href='/login'}))`}} />
             </body>
         </html>
     );

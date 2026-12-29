@@ -16,6 +16,7 @@ import {
     ensureSeedTemplates, getOutputById, getSource, getTemplate, listOutputs, listPulls, listSources, listTemplates,
     markOutputsDirtyForTemplate, nowSeconds, quotaCount, reserveLoginAttempt, resetLoginFailures,
     templateReferenceCount, updateOutputColumns, updateSource, updateTemplate, periodKeyFor, type Row,
+    updateOutputCas,
 } from './store.js';
 import { CLIENT_SCRIPT, CountryBadge, HangarLogo, Shell } from './ui.js';
 import type { D1DatabaseLike, HangarEnv, HangarSourceOperator, NormalizedNode, OutputFormat } from './types.js';
@@ -84,7 +85,7 @@ async function loadNodesForSelection(db: D1DatabaseLike, selection: { sources?: 
     const nodes: NormalizedNode[] = [];
     for (const sourceId of (selection.sources ?? []).map(Number)) {
         const source = await getSource(db, sourceId, true);
-        if (!source?.nodes_json) continue;
+        if (!source || Number(source.enabled) !== 1 || !source.nodes_json) continue;
         nodes.push(...(JSON.parse(String(source.nodes_json)) as NormalizedNode[]));
     }
     if (selection.mode === 'pins' && Array.isArray(selection.pins)) {
@@ -97,6 +98,31 @@ async function loadNodesForSelection(db: D1DatabaseLike, selection: { sources?: 
         if (selection.excludeKeyword) result = result.filter(node => !node.name.includes(selection.excludeKeyword!));
     }
     return result;
+}
+
+export type OutputDerivedStatus = 'ok' | 'disabled' | 'quota_exceeded' | 'no_nodes' | 'prev_cache';
+
+export async function deriveOutputStatus(db: D1DatabaseLike, output: Row): Promise<{ status: OutputDerivedStatus; nodeCount: number; detail: string }> {
+    if (Number(output.enabled) !== 1) return { status: 'disabled', nodeCount: 0, detail: '已停用' };
+    if (String(output.quota_mode) === 'pulls' && output.quota_limit) {
+        const count = await quotaCount(db, Number(output.id), periodKeyFor(String(output.quota_period ?? 'monthly')));
+        if (count >= Number(output.quota_limit)) return { status: 'quota_exceeded', nodeCount: 0, detail: `拉取次数已达上限 ${count}/${Number(output.quota_limit)}` };
+    }
+    if (String(output.quota_mode) === 'upstream' && output.quota_limit_bytes && output.userinfo_source_id) {
+        const source = await getSource(db, Number(output.userinfo_source_id), true);
+        try {
+            const traffic = source?.traffic_json ? JSON.parse(String(source.traffic_json)) as { upload?: number; download?: number } : null;
+            if (source && Number(source.enabled) === 1 && traffic && !source.traffic_stale_at && (traffic.upload ?? 0) + (traffic.download ?? 0) >= Number(output.quota_limit_bytes)) {
+                return { status: 'quota_exceeded', nodeCount: 0, detail: '上游用量已达软限' };
+            }
+        } catch { /* fall through */ }
+    }
+    let selection: { sources?: number[]; mode?: string; pins?: string[]; keyword?: string; excludeKeyword?: string } = {};
+    try { selection = JSON.parse(String(output.selection_json ?? '{}')); } catch { selection = {}; }
+    const nodes = await loadNodesForSelection(db, selection);
+    if (nodes.length === 0) return { status: 'no_nodes', nodeCount: 0, detail: '无可用节点（来源停用或选择为空）' };
+    if (String(output.cache_state ?? '') !== 'clean') return { status: 'prev_cache', nodeCount: nodes.length, detail: '缓存待更新，下次拉取将重新生成' };
+    return { status: 'ok', nodeCount: nodes.length, detail: '正常' };
 }
 
 export function createHangarApp(deps: { fetchText?: typeof safeFetchText } = {}) {
@@ -157,11 +183,14 @@ export function createHangarApp(deps: { fetchText?: typeof safeFetchText } = {})
         const env = c.env as HangarEnv;
         if (!secretsReady(env)) return jsonError(c, 401, 'Hangar is not configured');
         const origin = c.req.header('origin');
-        if (origin) {
-            try {
-                if (new URL(origin).host !== new URL(c.req.url).host) return jsonError(c, 403, 'Cross-origin login is not allowed');
-            } catch { return jsonError(c, 403, 'Invalid origin'); }
-        }
+        if (!origin) return jsonError(c, 403, 'Missing Origin header');
+        try {
+            const originUrl = new URL(origin);
+            const requestUrl = new URL(c.req.url);
+            if (originUrl.protocol !== requestUrl.protocol || originUrl.host !== requestUrl.host) {
+                return jsonError(c, 403, 'Cross-origin login is not allowed');
+            }
+        } catch { return jsonError(c, 403, 'Invalid origin'); }
         const db = env.DB!;
         const ip = c.req.header('CF-Connecting-IP') ?? c.req.header('X-Forwarded-For')?.split(',')[0]?.trim() ?? 'unknown';
         const ipHash = (await sha256Hex(ip)).slice(0, 32);
@@ -197,12 +226,14 @@ export function createHangarApp(deps: { fetchText?: typeof safeFetchText } = {})
         const sources = await listSources(db);
         const outputs = await listOutputs(db);
         const pulls = await listPulls(db, undefined, 5);
+        const statuses = new Map<number, Awaited<ReturnType<typeof deriveOutputStatus>>>();
+        for (const output of outputs) statuses.set(Number(output.id), await deriveOutputStatus(db, output));
         const pending = sources.filter(s => s.status === 'pending_review');
-        const stopped = outputs.filter(o => Number(o.enabled) !== 1);
+        const stopped = outputs.filter(o => ['disabled', 'quota_exceeded', 'no_nodes'].includes(statuses.get(Number(o.id))?.status ?? 'ok'));
         const stale = sources.filter(s => s.traffic_stale_at);
         const totalNodes = sources.reduce((sum, s) => sum + Number(s.node_count ?? 0), 0);
         const budget = dailyBudget(sources);
-        return c.html(await renderOverview(c, { sources, outputs, pulls, pending, stopped, stale, totalNodes, budget }));
+        return c.html(await renderOverview(c, { sources, outputs, pulls, pending, stopped, stale, totalNodes, budget, statuses }));
     });
 
     app.get('/admin/sources', async (c) => {
@@ -228,7 +259,9 @@ export function createHangarApp(deps: { fetchText?: typeof safeFetchText } = {})
     app.get('/admin/outputs', async (c) => {
         const db = (c.env as HangarEnv).DB!;
         const outputs = await listOutputs(db);
-        return c.html(renderOutputsPage(outputs));
+        const statuses = new Map<number, Awaited<ReturnType<typeof deriveOutputStatus>>>();
+        for (const output of outputs) statuses.set(Number(output.id), await deriveOutputStatus(db, output));
+        return c.html(renderOutputsPage(outputs, statuses));
     });
 
     app.get('/admin/outputs/new', async (c) => {
@@ -256,7 +289,7 @@ export function createHangarApp(deps: { fetchText?: typeof safeFetchText } = {})
     app.get('/admin/pulls', async (c) => {
         const db = (c.env as HangarEnv).DB!;
         const filter = c.req.query('status') ?? 'all';
-        const pulls = await listPulls(db, undefined, 200);
+        const pulls = await listPulls(db, undefined, 200, filter !== 'all' ? filter : undefined);
         return c.html(renderPullsPage(pulls, filter));
     });
 
@@ -265,11 +298,16 @@ export function createHangarApp(deps: { fetchText?: typeof safeFetchText } = {})
         const db = (c.env as HangarEnv).DB!;
         const sources = await listSources(db);
         const outputs = await listOutputs(db);
+        let stoppedOutputs = 0;
+        for (const output of outputs) {
+            const derived = await deriveOutputStatus(db, output);
+            if (['disabled', 'quota_exceeded', 'no_nodes'].includes(derived.status)) stoppedOutputs += 1;
+        }
         return c.json({
             sources: sources.length,
             outputs: outputs.length,
             pendingReview: sources.filter(s => s.status === 'pending_review').length,
-            stoppedOutputs: outputs.filter(o => Number(o.enabled) !== 1).length,
+            stoppedOutputs,
             staleTraffic: sources.filter(s => s.traffic_stale_at).length,
             dailyBudget: Math.round(dailyBudget(sources) * 10) / 10,
             dailyBudgetLimit: 24,
@@ -368,6 +406,7 @@ export function createHangarApp(deps: { fetchText?: typeof safeFetchText } = {})
         if (!body || !Array.isArray(body.operators)) return jsonError(c, 400, 'operators array is required');
         const source = await getSource(db, id, true);
         if (!source) return jsonError(c, 404, 'Source not found');
+        if (source.status === 'pending_review') return jsonError(c, 409, '该源有待确认快照，请先接受或丢弃再修改处理规则');
         // Validate the chain against current nodes before persisting it.
         try {
             const current = source.nodes_json ? JSON.parse(String(source.nodes_json)) as NormalizedNode[] : [];
@@ -456,19 +495,20 @@ export function createHangarApp(deps: { fetchText?: typeof safeFetchText } = {})
         const db = (c.env as HangarEnv).DB!;
         const body = await readJson<{ templateId?: number; base_preset?: string; group_by_country?: boolean; auto_select?: boolean; custom_rules_json?: string; customRules?: unknown; sourceIds?: number[] }>(c).catch(() => null);
         if (!body) return jsonError(c, 400, 'Invalid JSON body');
-        let templateRow: Row | null = body.templateId ? await getTemplate(db, Number(body.templateId)) : null;
-        const template = templateRow ? {
+        const hasDraft = body.base_preset !== undefined || body.group_by_country !== undefined || body.auto_select !== undefined
+            || body.custom_rules_json !== undefined || body.customRules !== undefined;
+        const templateRow: Row | null = body.templateId ? await getTemplate(db, Number(body.templateId)) : null;
+        const template = !hasDraft && templateRow ? {
             base_preset: String(templateRow.base_preset ?? 'balanced'),
             group_by_country: Number(templateRow.group_by_country ?? 1) === 1,
             auto_select: Number(templateRow.auto_select ?? 1) === 1,
             custom_rules_json: String(templateRow.custom_rules_json ?? '[]'),
         } : {
-            base_preset: body.base_preset ?? 'balanced',
-            group_by_country: body.group_by_country !== false,
-            auto_select: body.auto_select !== false,
-            custom_rules_json: body.custom_rules_json ?? JSON.stringify(body.customRules ?? []),
+            base_preset: body.base_preset ?? (templateRow ? String(templateRow.base_preset ?? 'balanced') : 'balanced'),
+            group_by_country: body.group_by_country !== undefined ? body.group_by_country : (templateRow ? Number(templateRow.group_by_country ?? 1) === 1 : true),
+            auto_select: body.auto_select !== undefined ? body.auto_select : (templateRow ? Number(templateRow.auto_select ?? 1) === 1 : true),
+            custom_rules_json: body.custom_rules_json ?? (body.customRules !== undefined ? JSON.stringify(body.customRules) : (templateRow ? String(templateRow.custom_rules_json ?? '[]') : '[]')),
         };
-        void templateRow;
         const sourceIds = body.sourceIds ?? (await listSources(db)).filter(s => Number(s.enabled) === 1).map(s => Number(s.id));
         const nodes = await loadNodesForSelection(db, { sources: sourceIds, mode: 'all' });
         return c.json({ groups: previewGroupPlan(nodes, template), nodeCount: nodes.length });
@@ -585,9 +625,14 @@ export function createHangarApp(deps: { fetchText?: typeof safeFetchText } = {})
             }
         }
         if (body.selection !== undefined) {
-            const selectedNodes = await loadNodesForSelection(db, body.selection as { sources?: number[]; mode?: string; pins?: string[]; keyword?: string; excludeKeyword?: string });
+            const nextSelection = body.selection as { sources?: number[]; mode?: string; pins?: string[]; keyword?: string; excludeKeyword?: string };
+            const selectedNodes = await loadNodesForSelection(db, nextSelection);
             if (selectedNodes.length > HANGAR_LIMITS.maxOutputNodes) {
                 return jsonError(c, 400, `Output selection exceeds the ${HANGAR_LIMITS.maxOutputNodes}-node limit`, { count: selectedNodes.length });
+            }
+            if (selectedNodes.length === 0) {
+                const retainedStalePins = nextSelection.mode === 'pins' && Array.isArray(nextSelection.pins) && nextSelection.pins.length > 0;
+                if (!retainedStalePins) return jsonError(c, 400, 'Selection matches zero nodes');
             }
         }
         const fields: Record<string, unknown> = { version: Number(existing.version) + 1, cache_state: 'dirty' };
@@ -601,8 +646,8 @@ export function createHangarApp(deps: { fetchText?: typeof safeFetchText } = {})
         if (body.quotaLimitBytes !== undefined) fields.quota_limit_bytes = body.quotaLimitBytes ? Math.floor(Number(body.quotaLimitBytes)) : null;
         if (body.userinfoMode !== undefined) fields.userinfo_mode = String(body.userinfoMode);
         if (body.userinfoSourceId !== undefined) fields.userinfo_source_id = body.userinfoSourceId ? Number(body.userinfoSourceId) : null;
-        await updateOutputColumns(db, id, fields);
-        const updated = await getOutputById(db, id);
+        const updated = await updateOutputCas(db, id, fields, Number(existing.version));
+        if (!updated) return jsonError(c, 409, 'Output changed elsewhere, reload before saving');
         if (updated) {
             const { token_hash, prev_token_hash, rendered_cache, ...safeOutput } = updated as Row & { token_hash?: string; prev_token_hash?: string; rendered_cache?: string };
             void token_hash; void prev_token_hash; void rendered_cache;
@@ -661,22 +706,21 @@ export function createHangarApp(deps: { fetchText?: typeof safeFetchText } = {})
         const db = (c.env as HangarEnv).DB!;
         const output = await getOutputById(db, Number(c.req.param('id')));
         if (!output) return jsonError(c, 404, 'Output not found');
-        if (Number(output.enabled) !== 1) return c.json({ status: 403, reason: 'disabled', publicMsg: 'Subscription disabled', internalReason: 'disabled' });
-        const periodKey = periodKeyFor(String(output.quota_period ?? 'monthly'));
-        if (String(output.quota_mode) === 'pulls' && output.quota_limit && (await quotaCount(db, Number(output.id), periodKey)) >= Number(output.quota_limit)) {
-            return c.json({ status: 403, reason: 'quota_exceeded', publicMsg: 'Subscription quota exceeded', internalReason: 'pull quota reached' });
+        const derived = await deriveOutputStatus(db, output);
+        if (derived.status === 'disabled') return c.json({ status: 403, reason: 'disabled', publicMsg: 'Subscription disabled', internalReason: 'disabled' });
+        if (derived.status === 'quota_exceeded') return c.json({ status: 403, reason: 'quota_exceeded', publicMsg: 'Subscription quota exceeded', internalReason: derived.detail });
+        if (derived.status === 'no_nodes') return c.json({ status: 503, reason: 'no_nodes', publicMsg: 'No nodes available', internalReason: 'selection matched zero enabled nodes' });
+        if (String(output.format) !== 'v2ray' && output.policy_template_id && !(await getTemplate(db, Number(output.policy_template_id)))) {
+            return c.json({ status: 503, reason: 'missing_policy_template', publicMsg: 'Subscription is misconfigured', internalReason: 'policy template missing' });
         }
-        const selection = JSON.parse(String(output.selection_json ?? '{}')) as { sources?: number[]; mode?: string; pins?: string[] };
-        const nodes = await loadNodesForSelection(db, selection);
-        if (nodes.length === 0) return c.json({ status: 503, reason: 'no_nodes', publicMsg: 'No nodes available', internalReason: 'selection matched zero nodes' });
-        return c.json({ status: 200, reason: 'ok', nodeCount: nodes.length, cacheState: String(output.cache_state ?? '') });
+        return c.json({ status: 200, reason: 'ok', nodeCount: derived.nodeCount, cacheState: String(output.cache_state ?? ''), detail: derived.detail });
     });
 
     app.get('/admin/api/pulls', async (c) => {
         const db = (c.env as HangarEnv).DB!;
         const status = c.req.query('status');
-        const pulls = await listPulls(db, undefined, 200);
-        return c.json({ pulls: status && status !== 'all' ? pulls.filter(p => String(p.status) === status) : pulls });
+        const pulls = await listPulls(db, undefined, 200, status && status !== 'all' ? status : undefined);
+        return c.json({ pulls });
     });
 
     app.get('/sub/:token', async (c) => {
@@ -716,8 +760,9 @@ function trafficText(source: Row): string {
 
 async function renderOverview(c: Context<AppEnv>, data: {
     sources: Row[]; outputs: Row[]; pulls: Row[]; pending: Row[]; stopped: Row[]; stale: Row[]; totalNodes: number; budget: number;
+    statuses: Map<number, { status: OutputDerivedStatus; nodeCount: number; detail: string }>;
 }) {
-    const { sources, outputs, pulls, pending, stopped, stale, totalNodes, budget } = data;
+    const { sources, outputs, pulls, pending, stopped, stale, totalNodes, budget, statuses } = data;
     const firstRun = sources.length === 0;
     return (
         <Shell title="总览" active="overview">
@@ -747,14 +792,14 @@ async function renderOverview(c: Context<AppEnv>, data: {
                     <h3 style="margin-top:0">需要处理</h3>
                     {pending.map(source => <p><span class="warn">有毒快照待确认</span>：{String(source.name)} <a href={`/admin/sources/${source.id}`}>去处理 →</a></p>)}
                     {stale.map(source => <p><span class="warn">用量信息已过期</span>：{String(source.name)}</p>)}
-                    {stopped.map(output => <p><span class="err">出口已停发</span>：{String(output.name)} <a href="/admin/outputs">查看 →</a></p>)}
+                    {stopped.map(output => <p><span class="err">出口已停发</span>：{String(output.name)} <span class="sub">（{statuses.get(Number(output.id))?.detail ?? ''}）</span> <a href="/admin/outputs">查看 →</a></p>)}
                     {pending.length + stale.length + stopped.length === 0 && <p class="ok">目前没有需要处理的问题。</p>}
                 </div>
             </div>
             <div class="card">
                 <h3 style="margin-top:0">订阅出口</h3>
                 {outputs.map(output => (
-                    <p><strong>{String(output.name)}</strong> <span class="sub">{String(output.format)} · {String(output.template_name ?? '未绑定模板')} · {Number(output.node_count ?? 0) ? '' : ''}尾号 …{String(output.token_hint ?? '')}</span></p>
+                    <p><strong>{String(output.name)}</strong> <span class="sub">{String(output.format)} · {String(output.template_name ?? '未绑定模板')} · {statuses.get(Number(output.id))?.nodeCount ?? 0} 个节点 · 尾号 …{String(output.token_hint ?? '')} · {statuses.get(Number(output.id))?.detail ?? ''}</span></p>
                 ))}
                 {outputs.length === 0 && <p class="sub">还没有出口。 <a href="/admin/outputs/new">新建出口 →</a></p>}
             </div>
@@ -768,10 +813,24 @@ async function renderOverview(c: Context<AppEnv>, data: {
 }
 
 function renderSourcesPage(sources: Row[], budget: number) {
+    const usedHours = new Set<number>();
+    for (const source of sources) {
+        if (Number(source.next_due_at ?? 0) > 0) usedHours.add(new Date(Number(source.next_due_at) * 1000).getHours());
+        if (Number(source.last_fetch_at ?? 0) > 0) usedHours.add(new Date(Number(source.last_fetch_at) * 1000).getHours());
+    }
     return (
         <Shell title="订阅源" active="sources">
             <h1>订阅源</h1>
-            <p class="lead">机场订阅和自建节点都从这里进来。今天的自动刷新预计 {Math.round(budget * 10) / 10} 次，预算上限 24 次/天，超出只是顺延，不会拦截保存。{budget > 24 && <span class="warn">已超出预算，Cron 仍按每小时 1 个源顺延执行。</span>}</p>
+            <p class="lead">机场订阅和自建节点都从这里进来。今天的自动刷新预计 {Math.round(budget * 10) / 10} 次，预算上限 24 次/天，超出只是顺延，不会拦截保存。{budget > 20 && budget <= 24 && <span class="warn">已接近 24 次预算上限，部分刷新可能顺延。</span>}{budget > 24 && <span class="warn">已超出预算，Cron 仍按每小时 1 个源顺延执行。</span>}</p>
+            <div class="card">
+                <strong>今天的自动刷新</strong>
+                <div class="row" style="margin-top:8px;flex-wrap:nowrap;overflow-x:auto">
+                    {Array.from({ length: 24 }, (_, hour) => (
+                        <span key={hour} title={`${hour}:00`} style={`flex:1;min-width:22px;text-align:center;padding:4px 0;border-radius:4px;font-size:11px;${usedHours.has(hour) ? 'background:#2A3137;color:#fff' : 'background:#F6F7F8;color:#56616A;border:1px solid #D5DADD'}`}>{hour}</span>
+                    ))}
+                </div>
+                <p class="sub" style="margin:6px 0 0">深色格子为已发生或即将到期的刷新时段；Cron 每小时最多刷新 1 个到期源。</p>
+            </div>
             <div class="card">
                 <h3 style="margin-top:0">添加订阅源</h3>
                 <div class="row">
@@ -802,6 +861,7 @@ function renderSourcesPage(sources: Row[], budget: number) {
             </table>
             <script dangerouslySetInnerHTML={{ __html: CLIENT_SCRIPT + `
 document.getElementById('addSourceBtn').onclick=async()=>{const m=document.getElementById('srcMsg');try{const j=await api('/admin/api/sources',{method:'POST',body:JSON.stringify({name:document.getElementById('srcName').value,kind:document.getElementById('srcKind').value,payload:document.getElementById('srcPayload').value,refreshMinutes:Number(document.getElementById('srcRefresh').value||0)})});m.innerHTML='<span class=ok>已保存，刷新结果：'+esc(j.refresh.status)+(j.refresh.nodeCount!==undefined?'，'+j.refresh.nodeCount+' 个节点':'')+(j.refresh.error?'，'+esc(j.refresh.error):'')+'</span>'+(j.overBudget?' <span class=warn>今日预计 '+j.dailyBudget+' 次，已超 24 次预算，将顺延。</span>':'');setTimeout(()=>location.reload(),900)}catch(e){m.innerHTML='<span class=err>'+esc(e.message)+'</span>'}};
+document.getElementById('srcKind').onchange=e=>{document.getElementById('srcRefresh').value=e.target.value==='self'?'0':'360'};
 document.querySelectorAll('.refresh-btn').forEach(b=>b.onclick=async()=>{b.disabled=true;try{const j=await api('/admin/api/sources/'+b.dataset.id+'/refresh',{method:'POST',body:'{}'});location.reload()}catch(e){alert(e.message);b.disabled=false}});
 document.querySelectorAll('.src-del').forEach(b=>b.onclick=async()=>{if(!confirm('确定删除这个订阅源？其节点将不再进入任何出口。'))return;try{await api('/admin/api/sources/'+b.dataset.id,{method:'DELETE'});location.reload()}catch(e){alert(e.message)}});
 `}} />
@@ -932,7 +992,7 @@ document.getElementById('tplPreviewBtn').onclick=async()=>{const box=document.ge
     );
 }
 
-function renderOutputsPage(outputs: Row[]) {
+function renderOutputsPage(outputs: Row[], statuses: Map<number, { status: OutputDerivedStatus; nodeCount: number; detail: string }>) {
     return (
         <Shell title="订阅出口" active="outputs">
             <h1>订阅出口</h1>
@@ -943,7 +1003,7 @@ function renderOutputsPage(outputs: Row[]) {
                     {outputs.map(output => (
                         <tr>
                             <td><strong>{String(output.name)}</strong></td>
-                            <td>{Number(output.enabled) === 1 ? <span class="ok">正常</span> : <span class="err">已停发</span>}<div class="sub">缓存 {String(output.cache_state ?? '')}</div></td>
+                            <td>{statuses.get(Number(output.id))?.status === 'ok' ? <span class="ok">正常</span> : statuses.get(Number(output.id))?.status === 'prev_cache' ? <span class="warn">待更新</span> : <span class="err">已停发</span>}<div class="sub">{statuses.get(Number(output.id))?.detail ?? ''} · 缓存 {String(output.cache_state ?? '')}</div></td>
                             <td>{String(output.format)} · {String(output.template_name ?? '不使用模板')}</td>
                             <td>{output.quota_mode === 'pulls' ? `拉取 ${String(output.quota_limit ?? '')} 次（${String(output.quota_period ?? '')}）` : output.quota_mode === 'upstream' ? '跟随机场用量' : '不限制'}</td>
                             <td>{fmtTime(output.last_pull_at)}</td>
@@ -970,7 +1030,7 @@ document.querySelectorAll('.out-act').forEach(b=>b.onclick=async()=>{const id=b.
 try{
 if(b.dataset.act==='preview'){const j=await api('/admin/api/outputs/'+id+'/preview',{method:'POST',body:'{}'});document.getElementById('previewBox').style.display='block';document.getElementById('previewText').textContent=j.text;window.scrollTo(0,document.body.scrollHeight)}
 else if(b.dataset.act==='test-pull'){const j=await api('/admin/api/outputs/'+id+'/test-pull',{method:'POST',body:'{}'});show('<p>诊断：HTTP '+j.status+' · '+(j.reason||'')+' · '+esc(j.publicMsg||'')+' <span class=sub>'+esc(j.internalReason||'')+'</span></p>')}
-else if(b.dataset.act==='regenerate-token'){if(!confirm('重新生成后旧链接立即失效（7 天内返回 410），继续？'))return;const j=await api('/admin/api/outputs/'+id+'/regenerate-token',{method:'POST',body:'{}'});show('<p class=warn>新链接只显示一次，请立即复制保存：</p><p class=mono><a href="'+esc(j.url)+'">'+esc(j.url)+'</a></p>')}
+else if(b.dataset.act==='regenerate-token'){if(!confirm('重新生成后旧链接立即失效（7 天内返回 410），继续？'))return;const j=await api('/admin/api/outputs/'+id+'/regenerate-token',{method:'POST',body:'{}'});const abs=new URL(j.url,location.origin).href;show('<p class=warn>新链接只显示一次，请立即复制保存，关闭后将无法再次查看：</p><p class=mono><a href="'+esc(abs)+'">'+esc(abs)+'</a></p><button class="btn small regen-copy" type="button" data-url="'+esc(abs)+'">复制链接</button>');box.querySelector('.regen-copy')?.addEventListener('click',async ev=>{try{await navigator.clipboard.writeText(abs);ev.currentTarget.textContent='已复制'}catch{}})}
 else if(b.dataset.act==='toggle'){const cur=await api('/admin/api/outputs/'+id);await api('/admin/api/outputs/'+id,{method:'PUT',body:JSON.stringify({version:Number(cur.output.version),enabled:b.dataset.enabled!=='1'})});location.reload()}
 else if(b.dataset.act==='delete'){if(!confirm('确定删除这个出口？'))return;await api('/admin/api/outputs/'+id,{method:'DELETE'});location.reload()}
 }catch(e){show('<p class=err>'+esc(e.message)+'</p>')}});
@@ -1034,6 +1094,11 @@ function gotoStep(n){document.querySelectorAll('.step').forEach(s=>s.classList.t
 document.querySelectorAll('[data-back]').forEach(b=>b.onclick=()=>gotoStep(Number(b.dataset.back)));
 async function loadNodes(){const ids=[...document.querySelectorAll('.src-check:checked')].map(x=>Number(x.value));const j=await api('/admin/api/nodes');const pool=j.nodes.filter(n=>ids.includes(n.sourceId));const box=document.getElementById('nodePool');if(!pool.length){box.innerHTML='<span class=sub>暂无可选节点</span>';return}box.innerHTML=pool.map((n,i)=>'<label style="color:var(--ink);display:block"><input type=checkbox class=pin-check value="'+esc(n.nodeKey)+'" style="width:auto" /> <span class=badge>'+esc(n.country)+'</span> '+esc(n.name)+' <span class=sub>'+esc(n.proto)+' · '+esc(n.sourceName)+'</span></label>').join('')}
 document.querySelectorAll('.src-check').forEach(x=>x.onchange=loadNodes);loadNodes();
+function syncNewOutputFields(){const f=document.getElementById('outFormat').value;const tpl=document.getElementById('outTemplate');tpl.disabled=f==='v2ray';tpl.closest('div')?.querySelector('label')&&(tpl.previousElementSibling&&(tpl.previousElementSibling.style.opacity=f==='v2ray'?'0.5':'1'));
+const q=document.getElementById('quotaMode').value;const showPulls=q==='pulls',showUp=q==='upstream';document.getElementById('quotaLimit').closest('div').style.display=showPulls?'':'none';document.getElementById('quotaPeriod').closest('div').style.display=showPulls?'':'none';document.getElementById('quotaGiB').closest('div').style.display=showUp?'':'none'}
+document.getElementById('outFormat').onchange=syncNewOutputFields;document.getElementById('quotaMode').onchange=syncNewOutputFields;syncNewOutputFields();
+const firstAirport=document.querySelector('#userinfoSource option[value]:not([value=""])');if(firstAirport){document.getElementById('userinfoMode').value='pinned';document.getElementById('userinfoSource').value=firstAirport.value}
+window.addEventListener('beforeunload',e=>{if(document.querySelector('.step[data-step="4"]')?.classList.contains('on')){e.preventDefault()}});
 document.getElementById('toStep2').onclick=()=>{if(!document.querySelector('.src-check:checked')){alert('至少选择一个订阅源');return}gotoStep(2)};
 document.getElementById('toStep3').onclick=()=>{if(!document.getElementById('outName').value.trim()){alert('请填写出口名称');return}gotoStep(3)};
 document.getElementById('createOutBtn').onclick=async()=>{const m=document.getElementById('outMsg');try{
@@ -1058,6 +1123,8 @@ function renderOutputEditPage(output: Row, sources: Row[], templates: Row[], all
     const selectedSources = new Set((selection.sources ?? []).map(Number));
     const pins = new Set(selection.pins ?? []);
     const mode = selection.mode ?? 'all';
+    const currentKeys = new Set(allNodes.map(node => node.nodeKey));
+    const stalePins = [...pins].filter(pin => !currentKeys.has(pin));
     const gib = output.quota_limit_bytes ? (Number(output.quota_limit_bytes) / 1073741824).toFixed(2) : '50';
     return (
         <Shell title="编辑出口" active="outputs">
@@ -1091,6 +1158,18 @@ function renderOutputEditPage(output: Row, sources: Row[], templates: Row[], all
                     ))}
                     {allNodes.length === 0 && <p class="sub">暂无可选节点。</p>}
                 </div>
+                {stalePins.length > 0 && (
+                    <div>
+                        <h3>已失效的手选节点（{stalePins.length}）</h3>
+                        <p class="sub">这些节点当前不在任何启用源中。默认保留选择，节点恢复后会自动重新命中；取消勾选才会移除。</p>
+                        {stalePins.map(pin => (
+                            <label style="color:var(--ink);display:block">
+                                <input type="checkbox" class="pin-check-stale" value={pin} checked style="width:auto" />{' '}
+                                <span class="warn">已失效</span> <span class="mono">{pin.slice(0, 12)}…</span>
+                            </label>
+                        ))}
+                    </div>
+                )}
                 <h3>用量与配额</h3>
                 <div class="row">
                     <div><label>限额方式</label>
@@ -1117,14 +1196,17 @@ function renderOutputEditPage(output: Row, sources: Row[], templates: Row[], all
                 <p><button class="btn yellow" id="saveOutBtn" type="button">保存修改</button> <a class="btn ghost" href="/admin/outputs">取消</a></p>
             </div>
             <script dangerouslySetInnerHTML={{ __html: CLIENT_SCRIPT + `
+let dirty=false;document.querySelectorAll('input,select,textarea').forEach(el=>el.addEventListener('input',()=>{dirty=true}));document.querySelectorAll('input,select,textarea').forEach(el=>el.addEventListener('change',()=>{dirty=true}));
+window.addEventListener('beforeunload',e=>{if(dirty){e.preventDefault();e.returnValue=''}});
 document.getElementById('saveOutBtn').onclick=async()=>{const m=document.getElementById('editMsg');try{
 const mode=document.querySelector('input[name=selMode]:checked').value;
 const selection={sources:[...document.querySelectorAll('.src-check:checked')].map(x=>Number(x.value)),mode};
-if(mode==='pins')selection.pins=[...document.querySelectorAll('.pin-check:checked')].map(x=>x.value);
+if(mode==='pins')selection.pins=[...document.querySelectorAll('.pin-check:checked,.pin-check-stale:checked')].map(x=>x.value);
 if(mode==='filter'){selection.keyword=document.getElementById('kwInclude').value.trim();selection.excludeKeyword=document.getElementById('kwExclude').value.trim()}
 const quotaMode=document.getElementById('quotaMode').value;const gib=Number(document.getElementById('quotaGiB').value||0);
 const body={version:Number(document.getElementById('outVersion').value||1),name:document.getElementById('outName').value.trim(),enabled:document.getElementById('outEnabled').value==='1',selection,policyTemplateId:document.getElementById('outTemplate').value?Number(document.getElementById('outTemplate').value):null,quotaMode,quotaPeriod:document.getElementById('quotaPeriod').value,quotaLimit:quotaMode==='pulls'?Number(document.getElementById('quotaLimit').value||0):null,quotaLimitBytes:quotaMode==='upstream'?Math.floor(gib*1073741824):null,userinfoMode:document.getElementById('userinfoMode').value,userinfoSourceId:document.getElementById('userinfoSource').value?Number(document.getElementById('userinfoSource').value):null};
 await api('/admin/api/outputs/'+document.getElementById('outId').value,{method:'PUT',body:JSON.stringify(body)});
+dirty=false;
 location.href='/admin/outputs';
 }catch(e){m.innerHTML='<span class=err>'+esc(e.message)+'</span>'}};
 `}} />
