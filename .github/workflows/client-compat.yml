@@ -1,6 +1,6 @@
 name: Client Compatibility
 
-# Loads the generated configs in real clients. Unit tests cannot catch a
+# Loads Hangar's generated configs in real clients. Unit tests cannot catch a
 # config that a client refuses to load, which is how most regressions shipped.
 on:
   push:
@@ -8,42 +8,43 @@ on:
       - main
   pull_request:
   schedule:
-    # New client releases can break configs without any change on our side.
     - cron: '0 3 * * 1'
+
+permissions:
+  contents: read
 
 jobs:
   check:
     name: ${{ matrix.client }} ${{ matrix.version }}
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     continue-on-error: ${{ matrix.experimental }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          # One sing-box per config tier the app emits (1.11 / 1.12 / 1.14+).
-          - { client: sing-box, version: 1.11.15, experimental: false }
-          - { client: sing-box, version: 1.12.12, experimental: false }
           - { client: sing-box, version: 1.14.4, experimental: false }
           - { client: mihomo, version: 1.19.34, experimental: false }
-          # Newest release including pre-releases: an early warning for
-          # upcoming schema removals, not a merge blocker.
           - { client: sing-box, version: latest, experimental: true }
     env:
-      GH_TOKEN: ${{ github.token }}
       CLIENT: ${{ matrix.client }}
       VERSION: ${{ matrix.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22'
+          cache: npm
 
-      - name: Install dependencies
-        run: npm install
+      - name: Install locked dependencies
+        run: npm ci
 
       - name: Download ${{ matrix.client }} ${{ matrix.version }}
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           BIN="$RUNNER_TEMP/client"

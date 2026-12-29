@@ -1,8 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { SingboxConfigBuilder } from '../src/builders/SingboxConfigBuilder.js';
 import { SING_BOX_CONFIG } from '../src/config/index.js';
-import { createApp } from '../src/app/createApp.jsx';
-import { MemoryKVAdapter } from '../src/adapters/kv/memoryKv.js';
 
 /**
  * Issues #401/#408: remote rule-sets must not rely on sing-box's implicit
@@ -92,69 +90,5 @@ describe('sing-box rule-set download detour', () => {
         expect(result.route.default_http_client).toBe('my-client');
         const direct = result.outbounds.find(o => o.tag === 'DIRECT');
         expect(direct.domain_resolver).toBe('dns_resolver');
-    });
-});
-
-describe('sing-box version tier resolution', () => {
-    const vmessUrl = 'vmess://ew0KICAidiI6ICIyIiwNCiAgInBzIjogInRlc3QiLA0KICAiYWRkIjogIjEuMS4xLjEiLA0KICAicG9ydCI6ICI0NDMiLA0KICAiaWQiOiAiYWRkNjY2NjYtODg4OC04ODg4LTg4ODgtODg4ODg4ODg4ODg4IiwNCiAgImFpZCI6ICIwIiwNCiAgInNjeSI6ICJhdXRvIiwNCiAgIm5ldCI6ICJ3cyIsDQogICJ0eXBlIjogIm5vbmUiLA0KICAiaG9zdCI6ICIiLA0KICAicGF0aCI6ICIvIiwNCiAgInRscyI6ICJ0bHMiDQp9';
-
-    const createTestApp = () => createApp({
-        kv: new MemoryKVAdapter(),
-        assetFetcher: null,
-        logger: console,
-        config: { configTtlSeconds: 60, shortLinkTtlSeconds: null }
-    });
-
-    const fetchConfig = (query = '', headers?: Record<string, string>) => {
-        const app = createTestApp();
-        return app.request(`http://localhost/singbox?config=${encodeURIComponent(vmessUrl)}${query}`, { headers });
-    };
-
-    it('returns the 1.14 shape for sb_ver=1.14', async () => {
-        const res = await fetchConfig('&sb_ver=1.14');
-        expect(res.status).toBe(200);
-        const json = await res.json();
-        expect(json.route.default_http_client).toBe('rule-set-download');
-        expect(json.outbounds.find(o => o.tag === 'DIRECT').domain_resolver).toBe('dns_resolver');
-    });
-
-    it('returns the 1.14 shape for a sing-box 1.14 user-agent', async () => {
-        const res = await fetchConfig('', {
-            'User-Agent': 'SFA/1.14.0 (100; sing-box 1.14.0; language zh_Hans_CN)'
-        });
-        expect(res.status).toBe(200);
-        const json = await res.json();
-        expect(json.route.default_http_client).toBe('rule-set-download');
-    });
-
-    it('maps sb_ver=latest to the newest tier', async () => {
-        const res = await fetchConfig('&sb_ver=latest');
-        expect(res.status).toBe(200);
-        const json = await res.json();
-        expect(json.route.default_http_client).toBe('rule-set-download');
-    });
-
-    it('keeps download_detour for sb_ver=1.12', async () => {
-        const res = await fetchConfig('&sb_ver=1.12');
-        expect(res.status).toBe(200);
-        const json = await res.json();
-        expect(json).not.toHaveProperty('http_clients');
-        json.route.rule_set.forEach(rs => {
-            if (rs.type === 'remote') {
-                expect(rs.download_detour).toBe('DIRECT');
-            }
-        });
-    });
-
-    it('falls back to the safe 1.12 tier when no version is detectable', async () => {
-        const res = await fetchConfig();
-        expect(res.status).toBe(200);
-        const json = await res.json();
-        expect(json).not.toHaveProperty('http_clients');
-        json.route.rule_set.forEach(rs => {
-            if (rs.type === 'remote') {
-                expect(rs.download_detour).toBe('DIRECT');
-            }
-        });
     });
 });

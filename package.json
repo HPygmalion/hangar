@@ -6,24 +6,22 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/HPygmalion/sublink-worker.git"
+    "url": "git+https://github.com/HPygmalion/hangar.git"
   },
   "bugs": {
-    "url": "https://github.com/HPygmalion/sublink-worker/issues"
+    "url": "https://github.com/HPygmalion/hangar/issues"
   },
-  "homepage": "https://hanger.humpfupeng.workers.dev",
+  "homepage": "https://github.com/HPygmalion/hangar#readme",
   "type": "module",
   "scripts": {
-    "build": "tsx scripts/build-vercel.ts",
+    "build": "wrangler deploy --dry-run --outdir dist",
     "deploy": "wrangler deploy",
     "dev": "wrangler dev",
     "start": "wrangler dev",
-    "test": "vitest run && npm run test:vercel",
-    "test:vercel": "node --import tsx scripts/check-vercel-fallback.ts",
+    "test": "vitest run",
     "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.tests.json",
-    "build:node": "node_modules/.bin/esbuild src/platforms/node-server.ts --bundle --platform=node --target=node18 --format=cjs --outfile=dist/node-server.cjs",
-    "dev:node": "npm run build:node && node dist/node-server.cjs",
-    "check:clients": "esbuild scripts/check-clients.ts --bundle --platform=node --format=esm --packages=external --outfile=dist/check-clients.mjs --log-level=warning && node dist/check-clients.mjs"
+    "check:clients": "esbuild scripts/check-clients.ts --bundle --platform=node --format=esm --packages=external --outfile=dist/check-clients.mjs --log-level=warning && node dist/check-clients.mjs",
+    "bench:phase0": "tsx scripts/bench-hangar-phase0.ts"
   },
   "devDependencies": {
     "@cloudflare/vitest-pool-workers": "^0.16.8",
@@ -36,12 +34,10 @@
     "wrangler": "^4.51.0"
   },
   "dependencies": {
-    "esbuild-register": "^3.6.0",
     "hono": "^4.10.7",
-    "ioredis": "^5.8.2",
     "js-yaml": "^4.1.1"
   },
   "engines": {
-    "node": ">=18"
+    "node": ">=20"
   }
 }

@@ -64,10 +64,10 @@ describe('AnyTLS protocol support', () => {
     });
 
     it('parses IPv6 authorities and URL-encoded fragments', () => {
-        const result = parseAnytls('anytls://secret@[2409:8a71:6a00:1953::615]:8964/?insecure=1#IPv6%20node');
+        const result = parseAnytls('anytls://secret@[2001:db8:6a00:1953::615]:8443/?insecure=1#IPv6%20node');
 
-        expect(result.server).toBe('2409:8a71:6a00:1953::615');
-        expect(result.server_port).toBe(8964);
+        expect(result.server).toBe('2001:db8:6a00:1953::615');
+        expect(result.server_port).toBe(8443);
         expect(result.tag).toBe('IPv6 node');
         expect(result.tls.insecure).toBe(true);
     });

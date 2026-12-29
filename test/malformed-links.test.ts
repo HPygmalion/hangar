@@ -1,7 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { SingboxConfigBuilder } from '../src/builders/SingboxConfigBuilder.js';
-import { createApp } from '../src/app/createApp.jsx';
-import { MemoryKVAdapter } from '../src/adapters/kv/memoryKv.js';
 import { encodeBase64 } from '../src/utils.js';
 
 const GOOD = `ss://${btoa('aes-128-gcm:pw')}@1.2.3.4:8388#GOOD`;
@@ -38,10 +36,4 @@ describe('malformed share links', () => {
         expect(await proxyTags('https://sub.example.com/link')).toEqual(['GOOD']);
     });
 
-    it('returns 200 over HTTP', async () => {
-        const app = createApp({ kv: new MemoryKVAdapter(), assetFetcher: null, logger: console, config: { configTtlSeconds: 60, shortLinkTtlSeconds: null } });
-        const res = await app.request(`http://localhost/clash?config=${encodeURIComponent(`${BAD[0]}\n${GOOD}`)}`);
-        expect(res.status).toBe(200);
-        expect(await res.text()).toContain('GOOD');
-    });
 });

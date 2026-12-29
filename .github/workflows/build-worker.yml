@@ -1,6 +1,10 @@
 name: Build Worker
 
-on: pull_request
+on:
+  push:
+    branches:
+      - main
+  pull_request:
 
 permissions:
   contents: read
@@ -17,14 +21,12 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22'
+          cache: npm
 
       - name: Install locked dependencies
         run: npm ci
 
-      - name: Build project
-        run: npm run build
-
       - name: Bundle Worker without uploading
         env:
           WRANGLER_SEND_METRICS: 'false'
-        run: ./node_modules/.bin/wrangler deploy --dry-run --outdir "$RUNNER_TEMP/sublink-worker"
+        run: npm run build

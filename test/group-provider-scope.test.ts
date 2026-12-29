@@ -47,7 +47,7 @@ const inlineInput = [
 
 const selectedRules = ['Microsoft', 'Apple', 'Ad Block', 'Private', 'Location:CN'];
 const customRules = [
-    { name: '自建服务', domain_suffix: ['qing.pp.ua'], default: 'DIRECT' },
+    { name: '自建服务', domain_suffix: ['internal.example.com'], default: 'DIRECT' },
     { name: 'Plain-Custom', domain_suffix: ['example.com'] }
 ];
 

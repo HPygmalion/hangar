@@ -33,7 +33,7 @@ function makeProxies(count: number, mixed: boolean): ProxyNode[] {
         const port = 443;
         const kind = mixed ? i % 5 : 0;
         if (kind === 1) {
-            nodes.push({ tag: name, type: 'vmess', server, server_port: port, uuid: '22222222-2222-2222-2222-222222222222', alter_id: 0, security: 'auto', tls: { enabled: true, server_name: server }, transport: { type: 'ws', path: '/phf', headers: { host: server } } });
+            nodes.push({ tag: name, type: 'vmess', server, server_port: port, uuid: '22222222-2222-2222-2222-222222222222', alter_id: 0, security: 'auto', tls: { enabled: true, server_name: server }, transport: { type: 'ws', path: '/ws', headers: { host: server } } });
         } else if (kind === 2) {
             nodes.push({ tag: name, type: 'vless', server, server_port: port, uuid: '33333333-3333-3333-3333-333333333333', flow: 'xtls-rprx-vision', tls: { enabled: true, server_name: server, reality: { enabled: true, public_key: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA', short_id: 'abcd' } }, transport: { type: 'tcp' } });
         } else if (kind === 3) {
@@ -52,7 +52,7 @@ function toClashYaml(proxies: ProxyNode[]): string {
         proxies: proxies.map(p => ({
             name: p.tag, type: p.type === 'shadowsocks' ? 'ss' : p.type, server: p.server, port: p.server_port,
             ...(p.type === 'shadowsocks' ? { cipher: p.method, password: p.password } : {}),
-            ...(p.type === 'vmess' ? { uuid: (p as any).uuid, alterId: 0, cipher: 'auto', tls: true, network: 'ws', 'ws-opts': { path: '/phf', headers: { Host: p.server } } } : {}),
+            ...(p.type === 'vmess' ? { uuid: (p as any).uuid, alterId: 0, cipher: 'auto', tls: true, network: 'ws', 'ws-opts': { path: '/ws', headers: { Host: p.server } } } : {}),
             ...(p.type === 'vless' ? { uuid: (p as any).uuid, flow: 'xtls-rprx-vision', tls: true, servername: p.server, 'reality-opts': { 'public-key': 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA', 'short-id': 'abcd' }, udp: true } : {}),
             ...(p.type === 'trojan' ? { password: (p as any).password, sni: p.server } : {}),
             ...(p.type === 'hysteria2' ? { password: (p as any).password, sni: p.server } : {}),
@@ -65,7 +65,7 @@ function toShareLinks(proxies: ProxyNode[]): string {
         const name = encodeURIComponent(String(p.tag));
         if (p.type === 'shadowsocks') return `ss://${encodeBase64(`${p.method}:${p.password}`).replace(/=+$/, '')}@${p.server}:${p.server_port}#${name}`;
         if (p.type === 'vless') return `vless://${(p as any).uuid}@${p.server}:${p.server_port}?encryption=none&flow=xtls-rprx-vision&security=reality&pbk=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&sid=abcd&sni=${p.server}#${name}`;
-        if (p.type === 'vmess') return `vmess://${encodeBase64(JSON.stringify({ v: '2', ps: p.tag, add: p.server, port: '443', id: (p as any).uuid, aid: '0', scy: 'auto', net: 'ws', path: '/phf', host: p.server, tls: 'tls' }))}`;
+        if (p.type === 'vmess') return `vmess://${encodeBase64(JSON.stringify({ v: '2', ps: p.tag, add: p.server, port: '443', id: (p as any).uuid, aid: '0', scy: 'auto', net: 'ws', path: '/ws', host: p.server, tls: 'tls' }))}`;
         if (p.type === 'trojan') return `trojan://${encodeURIComponent(String((p as any).password))}@${p.server}:${p.server_port}?sni=${p.server}#${name}`;
         return `hysteria2://${encodeURIComponent(String((p as any).password))}@${p.server}:${p.server_port}?sni=${p.server}#${name}`;
     }).join('\n');

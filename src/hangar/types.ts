@@ -52,7 +52,6 @@ export interface HangarEnv {
     SESSION_SECRET?: string;
     ENCRYPTION_KEY?: string;
     ENCRYPTION_KEY_PREV?: string;
-    SUBLINK_KV?: unknown;
     [key: string]: unknown;
 }
 

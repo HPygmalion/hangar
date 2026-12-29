@@ -3,6 +3,6 @@
   "compilerOptions": {
     "strict": false
   },
-  "include": ["test", "scripts", "vitest.config.ts", "src/types/vendor.d.ts"],
+  "include": ["test", "scripts", "vitest.config.ts"],
   "exclude": ["node_modules", "dist"]
 }

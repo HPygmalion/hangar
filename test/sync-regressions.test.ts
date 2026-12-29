@@ -1,12 +1,9 @@
-import { describe, expect, it, vi, afterEach } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import { yaml } from './helpers.js';
 import { generateRules } from '../src/config/ruleGenerators.js';
-import { MemoryKVAdapter } from '../src/adapters/kv/memoryKv.js';
 import { ClashConfigBuilder } from '../src/builders/ClashConfigBuilder.js';
 
 describe('sync regressions', () => {
-    afterEach(() => vi.useRealTimers());
-
     it('accepts upstream negated rule identifiers while rejecting unsafe paths', () => {
         const [rule] = generateRules([], [{ name: 'Custom', site: ['category-ai-!cn', 'geolocation-!cn', '../secret', 'a?x'] }]);
         expect(rule.site_rules).toEqual(['category-ai-!cn', 'geolocation-!cn']);
@@ -18,14 +15,4 @@ describe('sync regressions', () => {
         expect(config.proxies.find(p => p.type === 'anytls')).toMatchObject({ 'idle-session-check-interval': 30, 'idle-session-timeout': 120 });
     });
 
-    it('cancels an expired timer before a key is reused', async () => {
-        vi.useFakeTimers();
-        const kv = new MemoryKVAdapter();
-        await kv.put('k', 'old', { expirationTtl: 1 });
-        vi.setSystemTime(Date.now() + 2000);
-        expect(await kv.get('k')).toBeNull();
-        await kv.put('k', 'new', { expirationTtl: 60 });
-        await vi.advanceTimersByTimeAsync(1000);
-        expect(await kv.get('k')).toBe('new');
-    });
 });

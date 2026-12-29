@@ -2,18 +2,13 @@ import { describe, it, expect } from 'vitest';
 import { SurgeConfigBuilder } from '../src/builders/SurgeConfigBuilder.js';
 
 /**
- * Test for GitHub Issue #299
- * https://github.com/7Sageer/sublink-worker/issues/299
- *
- * Problem: When subscription contains unsupported proxy types (like VLESS),
- * the comment string "# USA-VLESS - Unsupported proxy type: vless" is incorrectly
- * added to Proxy Groups, breaking the config syntax.
+ * Regression: unsupported proxy types (such as VLESS) must not leak comment
+ * text into Proxy Groups and break Surge config syntax.
  */
-describe('Surge unsupported proxy type handling (Issue #299)', () => {
-    // Test input from issue #299 - contains VLESS which Surge doesn't support
-    const mixedProtocolInput = `hysteria2://580ef251-af2b-49f4-aea4-56a8a8f7a391@demo.de:8443?peer=demo.de&insecure=0&sni=demo.de&alpn=h3#USA-HY2
-vless://580ef251-af2b-49f4-aea4-56a8a8f7a391@1.2.3.4:8443?encryption=none&security=reality&type=tcp&sni=m.media-amazon.com&fp=chrome&pbk=testpublickey&sid=testsid&flow=xtls-rprx-vision#USA-VLESS
-hysteria2://11111251-af2b-49f4-aea4-56a8a8f7a391@demo1.de:8443?peer=demo1.de&insecure=0&sni=demo1.de&alpn=h3#USA-HY22`;
+describe('Surge unsupported proxy type handling', () => {
+    const mixedProtocolInput = `hysteria2://00000000-0000-4000-8000-000000000001@example.com:8443?peer=example.com&insecure=0&sni=example.com&alpn=h3#USA-HY2
+vless://00000000-0000-4000-8000-000000000001@192.0.2.10:8443?encryption=none&security=reality&type=tcp&sni=example.com&fp=chrome&pbk=testpublickey&sid=testsid&flow=xtls-rprx-vision#USA-VLESS
+hysteria2://00000000-0000-4000-8000-000000000002@example.net:8443?peer=example.net&insecure=0&sni=example.net&alpn=h3#USA-HY22`;
 
     it('should not include comment strings in proxy groups', async () => {
         const builder = new SurgeConfigBuilder(
@@ -124,7 +119,7 @@ hysteria2://11111251-af2b-49f4-aea4-56a8a8f7a391@demo1.de:8443?peer=demo1.de&ins
     });
 
     it('should handle input with only unsupported protocols gracefully', async () => {
-        const vlessOnlyInput = `vless://580ef251-af2b-49f4-aea4-56a8a8f7a391@1.2.3.4:8443?encryption=none&security=reality&type=tcp&sni=example.com&fp=chrome&pbk=testkey&sid=testsid#VLESS-Only`;
+        const vlessOnlyInput = `vless://00000000-0000-4000-8000-000000000003@192.0.2.10:8443?encryption=none&security=reality&type=tcp&sni=example.com&fp=chrome&pbk=testkey&sid=testsid#VLESS-Only`;
 
         const builder = new SurgeConfigBuilder(
             vlessOnlyInput,

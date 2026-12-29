@@ -1,5 +1,6 @@
 #:schema node_modules/wrangler/config-schema.json
-# Hangar deployment. The database_id below is a local-development placeholder:
+# Hangar deployment (Worker name: hanger; D1 database name: hangar).
+# The database_id below is a local-development placeholder:
 # create your own D1 database (`wrangler d1 create hangar`), copy the returned
 # id here, then apply migrations (`wrangler d1 migrations apply DB --remote`).
 # See .env.example for the secrets the Worker requires.
