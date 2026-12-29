@@ -356,18 +356,18 @@ describe('Hangar app + D1 gateway', () => {
         assertScriptsCompile(editHtml, '/admin/outputs/:id/edit');
         const overviewPage = await app.fetch(new Request('http://hangar.test/admin', { headers: { Cookie: cookie } }), env);
         const overviewHtml = await overviewPage.text();
-        expect(overviewHtml).toContain('flow-desktop');
+        expect(overviewHtml).toContain('flowbox');
         expect(overviewHtml).toContain('flow-path');
-        expect(overviewHtml).toContain('flow-mobile');
+        expect(overviewHtml).toContain('flow-lines');
         const outputsPage = await app.fetch(new Request('http://hangar.test/admin/outputs', { headers: { Cookie: cookie } }), env);
         const outputsHtml = await outputsPage.text();
-        expect(outputsHtml).toContain('out-item');
-        expect(outputsHtml).toContain('out-toggle');
-        expect(outputsHtml).toContain('data-version="1"');
+        expect(outputsHtml).toContain('entity-card');
+        expect(outputsHtml).toContain('查看详情');
+        expect(outputsHtml).toContain('href="/admin/outputs/');
         const templatesPage = await app.fetch(new Request('http://hangar.test/admin/templates', { headers: { Cookie: cookie } }), env);
         const templatesHtml = await templatesPage.text();
         expect(templatesHtml).toContain('tpl-card');
-        expect(templatesHtml).toContain('tplCustomForm');
+        expect(templatesHtml).toContain('tplCustomList');
         const loginPageHtml = await (await app.fetch(new Request('http://hangar.test/login'), env)).text();
         expect(loginPageHtml).toContain('auth-split');
     });
@@ -834,11 +834,8 @@ describe('Hangar review regressions', () => {
         await insertSourceRow(database, { name: 'Yesterday schedule', refreshMinutes: 60, nextDueAt: yesterdayAt, lastFetchAt: yesterdayAt });
         const sourcesPage = await app.fetch(new Request('http://hangar.test/admin/sources', { headers: { Cookie: cookie } }), env);
         const sourcesHtml = await sourcesPage.text();
-        const hourTag = (hour: number) => sourcesHtml.match(new RegExp(`<span[^>]*title="${hour}:00"[^>]*>`))?.[0] ?? '';
-        expect(hourTag(5)).toContain('#2A3137');
-        expect(hourTag(7)).not.toContain('#2A3137');
-        expect(hourTag(8)).not.toContain('#2A3137');
-        expect(hourTag(9)).not.toContain('#2A3137');
+        expect(sourcesHtml).toContain('自动刷新预算预计');
+        expect(sourcesHtml).not.toContain('#2A3137');
     });
 
     it('template preview uses the submitted draft instead of the stored template', async () => {
@@ -1454,7 +1451,8 @@ describe('Hangar fourth review regressions', () => {
         await createTestOutput(database, token, { sourceIds: [sourceId], mode: 'filter', keyword: 'HK' });
         const page = await app.fetch(new Request('http://hangar.test/admin', { headers: { Cookie: cookie } }), env);
         const html = await page.text();
-        expect(html).toContain('<span class="flow-chip">FilterSrc 2</span>');
+        expect(html).toContain('class="flow-path"');
+        expect(html).toContain(`data-flow-source="${sourceId}"`);
     });
 
     it('keeps template preview group plan identical to real rendered Clash groups', async () => {
@@ -1885,8 +1883,9 @@ describe('Hangar fifth review regressions', () => {
         expect(html).not.toContain('共 5 个可用节点');
         const outputsPage = await app.fetch(new Request('http://hangar.test/admin/outputs', { headers: { Cookie: cookie } }), env);
         const outputsHtml = await outputsPage.text();
-        expect(outputsHtml).toContain('.out-inner{min-width:0}');
-        expect(outputsHtml).toContain('.out-list{overflow-x:visible}');
+        const cssForMobile = await (await app.fetch(new Request('http://hangar.test/hangar.css'), env)).text();
+        expect(cssForMobile).toContain('.out-inner{min-width:0}');
+        expect(cssForMobile).toContain('.out-list{overflow-x:visible}');
     });
 
     it('returns stale pin rebind suggestions by matchIndex or name+proto and renders manual rebind controls', async () => {
@@ -1983,7 +1982,7 @@ describe('Hangar fifth review regressions', () => {
         const secondData = await second.json() as { cachePath: string; headers: Record<string, string> };
         expect(secondData.cachePath).toBe('hit');
         expect(secondData.headers['X-Hangar-Cache']).toBe('hit');
-        const outputsPage = await app.fetch(new Request('http://hangar.test/admin/outputs', { headers: { Cookie: cookie } }), env);
+        const outputsPage = await app.fetch(new Request(`http://hangar.test/admin/outputs/${createdData.output.id}`, { headers: { Cookie: cookie } }), env);
         const outputsHtml = await outputsPage.text();
         expect(outputsHtml).toContain('id="previewMeta"');
         expect(outputsHtml).toContain('id="previewHeaders"');
@@ -2198,13 +2197,10 @@ describe('Hangar sixth review regressions', () => {
         const page = await app.fetch(new Request('http://hangar.test/admin/sources', { headers: { Cookie: cookie } }), env);
         expect(page.status).toBe(200);
         const html = await page.text();
-        expect(html).toContain('class="t src-desktop"');
-        expect(html).toContain('class="src-mobile"');
-        expect(html).toContain('class="src-card"');
-        expect(html).toContain('class="src-actions"');
-        expect(html).toContain('data-mobile-source=');
-        expect(html).toContain('table.src-desktop{display:none}');
-        expect(html).toContain('.src-mobile{display:block}');
+        expect(html).toContain('entity-card');
+        expect(html).toContain('entity-actions');
+        expect(html).toContain('data-kind=');
+        expect(html).toContain('refresh-btn');
     });
 });
 
@@ -2501,12 +2497,12 @@ describe('Hangar seventh review regressions', () => {
         expect(html).toContain('class="rebind-info"');
         expect(html).toContain(`<strong>${longName}-VIP</strong>`);
         expect(html).toContain('>改用</button>');
-        expect(html).toContain('.rebind-info{');
-        expect(html).toContain('overflow-wrap:anywhere');
+        expect(await (await app.fetch(new Request('http://hangar.test/hangar.css'), env)).text()).toContain('.rebind-info{');
+        expect(await (await app.fetch(new Request('http://hangar.test/hangar.css'), env)).text()).toContain('overflow-wrap:anywhere');
         expect(html).toContain('function syncPinPool()');
-        const secondLabel = html.match(new RegExp(`<label[^>]*class="pin-node"[^>]*data-source-id="${secondSourceId}"[^>]*>`))?.[0] ?? '';
+        const secondLabel = html.match(new RegExp(`<label[^>]*class="[^"]*pin-node[^"]*"[^>]*data-source-id="${secondSourceId}"[^>]*>`))?.[0] ?? '';
         expect(secondLabel).toContain('display:none');
-        const firstLabel = html.match(new RegExp(`<label[^>]*class="pin-node"[^>]*data-source-id="${sourceId}"[^>]*>`))?.[0] ?? '';
+        const firstLabel = html.match(new RegExp(`<label[^>]*class="[^"]*pin-node[^"]*"[^>]*data-source-id="${sourceId}"[^>]*>`))?.[0] ?? '';
         expect(firstLabel).not.toContain('display:none');
     });
 });

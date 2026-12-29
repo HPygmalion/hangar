@@ -20,12 +20,26 @@ import { HANGAR_LIMITS } from '../config/hangarLimits.js';
 import {
     applyMigrations, cleanupPulls, createOutput, createSourceRow, createTemplate, deleteOutput, deleteTemplate,
     deleteSourceAndInvalidateOutputs, ensureSeedTemplates, getOutputById, getPrevCache, getSource, getTemplate, listOutputs, listPulls, listSources, listTemplates,
-    getAppSettings, nowSeconds, recordRotatedTokenHistory, reserveLoginAttempt, resetLoginFailures, setAppSettings,
+    getAppSettings, nowSeconds, periodKeyFor, quotaCount, recordRotatedTokenHistory, reserveLoginAttempt, resetLoginFailures, setAppSettings,
     saveSourceOperatorsAndClaim, templateReferenceCount, updateSource, updateTemplate, type Row,
     updateOutputCas, updateOutputPinMetaCas, updateSourceAndInvalidateOutputs,
 } from './store.js';
-import { CLIENT_SCRIPT, CountryBadge, HangarLogo, Shell } from './ui.js';
-import type { D1DatabaseLike, HangarEnv, HangarSourceOperator, NormalizedNode, OutputFormat } from './types.js';
+import { Shell } from './ui.js';
+import { CSS } from './ui/css.js';
+import { renderLandingPage } from './pages/landing.js';
+import { renderLoginPage } from './pages/login.js';
+import { renderOverviewPage } from './pages/overview.js';
+import { renderSourcesPage } from './pages/sources.js';
+import { renderSourceDetailPage } from './pages/source-detail.js';
+import { renderTemplatesPage } from './pages/templates.js';
+import { renderOutputsPage } from './pages/outputs.js';
+import { renderNewOutputPage } from './pages/output-new.js';
+import { renderOutputDetailPage } from './pages/output-detail.js';
+import { renderOutputEditPage, type EditNode } from './pages/output-edit.js';
+import { renderPullsPage } from './pages/pulls.js';
+import { renderSettingsPage } from './pages/settings.js';
+import { parseTraffic, trafficUsed } from './ui/format.js';
+import type { AppSettings, D1DatabaseLike, HangarEnv, HangarSourceOperator, NormalizedNode, OutputFormat } from './types.js';
 
 type AppEnv = { Bindings: HangarEnv };
 
@@ -209,6 +223,44 @@ export async function deriveOutputStatus(db: D1DatabaseLike, output: Row): Promi
     return diagnoseOutput(db, output);
 }
 
+async function readSettings(db: D1DatabaseLike): Promise<AppSettings> {
+    const stored = await getAppSettings(db).catch(() => ({} as Record<string, string>));
+    return {
+        default_format: (['clash', 'singbox', 'surge', 'v2ray'].includes(stored.default_format ?? '') ? stored.default_format : 'clash') as AppSettings['default_format'],
+        default_refresh_minutes: [0, 60, 120, 240, 360, 720, 1440].includes(Number(stored.default_refresh_minutes)) ? Number(stored.default_refresh_minutes) : 360,
+        default_template_id: stored.default_template_id ? Number(stored.default_template_id) : null,
+    };
+}
+
+async function buildQuotaInfo(db: D1DatabaseLike, outputs: Row[]): Promise<Map<number, { text: string; pct: number | null }>> {
+    const map = new Map<number, { text: string; pct: number | null }>();
+    const gb = (v: number) => `${(v / 1073741824).toFixed(1)} GiB`;
+    for (const o of outputs) {
+        const id = Number(o.id);
+        if (String(o.quota_mode) === 'pulls') {
+            const limit = positiveSafeInteger(o.quota_limit) ?? 0;
+            const used = limit ? await quotaCount(db, id, periodKeyFor(String(o.quota_period ?? 'monthly'))).catch(() => 0) : 0;
+            map.set(id, {
+                text: `${String(o.quota_period) === 'total' ? '累计' : '每月'}拉取 · ${used} / ${limit || '—'} 次`,
+                pct: limit ? Math.min(100, Math.round((used / limit) * 100)) : null,
+            });
+        } else if (String(o.quota_mode) === 'upstream') {
+            const limitBytes = Number(o.quota_limit_bytes ?? 0);
+            const srcId = o.userinfo_source_id ? Number(o.userinfo_source_id) : 0;
+            const src = srcId ? await getSource(db, srcId, true).catch(() => null) : null;
+            const t = src ? parseTraffic(src) : null;
+            const used = t ? trafficUsed(t) : null;
+            map.set(id, {
+                text: used !== null && limitBytes > 0 ? `${src ? String(src.name) : '绑定机场'}用量 · ${gb(used)} / ${gb(limitBytes)}` : `跟随${src ? String(src.name) : '机场'}用量`,
+                pct: used !== null && limitBytes > 0 ? Math.min(100, Math.round((used / limitBytes) * 100)) : null,
+            });
+        } else {
+            map.set(id, { text: '不限制拉取', pct: null });
+        }
+    }
+    return map;
+}
+
 export function createHangarApp(deps: { fetchText?: typeof safeFetchText } = {}) {
     const app = new Hono<AppEnv>();
 
@@ -231,49 +283,11 @@ export function createHangarApp(deps: { fetchText?: typeof safeFetchText } = {})
         await next();
     });
 
-    app.get('/', (c) => c.html(
-        <html lang="zh-CN"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" /><title>Hangar</title><link rel="icon" href="/favicon.svg" /><link rel="stylesheet" href="/hangar.css" /></head>
-            <body style="margin:0;background:#ECEEEF;font-family:-apple-system,'PingFang SC','Microsoft YaHei',sans-serif;color:#1A2127">
-                <main style="max-width:760px;margin:12vh auto;padding:0 20px;text-align:center">
-                    <div style="display:flex;justify-content:center"><HangarLogo /></div>
-                    <h1 style="font-size:40px;margin:14px 0 8px">Hangar</h1>
-                    <p style="color:#56616A;font-size:17px">多个机场和自建节点，汇成你自己的订阅链接。</p>
-                    <p style="margin-top:26px"><a href="/login" style="display:inline-block;background:#F8C800;color:#1A2127;font-weight:700;padding:11px 22px;border-radius:8px;text-decoration:none">进入管理台</a></p>
-                    <p style="color:#56616A;font-size:12px;margin-top:36px">MIT 许可 · 基于 Sublink Worker 构建</p>
-                </main>
-            </body></html>
-    ));
+    app.get('/', (c) => c.html(renderLandingPage()));
 
-    app.get('/hangar.css', (c) => new Response('', { headers: { 'content-type': 'text/css' } }));
+    app.get('/hangar.css', (c) => new Response(CSS, { headers: { 'content-type': 'text/css; charset=utf-8', 'Cache-Control': 'public, max-age=3600' } }));
 
-    app.get('/login', (c) => c.html(
-        <Shell title="登录" active="" bare>
-            <div class="auth-split">
-                <section class="auth-visual" aria-hidden="true">
-                    <svg viewBox="0 0 800 900" preserveAspectRatio="xMidYMax slice">
-                        <path d="M110 900V560C110 380 240 260 400 260s290 120 290 300v340" fill="none" stroke="#4A545B" stroke-width="64"></path>
-                        <path d="M400 900V470" stroke="#F8C800" stroke-width="16"></path>
-                        <path d="M400 900C400 760 250 760 250 620V560M400 900C400 760 550 760 550 620V560" fill="none" stroke="#F8C800" stroke-width="8"></path>
-                    </svg>
-                    <p>多个机场和自建节点，汇成你自己的订阅链接。</p>
-                </section>
-                <section class="auth-form">
-                <div class="auth-card">
-                <div class="card">
-                    <div class="row" style="align-items:center"><HangarLogo /><h1 style="margin:0;font-size:22px">Hangar</h1></div>
-                    <p class="sub">单管理员订阅控制台</p>
-                    <label>管理员密码</label>
-                    <input id="pw" type="password" autocomplete="current-password" />
-                    <p id="msg" class="err"></p>
-                    <button class="btn" id="loginBtn" style="width:100%">登录</button>
-                    <p class="sub" style="font-size:12px;margin-top:14px">忘记密码时，在 Cloudflare 里重新设置 ADMIN_PASSWORD。</p>
-                </div>
-                </div>
-                </section>
-            </div>
-            <script dangerouslySetInnerHTML={{ __html: `const go=async()=>{try{const r=await fetch('/admin/api/session',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password:document.getElementById('pw').value})});const j=await r.json().catch(()=>({}));if(!r.ok)throw new Error(j.error||'登录失败');location.href='/admin'}catch(e){document.getElementById('msg').textContent=e.message}};document.getElementById('loginBtn').onclick=go;document.getElementById('pw').addEventListener('keydown',e=>{if(e.key==='Enter')go()})`}} />
-        </Shell>
-    ));
+    app.get('/login', (c) => c.html(renderLoginPage()));
 
     app.post('/admin/api/session', async (c) => {
         const env = c.env as HangarEnv;
@@ -324,11 +338,6 @@ export function createHangarApp(deps: { fetchText?: typeof safeFetchText } = {})
         const pulls = await listPulls(db, undefined, 5);
         const statuses = new Map<number, Awaited<ReturnType<typeof deriveOutputStatus>>>();
         for (const output of outputs) statuses.set(Number(output.id), await deriveOutputStatus(db, output));
-        const pending = sources.filter(s => s.status === 'pending_review');
-        const stopped = outputs.filter(o => ['disabled', 'quota_exceeded', 'no_nodes', 'over_limit', 'misconfigured', 'unavailable'].includes(statuses.get(Number(o.id))?.status ?? 'ok'));
-        const stale = sources.filter(s => s.traffic_stale_at);
-        const totalNodes = sources.reduce((sum, s) => Number(s.enabled) === 1 && isSourceContentCurrent(s) ? sum + Number(s.node_count ?? 0) : sum, 0);
-        const budget = dailyBudget(sources);
         const fullSources = new Map<number, Row>();
         for (const source of sources) {
             const full = await getSource(db, Number(source.id), true);
@@ -342,23 +351,29 @@ export function createHangarApp(deps: { fetchText?: typeof safeFetchText } = {})
                 const source = fullSources.get(sourceId);
                 if (!source || Number(source.enabled) !== 1 || !isSourceContentCurrent(source) || !source.nodes_json) continue;
                 let nodes: NormalizedNode[];
-                try {
-                    nodes = JSON.parse(String(source.nodes_json)) as NormalizedNode[];
-                } catch {
-                    continue;
-                }
+                try { nodes = JSON.parse(String(source.nodes_json)) as NormalizedNode[]; } catch { continue; }
                 const count = filterNodesForSelection(nodes, selection).length;
                 if (count > 0) entries.push({ sourceId, count });
             }
             contributions.set(Number(output.id), entries);
         }
-        return c.html(await renderOverview(c, { sources, outputs, pulls, pending, stopped, stale, totalNodes, budget, statuses, contributions }));
+        return c.html(renderOverviewPage({ sources, outputs, pulls, statuses, contributions, budget: dailyBudget(sources) }));
     });
 
     app.get('/admin/sources', async (c) => {
         const db = (c.env as HangarEnv).DB!;
         const sources = await listSources(db);
-        return c.html(renderSourcesPage(sources, dailyBudget(sources)));
+        const outputs = await listOutputs(db);
+        const supply = new Map<number, string[]>();
+        for (const o of outputs) {
+            for (const sid of new Set(selectionSourceIds(parseOutputSelection(o.selection_json)))) {
+                const list = supply.get(sid) ?? [];
+                list.push(String(o.name));
+                supply.set(sid, list);
+            }
+        }
+        const settings = await readSettings(db);
+        return c.html(renderSourcesPage({ sources, budget: dailyBudget(sources), supply, defaultRefreshMinutes: settings.default_refresh_minutes }));
     });
 
     app.get('/admin/sources/:id', async (c) => {
@@ -366,13 +381,25 @@ export function createHangarApp(deps: { fetchText?: typeof safeFetchText } = {})
         const id = Number(c.req.param('id'));
         const source = await getSource(db, id, true);
         if (!source) return c.html(<Shell title="订阅源不存在" active="sources"><h1>订阅源不存在</h1><p><a href="/admin/sources">返回订阅源</a></p></Shell>, 404);
-        return c.html(renderSourceDetailPage(source));
+        let nodes: NormalizedNode[] = [];
+        try { nodes = source.nodes_json ? JSON.parse(String(source.nodes_json)) as NormalizedNode[] : []; } catch { nodes = []; }
+        let diff: { oldCount?: number; newCount?: number; dropped?: string[]; added?: string[] } | null = null;
+        try { diff = source.pending_diff_summary ? JSON.parse(String(source.pending_diff_summary)) : null; } catch { diff = null; }
+        const affectedOutputs = (await listOutputs(db))
+            .filter(o => selectionSourceIds(parseOutputSelection(o.selection_json)).includes(id))
+            .map(o => ({ id: Number(o.id), name: String(o.name) }));
+        return c.html(renderSourceDetailPage({ source, nodes, affectedOutputs, diff }));
     });
 
     app.get('/admin/templates', async (c) => {
         const db = (c.env as HangarEnv).DB!;
         const templates = await listTemplates(db);
-        return c.html(renderTemplatesPage(templates));
+        const outputs = (await listOutputs(db)).map(o => ({
+            id: Number(o.id), name: String(o.name),
+            policy_template_id: o.policy_template_id ? Number(o.policy_template_id) : null,
+            format: String(o.format),
+        }));
+        return c.html(renderTemplatesPage({ templates, outputs }));
     });
 
     app.get('/admin/outputs', async (c) => {
@@ -381,14 +408,60 @@ export function createHangarApp(deps: { fetchText?: typeof safeFetchText } = {})
         const sources = await listSources(db);
         const statuses = new Map<number, Awaited<ReturnType<typeof deriveOutputStatus>>>();
         for (const output of outputs) statuses.set(Number(output.id), await deriveOutputStatus(db, output));
-        return c.html(renderOutputsPage(outputs, statuses, sources));
+        const sourceNames = new Map(sources.map(s => [Number(s.id), String(s.name)]));
+        const quotaInfo = await buildQuotaInfo(db, outputs);
+        return c.html(renderOutputsPage({ outputs, statuses, sourceNames, quotaInfo }));
     });
 
     app.get('/admin/outputs/new', async (c) => {
         const db = (c.env as HangarEnv).DB!;
         const sources = await listSources(db);
         const templates = await listTemplates(db);
-        return c.html(renderNewOutputPage(sources, templates));
+        const defaults = await readSettings(db);
+        return c.html(renderNewOutputPage({ sources, templates, defaults }));
+    });
+
+    app.get('/admin/outputs/:id', async (c) => {
+        const db = (c.env as HangarEnv).DB!;
+        const id = Number(c.req.param('id'));
+        const output = await getOutputById(db, id);
+        if (!output) return c.html(<Shell title="出口不存在" active="outputs"><h1>出口不存在</h1><p><a href="/admin/outputs">返回订阅出口</a></p></Shell>, 404);
+        const tplRow = output.policy_template_id ? await getTemplate(db, Number(output.policy_template_id)) : null;
+        output.template_name = tplRow ? String(tplRow.name) : null;
+        const diagnosis = await deriveOutputStatus(db, output);
+        const pulls = await listPulls(db, id, 50);
+        const quotaInfo = (await buildQuotaInfo(db, [output])).get(id) ?? { text: '不限制拉取', pct: null };
+        const selection = parseOutputSelection(output.selection_json);
+        const sourceNames = new Map<number, string>();
+        const contributions: Array<{ sourceId: number; count: number }> = [];
+        for (const sid of new Set(selectionSourceIds(selection))) {
+            const full = await getSource(db, sid, true);
+            if (full) sourceNames.set(sid, String(full.name));
+            if (!full || Number(full.enabled) !== 1 || !isSourceContentCurrent(full) || !full.nodes_json) continue;
+            try {
+                const nodes = JSON.parse(String(full.nodes_json)) as NormalizedNode[];
+                const count = filterNodesForSelection(nodes, selection).length;
+                if (count > 0) contributions.push({ sourceId: sid, count });
+            } catch { /* ignore broken snapshot */ }
+        }
+        let stalePins: Awaited<ReturnType<typeof stalePinDetails>> = [];
+        try {
+            if (selection.mode === 'pins' && Array.isArray(selection.pins)) {
+                const nodes = await loadNodesForSelection(db, { sources: selection.sources ?? [], mode: 'all' });
+                const rawNames = await loadRawNameMapForSources(db, selectionSourceIds(selection));
+                const candidates = nodes.map(node => ({
+                    ...node,
+                    rawName: rawNames.get(node.nodeKey) ?? (typeof node.proxy?.tag === 'string' && node.proxy.tag ? node.proxy.tag : node.name),
+                }));
+                stalePins = stalePinDetails(selection, candidates);
+            }
+        } catch { stalePins = []; }
+        const selectionModeText = selection.mode === 'pins'
+            ? `手动选择 ${Array.isArray(selection.pins) ? selection.pins.length : 0} 个`
+            : selection.mode === 'filter'
+                ? [selection.keyword ? `包含「${selection.keyword}」` : '', selection.excludeKeyword ? `不包含「${selection.excludeKeyword}」` : ''].filter(Boolean).join('，') || '按名称筛选'
+                : '全部节点';
+        return c.html(renderOutputDetailPage({ output, diagnosis, quotaInfo, pulls, sourceNames, contributions, stalePins, selectionModeText }));
     });
 
     app.get('/admin/outputs/:id/edit', async (c) => {
@@ -399,7 +472,7 @@ export function createHangarApp(deps: { fetchText?: typeof safeFetchText } = {})
         output.selection_json = JSON.stringify(recoveredSelection);
         const sources = await listSources(db);
         const templates = await listTemplates(db);
-        const allNodes: Array<{ sourceId: number; sourceName: string; name: string; rawName: string; country: string; nodeKey: string; proto: string; matchIndex: string }> = [];
+        const allNodes: EditNode[] = [];
         const enabledRebindNodes: Array<NormalizedNode & { rawName?: string; sourceId: number }> = [];
         for (const source of sources) {
             if (Number(source.enabled) !== 1) continue;
@@ -421,14 +494,23 @@ export function createHangarApp(deps: { fetchText?: typeof safeFetchText } = {})
             }
         }
         const rebindNodes = recoveredSelection.mode === 'pins' ? enabledRebindNodes : [];
-        return c.html(renderOutputEditPage(output, sources, templates, allNodes, rebindNodes));
+        return c.html(renderOutputEditPage({ output, sources, templates, allNodes, rebindNodes }));
     });
 
     app.get('/admin/pulls', async (c) => {
         const db = (c.env as HangarEnv).DB!;
         const filter = c.req.query('status') ?? 'all';
-        const pulls = await listPulls(db, undefined, 200, filter !== 'all' ? filter : undefined);
-        return c.html(renderPullsPage(pulls, filter));
+        const outputFilter = c.req.query('output') ?? 'all';
+        const pulls = await listPulls(db, outputFilter !== 'all' ? Number(outputFilter) : undefined, 200, filter !== 'all' ? filter : undefined);
+        const outputs = (await listOutputs(db)).map(o => ({ id: Number(o.id), name: String(o.name) }));
+        return c.html(renderPullsPage({ pulls, filter, outputs, outputFilter }));
+    });
+
+    app.get('/admin/settings', async (c) => {
+        const db = (c.env as HangarEnv).DB!;
+        const settings = await readSettings(db);
+        const templates = await listTemplates(db);
+        return c.html(renderSettingsPage({ settings, templates }));
     });
 
     // ---------- sources API ----------
@@ -1117,6 +1199,8 @@ export function createHangarApp(deps: { fetchText?: typeof safeFetchText } = {})
             };
         }
         const diagnosis = await deriveOutputStatus(db, output);
+        const previewBody = await readJson<{ fresh?: boolean }>(c).catch(() => ({} as { fresh?: boolean }));
+        const forceFresh = previewBody.fresh === true;
         let cachePath = 'none';
         let deliveredText: string | null = null;
         try {
@@ -1124,12 +1208,12 @@ export function createHangarApp(deps: { fetchText?: typeof safeFetchText } = {})
             if (preflight.kind === 'ready') {
                 const prevRow = await getPrevCache(db, Number(output.id));
                 const cache = assessOutputCache(output, preflight.cacheKey!, nowSeconds(), prevRow);
-                if (cache.cacheHit && cache.currentBody !== null) {
+                if (!forceFresh && cache.cacheHit && cache.currentBody !== null) {
                     cachePath = 'hit';
                     deliveredText = cache.currentBody;
                 } else if (cache.delivery === 'render') {
                     cachePath = 'lazy';
-                } else if (cache.delivery === 'prev' && cache.lastGoodBody !== null) {
+                } else if (!forceFresh && cache.delivery === 'prev' && cache.lastGoodBody !== null) {
                     cachePath = 'prev';
                     deliveredText = cache.lastGoodBody;
                 }
@@ -1295,896 +1379,6 @@ export function createHangarApp(deps: { fetchText?: typeof safeFetchText } = {})
     });
 
     return app;
-}
-
-// ---------- pages (server-rendered) ----------
-
-function fmtTime(ts: unknown): string {
-    const n = Number(ts ?? 0);
-    if (!n) return '—';
-    return new Date(n * 1000).toLocaleString('zh-CN', { hour12: false });
-}
-
-function trafficText(source: Row): string {
-    try {
-        const t = source.traffic_json ? JSON.parse(String(source.traffic_json)) as { upload?: number; download?: number; total?: number; expire?: number } : null;
-        if (!t) return '无用量信息';
-        const gb = (v?: number) => v === undefined ? '—' : `${(v / 1073741824).toFixed(1)}GiB`;
-        const used = gb((t.upload ?? 0) + (t.download ?? 0));
-        return `${used} / ${gb(t.total)}${t.expire ? `，${new Date(t.expire * 1000).toLocaleDateString('zh-CN')}到期` : ''}`;
-    } catch { return '无用量信息'; }
-}
-
-const SHANGHAI_CALENDAR = new Intl.DateTimeFormat('en-CA', {
-    timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', hourCycle: 'h23',
-});
-
-function shanghaiCalendarParts(ts: number): { date: string; hour: number } {
-    const values: Record<string, string> = {};
-    for (const part of SHANGHAI_CALENDAR.formatToParts(new Date(ts * 1000))) {
-        if (part.type !== 'literal') values[part.type] = part.value;
-    }
-    return {
-        date: `${values.year ?? ''}-${values.month ?? ''}-${values.day ?? ''}`,
-        hour: Number(values.hour ?? 0) % 24,
-    };
-}
-
-async function renderOverview(c: Context<AppEnv>, data: {
-    sources: Row[]; outputs: Row[]; pulls: Row[]; pending: Row[]; stopped: Row[]; stale: Row[]; totalNodes: number; budget: number;
-    statuses: Map<number, OutputDiagnosis>;
-    contributions: Map<number, Array<{ sourceId: number; count: number }>>;
-}) {
-    const { sources, outputs, pulls, pending, stopped, stale, totalNodes, budget, statuses, contributions } = data;
-    const firstRun = sources.length === 0;
-    const alerted = outputs.filter(output => (statuses.get(Number(output.id))?.alerts.length ?? 0) > 0);
-    const stoppedIds = new Set(stopped.map(output => Number(output.id)));
-    const sourceIndex = new Map(sources.map((source, index) => [Number(source.id), index]));
-    const outputSources = contributions;
-    const sourceCenter = (index: number) => index * 88 + 36;
-    const outputCenter = (index: number) => index * 120 + 48;
-    const flowHeight = Math.max(sources.length * 88 - 16, outputs.length * 120 - 24, 220);
-    const pathMarkup: string[] = [];
-    const stopMarkup: string[] = [];
-    outputs.forEach((output, outputIndex) => {
-        const outputId = Number(output.id);
-        const isStopped = stoppedIds.has(outputId);
-        const y2 = outputCenter(outputIndex);
-        for (const entry of outputSources.get(outputId) ?? []) {
-            const sourceId = entry.sourceId;
-            const sourcePos = sourceIndex.get(sourceId) ?? 0;
-            const y1 = sourceCenter(sourcePos);
-            const width = Math.max(3, Math.min(12, 3 + Math.log2(1 + entry.count)));
-            const dash = isStopped ? ' stroke-dasharray="7 7"' : '';
-            pathMarkup.push(`<path class="flow-path" data-flow-source="${sourceId}" data-flow-output="${outputId}" d="M0 ${y1} C200 ${y1} 200 ${y2} 400 ${y2}" fill="none" stroke="#F8C800" stroke-width="${width.toFixed(1)}"${dash} vector-effect="non-scaling-stroke"></path>`);
-        }
-        if (isStopped) {
-            const related = (outputSources.get(outputId) ?? []).map(entry => entry.sourceId).join(',');
-            stopMarkup.push(`<g class="flow-stop-mark" data-flow-sources="${related}"><line x1="384" y1="${y2 - 24}" x2="384" y2="${y2 + 24}" stroke="#F8C800" stroke-width="6" stroke-dasharray="10 6"></line><line x1="392" y1="${y2 - 24}" x2="392" y2="${y2 + 24}" stroke="#F8C800" stroke-width="2"></line></g>`);
-        }
-    });
-    const svgMarkup = `<svg role="img" aria-label="订阅源到订阅出口的节点流向" viewBox="0 0 400 ${flowHeight}" preserveAspectRatio="none">${pathMarkup.join('')}${stopMarkup.join('')}</svg>`;
-    const sourceHint = (source: Row) => {
-        const sourceId = Number(source.id);
-        const affected = outputs.filter(output => (outputSources.get(Number(output.id)) ?? []).some(entry => entry.sourceId === sourceId));
-        return affected.length > 0
-            ? `${String(source.name)} 供给 ${affected.length} 个出口：${affected.map(output => String(output.name)).join('、')}。`
-            : `${String(source.name)} 还没有进入任何出口。`;
-    };
-    return (
-        <Shell title="总览" active="overview">
-            <div class="page-head">
-                <div>
-                    <h1>{stopped.length > 0 ? `${stopped.length} 个出口已停止下发，其余正常` : '总览'}</h1>
-                    <p class="lead">{sources.filter(source => Number(source.enabled) === 1).length} 个订阅源在线，共 {totalNodes} 个可用节点。今日预计自动刷新 {Math.round(budget * 10) / 10} 次（预算 24 次）。</p>
-                </div>
-                <div class="page-actions">
-                    <a class="btn ghost" href="/admin/sources">添加订阅源</a>
-                    <a class="btn yellow" href="/admin/outputs/new">新建出口</a>
-                </div>
-            </div>
-            {firstRun && (
-                <div class="card">
-                    <h2 style="margin-top:0">还没有可以下发的节点</h2>
-                    <p class="sub">完成三步，就能得到一条客户端订阅链接。</p>
-                    <ol>
-                        <li><strong>添加订阅源</strong>：粘贴机场订阅地址或自建节点文本。 <a href="/admin/sources">添加订阅源 →</a></li>
-                        <li><strong>确认策略模板</strong>：已准备好“主力均衡”，可直接使用。 <a href="/admin/templates">查看模板 →</a></li>
-                        <li><strong>新建出口</strong>：选节点和客户端格式，生成订阅链接。 <a href="/admin/outputs/new">新建出口 →</a></li>
-                    </ol>
-                </div>
-            )}
-            {!firstRun && (
-                <>
-                    <section class="flow-desktop" aria-label="节点流向">
-                        <div class="flow-inner">
-                            <div class="flow-heads"><span>订阅源</span><span></span><span>订阅出口和节点数</span></div>
-                            <div class="flow-grid">
-                                <div class="flow-col">
-                                    {sources.map(source => (
-                                        <button type="button" class="flow-src" data-flow-source={String(source.id)} data-hint={sourceHint(source)} aria-pressed="false">
-                                            <strong>{String(source.name)}</strong>
-                                            <span>{Number(source.node_count ?? 0)} 个节点{Number(source.enabled) === 1 ? '' : '，已停用'}{Number(source.refresh_minutes ?? 0) === 0 ? '，手动刷新' : ''}</span>
-                                        </button>
-                                    ))}
-                                </div>
-                                <div class="flow-center" style={`min-height:${flowHeight}px`} dangerouslySetInnerHTML={{ __html: svgMarkup }} />
-                                <div class="flow-col flow-out-col">
-                                    {outputs.map(output => {
-                                        const outputId = Number(output.id);
-                                        const derived = statuses.get(outputId);
-                                        const isStopped = stoppedIds.has(outputId);
-                                        return (
-                                            <a class={`flow-out${isStopped ? ' stopped' : ''}`} href="/admin/outputs" data-flow-output={String(outputId)} data-flow-sources={(outputSources.get(outputId) ?? []).map(entry => entry.sourceId).join(',')}>
-                                                <span>
-                                                    <strong>{String(output.name)}</strong><br />
-                                                    <span class="flow-meta">{String(output.format)} · {String(output.template_name ?? '不使用模板')} · {derived?.detail ?? ''}</span>
-                                                </span>
-                                                <span class="flow-count">{derived?.nodeCount ?? 0}</span>
-                                            </a>
-                                        );
-                                    })}
-                                    {outputs.length === 0 && <p class="sub" style="color:#DDE2E5">还没有出口</p>}
-                                </div>
-                            </div>
-                            <p class="flow-hint" id="flowHint" data-default="线越粗，供给的节点越多。点一个订阅源，看它影响哪些出口。">线越粗，供给的节点越多。点一个订阅源，看它影响哪些出口。</p>
-                        </div>
-                    </section>
-                    <section class="flow-mobile" aria-label="出口和节点来源">
-                        <h2>出口和节点来源</h2>
-                        {outputs.map(output => {
-                            const outputId = Number(output.id);
-                            const derived = statuses.get(outputId);
-                            const isStopped = stoppedIds.has(outputId);
-                            const relatedSources = (outputSources.get(outputId) ?? [])
-                                .map(entry => ({ source: sources[sourceIndex.get(entry.sourceId) ?? 0], count: entry.count }))
-                                .filter(item => Boolean(item.source));
-                            return (
-                                <a class={`flow-mobile-out${isStopped ? ' stopped' : ''}`} href="/admin/outputs">
-                                    <span class="top">
-                                        <span><span class="name">{String(output.name)}</span><br /><span class="meta">{String(output.format)} · {String(output.template_name ?? '不使用模板')} · {derived?.detail ?? ''}</span></span>
-                                        <span class="count">{derived?.nodeCount ?? 0}</span>
-                                    </span>
-                                    {relatedSources.length > 0 && (
-                                        <span class="flow-chips">
-                                            {relatedSources.map(item => <span class="flow-chip">{String(item.source.name)} {item.count}</span>)}
-                                        </span>
-                                    )}
-                                </a>
-                            );
-                        })}
-                        {outputs.length === 0 && <p class="sub" style="color:#DDE2E5;margin:10px 0">还没有出口</p>}
-                    </section>
-                </>
-            )}
-            <div class="grid2">
-                <div class="card">
-                    <h3 style="margin-top:0">需要处理</h3>
-                    {pending.map(source => <p><span class="warn">有毒快照待确认</span>：{String(source.name)} <a href={`/admin/sources/${source.id}`}>去处理 →</a></p>)}
-                    {stale.map(source => <p><span class="warn">用量信息已过期</span>：{String(source.name)}</p>)}
-                    {alerted.map(output => <p><span class="warn">软限告警</span>：{String(output.name)} <span class="sub">（{statuses.get(Number(output.id))?.alerts.join('；')}）</span> <a href="/admin/outputs">查看 →</a></p>)}
-                    {stopped.map(output => <p><span class="err">出口已停发</span>：{String(output.name)} <span class="sub">（{statuses.get(Number(output.id))?.detail ?? ''}）</span> <a href="/admin/outputs">查看 →</a></p>)}
-                    {pending.length + stale.length + stopped.length + alerted.length === 0 && <p class="ok">目前没有需要处理的问题。</p>}
-                </div>
-                <div class="card">
-                    <h3 style="margin-top:0">最近拉取 <a class="sub" href="/admin/pulls" style="font-size:13px">全部记录 →</a></h3>
-                    {pulls.map(pull => <p>{fmtTime(pull.ts)} <span class={pull.status === 'ok' ? 'ok' : pull.status === 'blocked' ? 'err' : 'warn'}>{pull.status === 'ok' ? '成功' : pull.status === 'blocked' ? '已拦截' : '出错'}</span> <span class="sub">{String(pull.public_msg ?? pull.internal_reason ?? '')}</span></p>)}
-                    {pulls.length === 0 && <p class="sub">暂无拉取记录</p>}
-                </div>
-            </div>
-            <script dangerouslySetInnerHTML={{ __html: `(()=>{
-const sources=[...document.querySelectorAll('.flow-src')];
-const paths=[...document.querySelectorAll('.flow-path')];
-const outs=[...document.querySelectorAll('.flow-out')];
-const marks=[...document.querySelectorAll('.flow-stop-mark')];
-const hint=document.getElementById('flowHint');
-const fallback=hint?.dataset.default||'';
-let picked=null;
-sources.forEach(btn=>{btn.onclick=()=>{
- const id=btn.dataset.flowSource||'';
- picked=picked===id?null:id;
- sources.forEach(other=>{const on=other.dataset.flowSource===picked;other.classList.toggle('active',on);other.setAttribute('aria-pressed',String(on));other.classList.toggle('dim',!!picked&&!on)});
- paths.forEach(p=>p.classList.toggle('dim',!!picked&&p.dataset.flowSource!==picked));
- outs.forEach(o=>{const rel=!picked||String(o.dataset.flowSources||'').split(',').includes(picked);o.classList.toggle('dim',!rel);o.classList.toggle('highlight',!!picked&&rel)});
- marks.forEach(m=>{const rel=!picked||String(m.dataset.flowSources||'').split(',').includes(picked);m.classList.toggle('dim',!rel)});
- if(hint)hint.textContent=picked?(btn.dataset.hint||''):fallback;
-};});
-})();`}} />
-        </Shell>
-    );
-}
-
-function renderSourcesPage(sources: Row[], budget: number) {
-    const completedHours = new Map<number, string[]>();
-    const pendingHours = new Map<number, string[]>();
-    const today = shanghaiCalendarParts(nowSeconds()).date;
-    const markHour = (target: Map<number, string[]>, value: unknown, label: string) => {
-        const ts = Number(value ?? 0);
-        if (!(ts > 0)) return;
-        const parts = shanghaiCalendarParts(ts);
-        if (parts.date !== today) return;
-        const list = target.get(parts.hour) ?? [];
-        if (!list.includes(label)) list.push(label);
-        target.set(parts.hour, list);
-    };
-    for (const source of sources) {
-        if (Number(source.enabled) !== 1 || !(Number(source.refresh_minutes ?? 0) > 0)) continue;
-        const label = String(source.name ?? '?').trim().slice(0, 1).toUpperCase() || '·';
-        markHour(completedHours, source.last_fetch_at, label);
-        markHour(pendingHours, source.next_due_at, label);
-    }
-    return (
-        <Shell title="订阅源" active="sources">
-            <h1>订阅源</h1>
-            <p class="lead">机场订阅和自建节点都从这里进来。今天的自动刷新预计 {Math.round(budget * 10) / 10} 次，预算上限 24 次/天，超出只是顺延，不会拦截保存。{budget > 20 && budget <= 24 && <span class="warn">已接近 24 次预算上限，部分刷新可能顺延。</span>}{budget > 24 && <span class="warn">已超出预算，Cron 仍按每小时 1 个源顺延执行。</span>}</p>
-            <div class="card">
-                <strong>今天的自动刷新</strong>
-                <div class="row" style="margin-top:8px;flex-wrap:nowrap;overflow-x:auto">
-                    {Array.from({ length: 24 }, (_, hour) => (
-                        <span key={hour} title={`${hour}:00`} style={`flex:1;min-width:26px;height:36px;display:flex;align-items:center;justify-content:center;border-radius:4px;font-size:13px;font-weight:700;${completedHours.has(hour) ? 'background:#2A3137;color:#fff' : pendingHours.has(hour) ? 'background:#F8C800;color:#1A2127' : 'background:#E1E5E7;color:#56616A'}`}>{completedHours.get(hour)?.join('') ?? pendingHours.get(hour)?.join('') ?? hour}</span>
-                    ))}
-                </div>
-                <p class="sub" style="margin:6px 0 0">深色为今天已完成，黄色为今天待刷新；Cron 每小时最多刷新 1 个到期源。</p>
-            </div>
-            <div class="card">
-                <h3 style="margin-top:0">添加订阅源</h3>
-                <div class="row">
-                    <div><label>名称</label><input id="srcName" placeholder="例如 Home-Edge" /></div>
-                    <div><label>类型</label><select id="srcKind"><option value="airport">机场订阅 URL</option><option value="self">自建节点文本</option></select></div>
-                    <div><label>自动刷新（分钟，0=仅手动）</label><input id="srcRefresh" type="number" value="360" /></div>
-                </div>
-                <label>机场订阅地址 / 自建节点文本（不要填裸 IP 或内网地址）</label>
-                <textarea id="srcPayload" rows={4} placeholder="https://… 或 ss://… 每行一个节点"></textarea>
-                <p id="srcMsg"></p>
-                <button class="btn yellow" id="addSourceBtn" type="button">保存并刷新一次</button>
-            </div>
-            <table class="t src-desktop">
-                <thead><tr><th>名称</th><th>状态</th><th>节点</th><th>本期用量</th><th>刷新</th><th>操作</th></tr></thead>
-                <tbody>
-                    {sources.map(source => (
-                        <tr>
-                            <td><a href={`/admin/sources/${source.id}`}><strong>{String(source.name)}</strong></a><div class="sub">{source.kind === 'self' ? '自建节点' : '机场订阅'}</div></td>
-                            <td>{source.status === 'pending_review' ? <span class="warn">有毒快照待确认</span> : Number(source.enabled) !== 1 ? <span class="err">已停用</span> : source.last_status === 'error' ? <span class="err">刷新失败</span> : <span class="ok">正常</span>}<div class="sub">{String(source.last_error ?? '')}</div></td>
-                            <td class="num">{Number(source.node_count ?? 0)} 个</td>
-                            <td>{trafficText(source)}{source.traffic_stale_at ? <div class="warn">用量已过期，保留上次值</div> : null}</td>
-                            <td>{Number(source.refresh_minutes ?? 0) > 0 ? `每 ${Number(source.refresh_minutes)} 分钟` : '仅手动'}<div class="sub">下次 {fmtTime(source.next_due_at)}</div></td>
-                            <td style="white-space:nowrap"><a class="btn small ghost" href={`/admin/sources/${source.id}`}>编辑</a>{' '}<button class="btn small ghost refresh-btn" data-id={String(source.id)} type="button">刷新</button>{' '}<button class="btn small danger src-del" data-id={String(source.id)} type="button">删除</button></td>
-                        </tr>
-                    ))}
-                    {sources.length === 0 && <tr><td colspan={6} class="sub">还没有订阅源，先在上方添加。</td></tr>}
-                </tbody>
-            </table>
-            <div class="src-mobile" aria-label="订阅源列表">
-                {sources.map(source => (
-                    <article class="src-card" data-mobile-source={String(source.id)}>
-                        <div class="src-card-head">
-                            <div style="min-width:0;flex:1 1 130px">
-                                <a href={`/admin/sources/${source.id}`}><strong>{String(source.name)}</strong></a>
-                                <div class="sub">{source.kind === 'self' ? '自建节点' : '机场订阅'} · {Number(source.node_count ?? 0)} 个节点</div>
-                            </div>
-                            <div class="src-actions">
-                                <a class="btn small ghost" href={`/admin/sources/${source.id}`}>编辑</a>
-                                <button class="btn small ghost refresh-btn" data-id={String(source.id)} type="button">刷新</button>
-                                <button class="btn small danger src-del" data-id={String(source.id)} type="button">删除</button>
-                            </div>
-                        </div>
-                        <div class="src-meta">
-                            <div>状态：{source.status === 'pending_review' ? <span class="warn">有毒快照待确认</span> : Number(source.enabled) !== 1 ? <span class="err">已停用</span> : source.last_status === 'error' ? <span class="err">刷新失败</span> : <span class="ok">正常</span>}{source.last_error ? <div class="sub">{String(source.last_error)}</div> : null}</div>
-                            <div>本期用量：{trafficText(source)}{source.traffic_stale_at ? <div class="warn">用量已过期，保留上次值</div> : null}</div>
-                            <div>刷新：{Number(source.refresh_minutes ?? 0) > 0 ? `每 ${Number(source.refresh_minutes)} 分钟` : '仅手动'}</div>
-                            <div>下次：{fmtTime(source.next_due_at)}</div>
-                        </div>
-                    </article>
-                ))}
-            </div>
-            <script dangerouslySetInnerHTML={{ __html: CLIENT_SCRIPT + `
-document.getElementById('addSourceBtn').onclick=async()=>{const m=document.getElementById('srcMsg');try{const j=await api('/admin/api/sources',{method:'POST',body:JSON.stringify({name:document.getElementById('srcName').value,kind:document.getElementById('srcKind').value,payload:document.getElementById('srcPayload').value,refreshMinutes:Number(document.getElementById('srcRefresh').value||0)})});m.innerHTML='<span class=ok>已保存，刷新结果：'+esc(j.refresh.status)+(j.refresh.nodeCount!==undefined?'，'+j.refresh.nodeCount+' 个节点':'')+(j.refresh.error?'，'+esc(j.refresh.error):'')+'</span>'+(j.overBudget?' <span class=warn>今日预计 '+j.dailyBudget+' 次，已超 24 次预算，将顺延。</span>':'');setTimeout(()=>location.reload(),900)}catch(e){m.innerHTML='<span class=err>'+esc(e.message)+'</span>'}};
-document.getElementById('srcKind').onchange=e=>{document.getElementById('srcRefresh').value=e.target.value==='self'?'0':'360'};
-document.querySelectorAll('.refresh-btn').forEach(b=>b.onclick=async()=>{b.disabled=true;try{const j=await api('/admin/api/sources/'+b.dataset.id+'/refresh',{method:'POST',body:'{}'});location.reload()}catch(e){alert(e.message);b.disabled=false}});
-document.querySelectorAll('.src-del').forEach(b=>b.onclick=async()=>{if(!confirm('确定删除这个订阅源？其节点将不再进入任何出口。'))return;try{await api('/admin/api/sources/'+b.dataset.id,{method:'DELETE'});location.reload()}catch(e){alert(e.message)}});
-`}} />
-        </Shell>
-    );
-}
-
-function renderSourceDetailPage(source: Row) {
-    let nodes: NormalizedNode[] = [];
-    try { nodes = source.nodes_json ? JSON.parse(String(source.nodes_json)) as NormalizedNode[] : []; } catch { nodes = []; }
-    let diffText = '';
-    try { diffText = source.pending_diff_summary ? JSON.stringify(JSON.parse(String(source.pending_diff_summary)), null, 2) : ''; } catch { diffText = ''; }
-    const isPending = source.status === 'pending_review';
-    return (
-        <Shell title={String(source.name)} active="sources">
-            <div class="page-head">
-                <div>
-                    <p style="margin:0 0 6px"><a href="/admin/sources">← 返回订阅源</a></p>
-                    <h1>{String(source.name)}</h1>
-                    <p class="lead">{source.kind === 'self' ? '自建节点' : '机场订阅'} · {Number(source.node_count ?? 0)} 个节点 · 用量 {trafficText(source)}</p>
-                </div>
-                <div class="page-actions">
-                    <a class="btn ghost" href="/admin/sources">返回列表</a>
-                    <button class="btn yellow" id="jumpSaveOps" type="button" disabled={isPending}>保存规则</button>
-                </div>
-            </div>
-            <input type="hidden" id="srcVersion" value={String(source.version ?? 1)} />
-            <input type="hidden" id="opsVersion" value={String(source.ops_version ?? 1)} />
-            <input type="hidden" id="pendingSnapshotHash" value={isPending ? String(source.pending_snapshot_hash ?? '') : ''} />
-            <input type="hidden" id="pendingOpsVersion" value={isPending ? String(source.pending_ops_version ?? source.ops_version ?? 0) : ''} />
-            {isPending && (
-                <div class="card">
-                    <h3 style="margin-top:0" class="warn">有毒快照待确认</h3>
-                    <p>新快照与上次可用节点差异过大，旧节点已冻结保留。请对照差异后再决定接受或丢弃；用量信息仍会继续更新。</p>
-                    <pre class="code">{diffText}</pre>
-                    <div class="row">
-                        <button class="btn yellow" id="acceptBtn" type="button">接受新快照</button>
-                        <button class="btn ghost" id="discardBtn" type="button">丢弃，保留旧节点</button>
-                    </div>
-                </div>
-            )}
-            <div class="seg-tabs">
-                <button class="seg-tab" data-tab="conn" type="button">连接与刷新</button>
-                <button class="seg-tab on" data-tab="ops" type="button">处理规则</button>
-                <button class="seg-tab" data-tab="nodes" type="button">节点（{nodes.length}）</button>
-            </div>
-            <div class="seg-panel" data-tab="conn">
-                <div class="card" style="max-width:640px">
-                    <h3 style="margin-top:0">连接与刷新</h3>
-                    <label>名称</label><input id="editName" value={String(source.name)} />
-                    <label>自动刷新间隔（分钟，0=仅手动）</label><input id="editRefresh" type="number" value={String(source.refresh_minutes ?? 0)} />
-                    <label>启用状态</label>
-                    <select id="editEnabled"><option value="1" selected={Number(source.enabled) === 1}>启用</option><option value="0" selected={Number(source.enabled) !== 1}>停用</option></select>
-                    <div class="row" style="margin-top:12px">
-                        <button class="btn" id="saveConnBtn" type="button">保存连接设置</button>
-                        <button class="btn ghost" id="refreshBtn" type="button">立即刷新</button>
-                    </div>
-                    <p id="connMsg"></p>
-                </div>
-            </div>
-            <div class="seg-panel on" data-tab="ops">
-                <div class="rules-layout">
-                    <div class="rules-edit">
-                        <div class="card">
-                            <h3 style="margin-top:0">从上到下依次执行</h3>
-                            <p class="sub">只在刷新或保存时计算，不影响客户端拉取速度。正则非法会在保存时被拦下。{isPending && <span class="warn">有待确认快照时先接受或丢弃，再改处理规则。</span>}</p>
-                            <div class="row" style="margin-bottom:8px">
-                                <button class="btn small ghost preset-op" data-op="exclude" type="button" disabled={isPending}>排除节点</button>
-                                <button class="btn small ghost preset-op" data-op="include" type="button" disabled={isPending}>只保留匹配</button>
-                                <button class="btn small ghost preset-op" data-op="replace" type="button" disabled={isPending}>替换名称</button>
-                                <button class="btn small ghost preset-op" data-op="badge" type="button" disabled={isPending}>添加地区标识</button>
-                                <button class="btn small ghost preset-op" data-op="rename" type="button" disabled={isPending}>模板改名</button>
-                                <button class="btn small ghost preset-op" data-op="remove_flag" type="button" disabled={isPending}>去除国旗</button>
-                                <button class="btn small ghost preset-op" data-op="sort" type="button" disabled={isPending}>按名称排序</button>
-                                <button class="btn small ghost preset-op" data-op="dedupe" type="button" disabled={isPending}>去重</button>
-                            </div>
-                            <div id="opsVisual" class="ops-visual"></div>
-                            <label style="margin-top:8px">高级 JSON（与可视化编辑同步）</label>
-                            <textarea id="opsJson" rows={12} disabled={isPending} style="font-family:ui-monospace,Menlo,monospace;font-size:13px">{String(source.ops_json ?? '[]')}</textarea>
-                            <div class="row" style="margin-top:10px">
-                                <button class="btn" id="saveOpsBtn" type="button" disabled={isPending}>保存规则并重算</button>
-                            </div>
-                            <p id="opsMsg"></p>
-                        </div>
-                    </div>
-                    <div class="rules-result">
-                        <div class="rules-result-head">
-                            <div><h2>处理结果</h2><span class="sub" id="ruleSummary">加载节点中…</span></div>
-                            <label style="color:#fff;display:flex;align-items:center;gap:8px;margin:0"><input type="checkbox" id="onlyChanged" style="width:auto" /> 只看有变化的</label>
-                        </div>
-                        <div class="rules-table" id="ruleRows"></div>
-                        <div class="rules-impact"><strong>保存后的影响</strong><div id="ruleImpact" class="sub" style="margin-top:6px">加载中…</div></div>
-                    </div>
-                </div>
-            </div>
-            <div class="seg-panel" data-tab="nodes">
-                <div class="card">
-                    <h3 style="margin-top:0">节点（{nodes.length}）</h3>
-                    <table class="t"><thead><tr><th>名称</th><th>地区</th><th>协议</th></tr></thead><tbody>
-                        {nodes.map(node => <tr><td>{node.name}</td><td><CountryBadge code={node.country} /></td><td>{String(node.proxy.type ?? '')}</td></tr>)}
-                        {nodes.length === 0 && <tr><td colspan={3} class="sub">暂无节点，先刷新一次。</td></tr>}
-                    </tbody></table>
-                </div>
-            </div>
-            <script dangerouslySetInnerHTML={{ __html: CLIENT_SCRIPT + `
-const id=${Number(source.id)};
-document.querySelectorAll('.seg-tab').forEach(b=>b.onclick=()=>{document.querySelectorAll('.seg-tab').forEach(x=>x.classList.toggle('on',x===b));document.querySelectorAll('.seg-panel').forEach(p=>p.classList.toggle('on',p.dataset.tab===b.dataset.tab))});
-async function saveConn(){const m=document.getElementById('connMsg');try{const j=await api('/admin/api/sources/'+id,{method:'PUT',body:JSON.stringify({version:Number(document.getElementById('srcVersion').value||1),name:document.getElementById('editName').value,refreshMinutes:Number(document.getElementById('editRefresh').value||0),enabled:document.getElementById('editEnabled').value==='1'})});document.getElementById('srcVersion').value=String(j.source.version);if(j.source.status==='pending_review'){m.innerHTML='<span class=warn>已保存；算子重算差异过大，待确认快照</span>';setTimeout(()=>location.reload(),1000)}else m.innerHTML='<span class=ok>已保存</span>'}catch(e){m.innerHTML='<span class=err>'+esc(e.message)+'</span>'}}
-document.getElementById('saveConnBtn').onclick=saveConn;
-document.getElementById('refreshBtn').onclick=async()=>{try{const j=await api('/admin/api/sources/'+id+'/refresh',{method:'POST',body:'{}'});location.reload()}catch(e){alert(e.message)}};
-const opLabels={filter_exclude:'排除节点',filter_include:'只保留匹配',regex_replace:'替换名称',rename_template:'模板改名',region_badge:'添加地区标识',remove_flag:'去除国旗',sort:'排序',dedupe:'去重'};
-const presets={exclude:{op:'filter_exclude',pattern:'官网|剩余流量|过期'},include:{op:'filter_include',pattern:''},replace:{op:'regex_replace',pattern:'\\\\s*·\\\\s*IEPL|\\\\s*\\\\d+\\\\.\\\\d+x',replacement:''},badge:{op:'region_badge'},rename:{op:'rename_template',template:'{name}'},remove_flag:{op:'remove_flag'},sort:{op:'sort',field:'name',order:'asc'},dedupe:{op:'dedupe'}};
-const opsTa=document.getElementById('opsJson');const opsVisual=document.getElementById('opsVisual');const opsLocked=${isPending ? 'true' : 'false'};let currentOps=[];
-function clonePreset(key){return JSON.parse(JSON.stringify(presets[key]))}
-function opFieldHtml(op,i){const dis=opsLocked?' disabled':'';const idx=String(i);const v=x=>esc(String(x??''));
-if(op.op==='filter_exclude'||op.op==='filter_include')return '<label style="margin-top:8px">匹配内容（支持正则）<input data-op-index="'+idx+'" data-field="pattern" value="'+v(op.pattern??op.value??'')+'"'+dis+'></label>';
-if(op.op==='regex_replace')return '<label style="margin-top:8px">匹配正则<input data-op-index="'+idx+'" data-field="pattern" value="'+v(op.pattern)+'"'+dis+'></label><label style="margin-top:8px">替换为<input data-op-index="'+idx+'" data-field="replacement" value="'+v(op.replacement)+'"'+dis+'></label>';
-if(op.op==='rename_template')return '<label style="margin-top:8px">名称模板（{name} / {country} / {proto}）<input data-op-index="'+idx+'" data-field="template" value="'+v(op.template??'{name}')+'"'+dis+'></label>';
-if(op.op==='region_badge')return '<label style="margin-top:8px">地区标识（留空使用国家码）<input data-op-index="'+idx+'" data-field="value" value="'+v(op.value??op.template??'')+'"'+dis+'></label>';
-if(op.op==='sort')return '<div class="row"><div><label>排序字段<select data-op-index="'+idx+'" data-field="field"'+dis+'><option value="name"'+(op.field!=='country'?' selected':'')+'>名称</option><option value="country"'+(op.field==='country'?' selected':'')+'>地区</option></select></label></div><div><label>方向<select data-op-index="'+idx+'" data-field="order"'+dis+'><option value="asc"'+(op.order!=='desc'?' selected':'')+'>升序</option><option value="desc"'+(op.order==='desc'?' selected':'')+'>降序</option></select></label></div></div>';
-return '<p class="sub" style="margin:6px 0 0">无需额外参数</p>'}
-function renderVisualOps(){if(!opsVisual)return;if(!currentOps.length){opsVisual.innerHTML='<p class="sub">暂无规则，点击上方按钮添加。</p>';return}const dis=opsLocked?' disabled':'';opsVisual.innerHTML=currentOps.map((op,i)=>'<div class="rule-item" data-op-index="'+i+'"><div class="row" style="justify-content:space-between;align-items:center"><strong>'+(i+1)+'. '+esc(opLabels[op.op]||op.op||'规则')+'</strong><label style="margin:0;color:var(--ink);display:flex;align-items:center;gap:6px"><input type="checkbox" data-op-index="'+i+'" data-field="enabled"'+(op.enabled===false?'':' checked')+dis+' style="width:auto"> 启用</label></div>'+opFieldHtml(op,i)+'<div class="row" style="margin-top:8px"><button type="button" class="link-btn op-move" data-index="'+i+'" data-dir="-1"'+dis+'>上移</button><button type="button" class="link-btn op-move" data-index="'+i+'" data-dir="1"'+dis+'>下移</button><button type="button" class="link-btn danger op-del" data-index="'+i+'"'+dis+' style="margin-left:auto">移除规则</button></div></div>').join('')}
-function loadVisualOps(){if(!opsTa)return;try{const parsed=JSON.parse(opsTa.value||'[]');currentOps=Array.isArray(parsed)?parsed:[]}catch{currentOps=[]}renderVisualOps()}
-document.querySelectorAll('.preset-op').forEach(b=>b.onclick=()=>{if(!opsTa||opsTa.disabled)return;const op=clonePreset(b.dataset.op);if(!op)return;currentOps.push(op);opsTa.value=JSON.stringify(currentOps,null,2);renderVisualOps();scheduleRulesPreview()});
-if(opsVisual){const applyField=t=>{const idx=Number(t.dataset.opIndex);if(!Number.isInteger(idx)||!currentOps[idx]||opsLocked)return;const field=t.dataset.field;if(!field)return;if(t.type==='checkbox')currentOps[idx][field]=t.checked;else{currentOps[idx][field]=t.value;if(field==='pattern'&&(currentOps[idx].op==='filter_exclude'||currentOps[idx].op==='filter_include'))delete currentOps[idx].value}opsTa.value=JSON.stringify(currentOps,null,2);scheduleRulesPreview()};opsVisual.addEventListener('input',e=>applyField(e.target));opsVisual.addEventListener('change',e=>applyField(e.target));opsVisual.addEventListener('click',e=>{const btn=e.target.closest('button');if(!btn||opsLocked)return;const idx=Number(btn.dataset.index);if(!Number.isInteger(idx)||!currentOps[idx])return;if(btn.classList.contains('op-del'))currentOps.splice(idx,1);else if(btn.classList.contains('op-move')){const next=idx+Number(btn.dataset.dir);if(next<0||next>=currentOps.length)return;[currentOps[idx],currentOps[next]]=[currentOps[next],currentOps[idx]]}else return;opsTa.value=JSON.stringify(currentOps,null,2);renderVisualOps();scheduleRulesPreview()})}
-loadVisualOps();
-document.getElementById('saveOpsBtn').onclick=async()=>{const m=document.getElementById('opsMsg');try{const ops=JSON.parse(document.getElementById('opsJson').value||'[]');const j=await api('/admin/api/sources/'+id+'/operators',{method:'PUT',body:JSON.stringify({operators:ops,expectedOpsVersion:Number(document.getElementById('opsVersion').value||1)})});let msg='规则已保存（版本 '+j.opsVersion+'）';let cls='ok';if(j.refreshStatus==='refreshed')msg+='，已重算';else if(j.refreshStatus==='pending_review'){cls='warn';msg+='，新快照差异过大，待确认'}else if(j.refreshStatus==='skipped_disabled'){cls='warn';msg+='，源已停用未重算'}else if(j.refreshStatus==='saved_refresh_failed'){cls='warn';msg+='，重算失败，请稍后重试'}m.innerHTML='<span class='+cls+'>'+esc(msg)+'</span>';setTimeout(()=>location.reload(),j.refreshStatus==='pending_review'?1200:900)}catch(e){m.innerHTML='<span class=err>'+esc(e.message)+'</span>'}};
-const jumpSave=document.getElementById('jumpSaveOps');if(jumpSave)jumpSave.onclick=()=>document.getElementById('saveOpsBtn').click();
-const acceptBtn=document.getElementById('acceptBtn');if(acceptBtn)acceptBtn.onclick=async()=>{try{await api('/admin/api/sources/'+id+'/accept-pending',{method:'POST',body:JSON.stringify({expectedOpsVersion:Number(document.getElementById('pendingOpsVersion').value||0),expectedSnapshotHash:document.getElementById('pendingSnapshotHash').value})});location.reload()}catch(e){alert(e.message)}};
-const discardBtn=document.getElementById('discardBtn');if(discardBtn)discardBtn.onclick=async()=>{try{await api('/admin/api/sources/'+id+'/discard-pending',{method:'POST',body:JSON.stringify({expectedOpsVersion:Number(document.getElementById('pendingOpsVersion').value||0),expectedSnapshotHash:document.getElementById('pendingSnapshotHash').value})});location.reload()}catch(e){alert(e.message)}};
-let sourceOutputs=[];let previewSeq=0;let previewTimer=null;
-async function renderRulesPreview(){const ta=document.getElementById('opsJson');const summary=document.getElementById('ruleSummary');const box=document.getElementById('ruleRows');const impact=document.getElementById('ruleImpact');if(!ta||!summary||!box||!impact)return;let ops=[];try{const parsed=JSON.parse(ta.value||'[]');if(!Array.isArray(parsed))throw new Error('必须为 JSON 数组');ops=parsed}catch(e){summary.textContent='规则 JSON 格式有误';box.innerHTML='<div class="rules-row"><span class="raw">'+esc(e.message)+'</span><span class="out"></span></div>';return}
-const seq=++previewSeq;try{const j=await api('/admin/api/sources/'+id+'/operators/preview',{method:'POST',body:JSON.stringify({operators:ops})});if(seq!==previewSeq)return;const rows=Array.isArray(j.rows)?j.rows:[];summary.textContent='保留 '+j.keptCount+' 个，过滤 '+j.droppedCount+' 个，改名 '+j.renamedCount+' 个';const only=document.getElementById('onlyChanged')?.checked;const visible=rows.filter(r=>!only||!r.keep||r.name!==r.raw);box.innerHTML=visible.length?visible.map(r=>'<div class="rules-row"><span class="raw">'+esc(r.raw)+'</span><span class="out'+(r.keep?'':' gone')+'">'+(r.keep?esc(r.name):'已过滤')+'</span></div>').join(''):'<div class="rules-row"><span class="raw">'+(only?'没有变化的节点':'暂无节点')+'</span><span class="out"></span></div>';const affected=sourceOutputs.filter(o=>{try{const sel=JSON.parse(o.selection_json||'{}');return Array.isArray(sel.sources)&&sel.sources.map(Number).includes(id)}catch{return false}});const names=affected.map(o=>String(o.name));let text=names.length?('保存后会影响 '+names.length+' 个出口：'+names.join('、')+'。'):'还没有出口引用这个源。';if(names.length&&j.keptCount===0)text+=' 处理结果没有可用节点，这些出口将无法下发。';impact.textContent=text}catch(e){if(seq!==previewSeq)return;summary.textContent=e.message;box.innerHTML='<div class="rules-row"><span class="raw">'+esc(e.message)+'</span><span class="out"></span></div>'}}
-function scheduleRulesPreview(){if(previewTimer)clearTimeout(previewTimer);previewTimer=setTimeout(renderRulesPreview,220)}
-api('/admin/api/outputs').then(oj=>{sourceOutputs=Array.isArray(oj.outputs)?oj.outputs:[];renderRulesPreview()}).catch(e=>{const summary=document.getElementById('ruleSummary');if(summary)summary.textContent=e.message});
-opsTa?.addEventListener('input',()=>{try{const parsed=JSON.parse(opsTa.value||'[]');if(Array.isArray(parsed)){currentOps=parsed;renderVisualOps()}}catch{}});
-document.getElementById('opsJson')?.addEventListener('input',scheduleRulesPreview);document.getElementById('onlyChanged')?.addEventListener('change',renderRulesPreview);
-`}} />
-        </Shell>
-    );
-}
-
-function renderTemplatesPage(templates: Row[]) {
-    return (
-        <Shell title="策略模板" active="templates">
-            <div class="page-head">
-                <div>
-                    <h1>策略模板</h1>
-                    <p class="lead">决定客户端里有哪些分组、流量默认怎么走。多个出口可以共用一个模板。</p>
-                </div>
-                <button class="btn ghost" id="tplNewBtn" type="button">新建模板</button>
-            </div>
-            <div class="tpl-grid" role="group" aria-label="选择模板">
-                {templates.map(t => (
-                    <div style="position:relative">
-                        <button class={`tpl-card${Number(t.is_default) === 1 ? ' on' : ''}`} data-id={String(t.id)} type="button">
-                            <strong>{String(t.name)}{Number(t.is_default) === 1 ? '（默认）' : ''}</strong>
-                            <span>{String(t.base_preset)} · {Number(t.group_by_country) === 1 ? '按国家分组' : '平铺'} · v{Number(t.version)}</span>
-                        </button>
-                        <button class="tpl-del link-btn danger" data-id={String(t.id)} type="button" style="min-height:32px;font-size:13px;position:absolute;right:12px;bottom:10px">删除</button>
-                    </div>
-                ))}
-            </div>
-            {templates.length === 0 && <p class="sub">还没有模板，点“新建模板”开始。</p>}
-            <div class="tpl-layout">
-                <section class="tpl-edit card">
-                    <h3 style="margin-top:0" id="tplFormTitle">编辑模板</h3>
-                    <input type="hidden" id="tplId" />
-                    <input type="hidden" id="tplVersion" />
-                    <label>模板名称</label><input id="tplName" />
-                    <label>规则范围</label>
-                    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px">
-                        <label style="display:flex;gap:8px;align-items:center;border:1px solid var(--edge);border-radius:6px;padding:10px 12px;color:var(--ink);cursor:pointer"><input type="radio" name="tplPreset" value="minimal" style="width:auto" /> <span><strong>精简</strong><br /><span class="sub">国内、私有、其余</span></span></label>
-                        <label style="display:flex;gap:8px;align-items:center;border:1px solid var(--edge);border-radius:6px;padding:10px 12px;color:var(--ink);cursor:pointer"><input type="radio" name="tplPreset" value="balanced" checked style="width:auto" /> <span><strong>均衡</strong><br /><span class="sub">再加常用服务</span></span></label>
-                        <label style="display:flex;gap:8px;align-items:center;border:1px solid var(--edge);border-radius:6px;padding:10px 12px;color:var(--ink);cursor:pointer"><input type="radio" name="tplPreset" value="comprehensive" style="width:auto" /> <span><strong>完整</strong><br /><span class="sub">全部内置规则</span></span></label>
-                    </div>
-                    <label style="display:flex;align-items:center;gap:8px;color:var(--ink)"><input type="checkbox" id="tplAuto" checked style="width:auto" /> 自动选择延迟最低的节点</label>
-                    <label style="display:flex;align-items:center;gap:8px;color:var(--ink)"><input type="checkbox" id="tplCountry" checked style="width:auto" /> 按国家或地区分组</label>
-                    <label style="display:flex;align-items:center;gap:8px;color:var(--ink)"><input type="checkbox" id="tplDefault" style="width:auto" /> 设为默认模板</label>
-                    <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;margin-top:14px">
-                        <h4 style="margin:0">自定义分组</h4>
-                        <button class="link-btn" id="tplModeToggle" type="button">切换 JSON</button>
-                    </div>
-                    <div id="tplCustomForm"></div>
-                    <div id="tplJsonBox" style="display:none">
-                        <label>customRules JSON（JSON 数组，支持 default 指定首选成员）</label>
-                        <textarea id="tplRules" rows={7} style="font-family:ui-monospace,Menlo,monospace;font-size:13px">[]</textarea>
-                    </div>
-                    <div class="row" style="margin-top:12px">
-                        <button class="btn yellow" id="tplSave" type="button">保存模板</button>
-                        <button class="btn ghost" id="tplPreviewBtn" type="button">预览分组</button>
-                    </div>
-                    <p id="tplMsg"></p>
-                </section>
-                <section class="tpl-preview">
-                    <h2>客户端里会看到</h2>
-                    <p class="sub" id="tplPreviewMeta">加载预览中…</p>
-                    <div id="tplPreview"></div>
-                </section>
-            </div>
-            <script dangerouslySetInnerHTML={{ __html: CLIENT_SCRIPT + `
-const templates=${JSON.stringify(templates)};
-const tplRulesTa=document.getElementById('tplRules');const tplCustomForm=document.getElementById('tplCustomForm');const tplJsonBox=document.getElementById('tplJsonBox');const tplModeToggle=document.getElementById('tplModeToggle');
-let tplCustomRules=[];let tplJsonMode=false;
-function splitRuleList(v){return String(v||'').split(/[，,]/).map(x=>x.trim()).filter(Boolean)}
-function joinRuleList(v){return Array.isArray(v)?v.map(String).join(', '):''}
-function parseRulesText(text){try{const parsed=JSON.parse(text||'[]');return Array.isArray(parsed)?parsed:null}catch{return null}}
-function renderCustomRules(){if(!tplCustomForm)return;if(!tplCustomRules.length){tplCustomForm.innerHTML='<p class="sub">暂无自定义分组。</p><button class="btn small ghost" type="button" id="tplAddRule">添加分组</button>';return}
-const rows=tplCustomRules.map((rule,i)=>{const def=String(rule.default??'');const custom=def&&def!=='DIRECT'&&def!=='REJECT'?'<option value="'+esc(def)+'" selected>'+esc(def)+'</option>':'';return '<div class="rule-item" data-rule-index="'+i+'"><div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px;align-items:end"><label>名称<input data-rule-index="'+i+'" data-field="name" value="'+esc(String(rule.name??''))+'"></label><label>规则集（逗号分隔）<input data-rule-index="'+i+'" data-field="site" value="'+esc(joinRuleList(rule.site))+'"></label><label>域名后缀（逗号分隔）<input data-rule-index="'+i+'" data-field="domain_suffix" value="'+esc(joinRuleList(rule.domain_suffix))+'"></label><label>默认走向<select data-rule-index="'+i+'" data-field="default"><option value="">跟随节点选择</option><option value="DIRECT"'+(def==='DIRECT'?' selected':'')+'>直连</option><option value="REJECT"'+(def==='REJECT'?' selected':'')+'>拦截</option>'+custom+'</select></label><button type="button" class="link-btn danger tpl-rule-del" data-rule-index="'+i+'">移除</button></div></div>'}).join('');
-tplCustomForm.innerHTML=rows+'<button class="btn small ghost" type="button" id="tplAddRule">添加分组</button>'}
-function setRulesText(text){tplRulesTa.value=text||'[]';tplCustomRules=parseRulesText(tplRulesTa.value)||[];renderCustomRules()}
-function syncRulesFromForm(){tplRulesTa.value=JSON.stringify(tplCustomRules,null,2);schedulePreview()}
-function presetValue(){const r=document.querySelector('input[name=tplPreset]:checked');return r?r.value:'balanced'}
-function setPreset(v){document.querySelectorAll('input[name=tplPreset]').forEach(r=>r.checked=r.value===v)}
-function markPicked(id){document.querySelectorAll('.tpl-card').forEach(b=>b.classList.toggle('on',b.dataset.id===String(id)))}
-function fillTemplate(t){if(!t)return;document.getElementById('tplId').value=t.id;document.getElementById('tplVersion').value=t.version;document.getElementById('tplName').value=t.name;setPreset(t.base_preset);document.getElementById('tplCountry').checked=Number(t.group_by_country)===1;document.getElementById('tplAuto').checked=Number(t.auto_select)===1;document.getElementById('tplDefault').checked=Number(t.is_default)===1;setRulesText(t.custom_rules_json||'[]');document.getElementById('tplFormTitle').textContent='编辑模板';markPicked(t.id);renderTemplatePreview()}
-document.querySelectorAll('.tpl-card').forEach(b=>b.onclick=()=>fillTemplate(templates.find(x=>String(x.id)===b.dataset.id)));
-document.getElementById('tplNewBtn').onclick=()=>{document.getElementById('tplId').value='';document.getElementById('tplVersion').value='';document.getElementById('tplName').value='';setPreset('balanced');document.getElementById('tplCountry').checked=true;document.getElementById('tplAuto').checked=true;document.getElementById('tplDefault').checked=false;setRulesText('[]');document.getElementById('tplFormTitle').textContent='新建模板';markPicked('');renderTemplatePreview()};
-document.querySelectorAll('.tpl-del').forEach(b=>b.onclick=async()=>{if(!confirm('确定删除这个模板？'))return;try{await api('/admin/api/templates/'+b.dataset.id,{method:'DELETE'});location.reload()}catch(e){alert(e.message)}});
-function tplBody(){return {name:document.getElementById('tplName').value.trim(),base_preset:presetValue(),group_by_country:document.getElementById('tplCountry').checked,auto_select:document.getElementById('tplAuto').checked,is_default:document.getElementById('tplDefault').checked,custom_rules_json:document.getElementById('tplRules').value.trim()||'[]'}}
-document.getElementById('tplSave').onclick=async()=>{const m=document.getElementById('tplMsg');try{const id=document.getElementById('tplId').value;if(id){await api('/admin/api/templates/'+id,{method:'PUT',body:JSON.stringify({...tplBody(),version:Number(document.getElementById('tplVersion').value||1)})})}else{await api('/admin/api/templates',{method:'POST',body:JSON.stringify(tplBody())})}location.reload()}catch(e){m.innerHTML='<span class=err>'+esc(e.message)+'</span>'}};
-let tplPreviewTimer=null;
-async function renderTemplatePreview(){const box=document.getElementById('tplPreview');const meta=document.getElementById('tplPreviewMeta');if(!box||!meta)return;try{const j=await api('/admin/api/templates/preview',{method:'POST',body:JSON.stringify({...tplBody(),templateId:document.getElementById('tplId').value?Number(document.getElementById('tplId').value):undefined})});meta.textContent='共 '+j.groups.length+' 个分组，用 '+j.nodeCount+' 个节点预览';box.innerHTML=j.groups.map(g=>'<div class="tpl-preview-row"><span>'+esc(g.name)+'</span><span>'+g.members.length+' 个</span></div>').join('')}catch(e){meta.textContent='预览失败';box.innerHTML='<p class=err>'+esc(e.message)+'</p>'}}
-function schedulePreview(){if(tplPreviewTimer)clearTimeout(tplPreviewTimer);tplPreviewTimer=setTimeout(renderTemplatePreview,250)}
-document.getElementById('tplPreviewBtn').onclick=renderTemplatePreview;
-if(tplModeToggle)tplModeToggle.onclick=()=>{tplJsonMode=!tplJsonMode;if(tplJsonMode){tplRulesTa.value=JSON.stringify(tplCustomRules,null,2);tplJsonBox.style.display='';tplCustomForm.style.display='none';tplModeToggle.textContent='返回表单'}else{const parsed=parseRulesText(tplRulesTa.value);if(parsed){tplCustomRules=parsed;renderCustomRules()}tplJsonBox.style.display='none';tplCustomForm.style.display='';tplModeToggle.textContent='切换 JSON';schedulePreview()}};
-if(tplCustomForm){const editForm=e=>{const t=e.target;const idx=Number(t.dataset.ruleIndex);if(!Number.isInteger(idx)||!tplCustomRules[idx])return;const field=t.dataset.field;if(!field)return;if(field==='site'||field==='domain_suffix')tplCustomRules[idx][field]=splitRuleList(t.value);else tplCustomRules[idx][field]=t.value;syncRulesFromForm()};tplCustomForm.addEventListener('input',editForm);tplCustomForm.addEventListener('change',editForm);tplCustomForm.addEventListener('click',e=>{if(e.target.id==='tplAddRule'){tplCustomRules.push({name:'',site:[],domain_suffix:[],default:''});syncRulesFromForm();renderCustomRules();return}const btn=e.target.closest('.tpl-rule-del');if(!btn)return;const idx=Number(btn.dataset.ruleIndex);if(!Number.isInteger(idx))return;tplCustomRules.splice(idx,1);syncRulesFromForm();renderCustomRules()})}
-tplRulesTa.addEventListener('input',()=>{const parsed=parseRulesText(tplRulesTa.value);if(parsed){tplCustomRules=parsed;if(!tplJsonMode)renderCustomRules()}schedulePreview()});
-['tplName','tplAuto','tplCountry','tplDefault'].forEach(id=>document.getElementById(id).addEventListener('input',schedulePreview));
-document.querySelectorAll('input[name=tplPreset]').forEach(r=>r.addEventListener('change',schedulePreview));
-const initial=templates.find(x=>Number(x.is_default)===1)||templates[0];if(initial)fillTemplate(initial);else{setRulesText('[]');renderTemplatePreview()}
-`}} />
-        </Shell>
-    );
-}
-
-function renderOutputsPage(outputs: Row[], statuses: Map<number, OutputDiagnosis>, sources: Row[]) {
-    const sourceNames = new Map(sources.map(source => [Number(source.id), String(source.name)]));
-    return (
-        <Shell title="订阅出口" active="outputs">
-            <div class="page-head">
-                <div>
-                    <h1>订阅出口</h1>
-                    <p class="lead">每个出口对应一条客户端订阅链接。</p>
-                </div>
-                <a class="btn yellow" href="/admin/outputs/new">新建出口</a>
-            </div>
-            <div class="out-list" aria-label="出口列表">
-                <div class="out-inner">
-                    <div class="out-head"><span>名称</span><span>状态</span><span>节点</span><span>限额</span><span>上次拉取</span><span></span></div>
-                    {outputs.map(output => {
-                        const outputId = Number(output.id);
-                        const derived = statuses.get(outputId);
-                        const alerts = derived?.alerts ?? [];
-                        const stopped = Boolean(derived && !['ok', 'prev_cache'].includes(derived.status));
-                        const statusClass = stopped ? 'err' : derived?.status === 'prev_cache' ? 'warn' : alerts.length > 0 ? 'warn' : 'ok';
-                        const statusLabel = stopped ? '已停止下发' : derived?.status === 'prev_cache' ? '待更新' : alerts.length > 0 ? '告警' : '正常';
-                        const selection = parseOutputSelection(output.selection_json);
-                        const selectedIds = selectionSourceIds(selection);
-                        const sourceText = selectedIds.length > 0
-                            ? selectedIds.map(sourceId => sourceNames.get(sourceId) ?? `#${sourceId}`).join('、')
-                            : '未选择来源';
-                        const pins = Array.isArray(selection.pins) ? selection.pins.length : 0;
-                        const modeText = selection.mode === 'pins'
-                            ? `手动选择 ${pins} 个`
-                            : selection.mode === 'filter'
-                                ? [selection.keyword ? `名称包含“${selection.keyword}”` : '', selection.excludeKeyword ? `不包含“${selection.excludeKeyword}”` : ''].filter(Boolean).join('，') || '按名称筛选'
-                                : '全部节点';
-                        const usageText = String(output.userinfo_mode) === 'pinned'
-                            ? (sourceNames.get(Number(output.userinfo_source_id)) ?? '固定源')
-                            : String(output.userinfo_mode) === 'auto' ? '自动第一个' : '不显示';
-                        const quotaText = output.quota_mode === 'pulls'
-                            ? `${output.quota_period === 'total' ? '累计' : '本月'} ${String(output.quota_limit ?? '—')} 次`
-                            : output.quota_mode === 'upstream'
-                                ? `跟随机场用量${output.quota_limit_bytes ? `（${(Number(output.quota_limit_bytes) / 1073741824).toFixed(2)} GiB）` : ''}`
-                                : '不限制';
-                        return (
-                        <article class={`out-item${stopped ? ' stopped' : ''}`} id={`output-${outputId}`}>
-                            <div class="out-row">
-                                <div class="out-name">
-                                    <h2>{String(output.name)}</h2>
-                                    <span class="sub">{String(output.format)} · {String(output.template_name ?? '不使用模板')}</span>
-                                </div>
-                                <span class={`out-status ${statusClass}`}>{statusLabel}<div class="sub">{derived?.detail ?? `缓存 ${String(output.cache_state ?? '')}`}</div></span>
-                                <span class="out-count">{derived?.nodeCount ?? 0}</span>
-                                <div class="out-quota"><span>{quotaText}</span></div>
-                                <span class="out-last">{fmtTime(output.last_pull_at)}</span>
-                                <div class="out-row-actions">
-                                    <a class="link-btn" href={`/admin/outputs/${outputId}/edit`}>编辑</a>
-                                    <button class="link-btn out-toggle" type="button" aria-expanded="false">展开更多</button>
-                                </div>
-                            </div>
-                            <div class="out-detail">
-                                {(alerts.length > 0 || stopped) && (
-                                    <div class="out-warning">
-                                        <div>{stopped ? <strong class="err">已停止下发：</strong> : <strong class="warn">告警：</strong>}{alerts.length > 0 ? alerts.join('；') : derived?.detail}</div>
-                                        <a class="btn small ghost" href={`/admin/outputs/${outputId}/edit`}>调整设置</a>
-                                    </div>
-                                )}
-                                <dl>
-                                    <div><dt>来源</dt><dd>{sourceText}</dd></div>
-                                    <div><dt>选节点</dt><dd>{modeText}</dd></div>
-                                    <div><dt>客户端显示的用量</dt><dd>{usageText}</dd></div>
-                                    <div><dt>订阅链接</dt><dd>尾号 …{String(output.token_hint ?? '')} · 版本 v{Number(output.version)}</dd></div>
-                                </dl>
-                                <div class="out-detail-actions">
-                                    <button class="btn small ghost out-act" data-act="preview" data-id={String(outputId)} type="button">预览配置</button>
-                                    <button class="btn small ghost out-act" data-act="test-pull" data-id={String(outputId)} type="button">测试拉取</button>
-                                    <button class="btn small ghost out-act" data-act="regenerate-token" data-id={String(outputId)} data-version={String(output.version)} type="button">重新生成链接</button>
-                                    <span class="spacer"></span>
-                                    <button class="link-btn out-act" data-act="toggle" data-id={String(outputId)} data-enabled={String(output.enabled)} type="button">{Number(output.enabled) === 1 ? '停用' : '启用'}</button>
-                                    <button class="link-btn danger out-act" data-act="delete" data-id={String(outputId)} type="button">删除</button>
-                                </div>
-                                <div class="out-result" data-id={String(outputId)}></div>
-                            </div>
-                        </article>
-                        );
-                    })}
-                    {outputs.length === 0 && <p class="sub" style="padding:20px 24px">还没有出口。 <a href="/admin/outputs/new">新建出口 →</a></p>}
-                </div>
-            </div>
-            <p class="sub" style="margin-top:12px">订阅链接只在创建或重新生成时显示一次。丢失后请重新生成，旧链接会立即失效（7 天内访问旧链返回 410）。</p>
-            <div class="card" id="previewBox" style="display:none"><h3 style="margin-top:0">配置预览</h3><div id="previewMeta" class="sub" style="margin-bottom:8px"></div><div id="previewHeaders" class="mono" style="font-size:13px;background:var(--head);border:1px solid var(--line);border-radius:6px;padding:8px 10px;margin-bottom:10px"></div><pre class="code" id="previewText"></pre></div>
-            <script dangerouslySetInnerHTML={{ __html: CLIENT_SCRIPT + `
-document.querySelectorAll('.out-toggle').forEach(b=>b.onclick=()=>{const item=b.closest('.out-item');if(!item)return;const open=item.classList.toggle('open');b.setAttribute('aria-expanded',String(open));b.textContent=open?'收起':'展开更多'});
-document.querySelectorAll('.out-act').forEach(b=>b.onclick=async()=>{const id=b.dataset.id;const box=document.querySelector('.out-result[data-id="'+id+'"]');const show=html=>{box.innerHTML=html};
-try{
-if(b.dataset.act==='preview'){const j=await api('/admin/api/outputs/'+id+'/preview',{method:'POST',body:'{}'});document.getElementById('previewBox').style.display='block';const d=j.diagnosis||{};document.getElementById('previewMeta').innerHTML='格式 '+esc(j.format)+' · '+Number(j.bytes||0)+' 字节 · '+Number(j.nodeCount||0)+' 节点 · '+Number(j.sourceCount||0)+' 个来源 · <span class="'+(Number(d.httpStatus)===200?'ok':'warn')+'">HTTP '+esc(String(d.httpStatus??''))+' '+esc(d.reason||'')+'</span> · 预计缓存路径 '+esc(j.cachePath||'none')+' · '+(j.textOrigin==='cache'?'正文为实际缓存':'正文为当前配置预览')+(d.detail?' · '+esc(d.detail):'')+(d.alerts&&d.alerts.length?'<br><span class="warn">'+esc(d.alerts.join('；'))+'</span>':'');document.getElementById('previewHeaders').innerHTML=Object.entries(j.headers||{}).map(([k,v])=>esc(k+': '+v)).join('<br>');document.getElementById('previewText').textContent=j.text;window.scrollTo(0,document.body.scrollHeight)}
-else if(b.dataset.act==='test-pull'){const j=await api('/admin/api/outputs/'+id+'/test-pull',{method:'POST',body:'{}'});show('<p>诊断：HTTP '+j.status+' · '+(j.reason||'')+' · '+esc(j.publicMsg||'')+' <span class=sub>'+esc(j.internalReason||'')+'</span>'+(j.alerts?.length?'<br><span class=warn>'+esc(j.alerts.join('；'))+'</span>':'')+'</p>')}
-else if(b.dataset.act==='regenerate-token'){if(!confirm('重新生成后旧链接立即失效（7 天内返回 410），继续？'))return;const j=await api('/admin/api/outputs/'+id+'/regenerate-token',{method:'POST',body:JSON.stringify({version:Number(b.dataset.version)})});b.dataset.version=String(j.version||Number(b.dataset.version)+1);const abs=new URL(j.url,location.origin).href;show('<p class=warn>新链接只显示一次，请立即复制保存，关闭后将无法再次查看：</p><p class=mono><a href="'+esc(abs)+'">'+esc(abs)+'</a></p><button class="btn small regen-copy" type="button" data-url="'+esc(abs)+'">复制链接</button>');box.querySelector('.regen-copy')?.addEventListener('click',async ev=>{try{await navigator.clipboard.writeText(abs);ev.currentTarget.textContent='已复制'}catch{}})}
-else if(b.dataset.act==='toggle'){const cur=await api('/admin/api/outputs/'+id);await api('/admin/api/outputs/'+id,{method:'PUT',body:JSON.stringify({version:Number(cur.output.version),enabled:b.dataset.enabled!=='1'})});location.reload()}
-else if(b.dataset.act==='delete'){if(!confirm('确定删除这个出口？'))return;await api('/admin/api/outputs/'+id,{method:'DELETE'});location.reload()}
-}catch(e){show('<p class=err>'+esc(e.message)+'</p>')}});
-`}} />
-        </Shell>
-    );
-}
-
-function renderNewOutputPage(sources: Row[], templates: Row[]) {
-    return (
-        <Shell title="新建出口" active="outputs">
-            <p><a href="/admin/outputs">← 返回订阅出口</a></p>
-            <h1>新建出口</h1>
-            <div class="stepdots"><span class="on" data-dot="1">1 选源与节点</span><span data-dot="2">2 格式与模板</span><span data-dot="3">3 用量与配额</span></div>
-            <div class="card step on" data-step="1">
-                <h3 style="margin-top:0">从哪些源取节点</h3>
-                {sources.map(source => <label style="color:var(--ink)"><input type="checkbox" class="src-check" value={String(source.id)} checked={Number(source.enabled) === 1} style="width:auto" /> {String(source.name)} <span class="sub">{Number(source.node_count ?? 0)} 个节点</span></label>)}
-                {sources.length === 0 && <p class="err">还没有订阅源，请先 <a href="/admin/sources">添加订阅源</a>。</p>}
-                <h3>选节点</h3>
-                <label style="color:var(--ink)"><input type="radio" name="selMode" value="all" checked style="width:auto" /> 全部节点</label>
-                <label style="color:var(--ink)"><input type="radio" name="selMode" value="filter" style="width:auto" /> 按名称筛选</label>
-                <div class="row">
-                    <div><label>名称包含</label><input id="kwInclude" placeholder="例如 日本" /></div>
-                    <div><label>名称不包含</label><input id="kwExclude" placeholder="例如 过期" /></div>
-                </div>
-                <label style="color:var(--ink)"><input type="radio" name="selMode" value="pins" style="width:auto" /> 手动选择</label>
-                <div id="nodePool" class="sub">勾选上方源后，这里会列出节点供手动选择。</div>
-                <p><button class="btn yellow" id="toStep2" type="button">下一步：格式与模板</button></p>
-            </div>
-            <div class="card step" data-step="2">
-                <label>出口名称</label><input id="outName" placeholder="例如 MacBook 主力" />
-                <label>客户端格式</label>
-                <select id="outFormat"><option value="clash">Clash antimatter · ClashVerge/Mihomo</option><option value="singbox">Sing-box</option><option value="surge">Surge</option><option value="v2ray">V2Ray（仅节点列表，不需要模板）</option></select>
-                <label>策略模板</label>
-                <select id="outTemplate">{templates.map(t => <option value={String(t.id)} selected={Number(t.is_default) === 1}>{String(t.name)}{Number(t.is_default) === 1 ? '（默认）' : ''}</option>)}</select>
-                <p><button class="btn ghost" data-back="1" type="button">上一步</button> <button class="btn yellow" id="toStep3" type="button">下一步：用量与配额</button></p>
-            </div>
-            <div class="card step" data-step="3">
-                <label>限额方式</label>
-                <select id="quotaMode"><option value="none">不限制</option><option value="pulls">限制拉取次数</option><option value="upstream">跟随机场用量</option></select>
-                <div class="row">
-                    <div><label>次数上限</label><input id="quotaLimit" type="number" value="100" /></div>
-                    <div><label>周期</label><select id="quotaPeriod"><option value="monthly">每月</option><option value="total">总量</option></select></div>
-                    <div><label>用量上限（GiB，跟随机场用量时）</label><input id="quotaGiB" type="number" value="50" /></div>
-                </div>
-                <label>客户端显示谁的用量</label>
-                <select id="userinfoMode"><option value="none">不显示</option><option value="pinned">固定源</option><option value="auto">自动第一个</option></select>
-                <label>绑定用量源（固定源模式必填）</label>
-                <select id="userinfoSource"><option value="">不绑定</option>{sources.filter(s => s.kind === 'airport').map(s => <option value={String(s.id)}>{String(s.name)}</option>)}</select>
-                <p id="outMsg"></p>
-                <p><button class="btn ghost" data-back="2" type="button">上一步</button> <button class="btn yellow" id="createOutBtn" type="button">创建出口</button></p>
-            </div>
-            <div class="card step" data-step="4">
-                <h3 style="margin-top:0">出口已创建</h3>
-                <p class="warn">现在复制链接，离开后不再显示。</p>
-                <p class="mono" id="newUrl" style="background:#F6F7F8;border:1px solid #D5DADD;border-radius:8px;padding:12px;user-select:all"></p>
-                <p><button class="btn" id="copyUrlBtn" type="button">复制链接</button> <a class="btn ghost" id="savedLinkBtn" href="/admin/outputs">我已保存，返回列表</a></p>
-            </div>
-            <script dangerouslySetInnerHTML={{ __html: CLIENT_SCRIPT + `
-function gotoStep(n){document.querySelectorAll('.step').forEach(s=>s.classList.toggle('on',s.dataset.step===String(n)));document.querySelectorAll('[data-dot]').forEach(d=>d.classList.toggle('on',Number(d.dataset.dot)<=n))}
-document.querySelectorAll('[data-back]').forEach(b=>b.onclick=()=>gotoStep(Number(b.dataset.back)));
-const airportEnabledIds=new Set(${JSON.stringify(sources.filter(s => s.kind === 'airport' && Number(s.enabled) === 1).map(s => Number(s.id)))});
-let nodeLoadSeq=0;
-async function loadNodes(){const seq=++nodeLoadSeq;const prevChecked=new Set([...document.querySelectorAll('.pin-check:checked')].map(x=>x.value));const ids=[...document.querySelectorAll('.src-check:checked')].map(x=>Number(x.value));const j=await api('/admin/api/nodes');if(seq!==nodeLoadSeq)return;const pool=j.nodes.filter(n=>ids.includes(n.sourceId));const box=document.getElementById('nodePool');if(!pool.length){box.innerHTML='<span class=sub>暂无可选节点</span>';return}box.innerHTML=pool.map((n,i)=>'<label style="color:var(--ink);display:block"><input type=checkbox class=pin-check value="'+esc(n.nodeKey)+'"'+(prevChecked.has(n.nodeKey)?' checked':'')+' style="width:auto" /> <span class=badge>'+esc(n.country)+'</span> '+esc(n.name)+' <span class=sub>'+esc(n.proto)+' · '+esc(n.sourceName)+'</span></label>').join('')}
-function syncUserinfo(resetMode){const selected=new Set([...document.querySelectorAll('.src-check:checked')].map(x=>x.value));const sel=document.getElementById('userinfoSource');const current=sel.value;let valid=false;[...sel.options].forEach(o=>{if(!o.value)return;const keep=selected.has(o.value)&&airportEnabledIds.has(Number(o.value));o.hidden=!keep;o.disabled=!keep;if(keep&&o.value===current)valid=true});if(current&&!valid){sel.value='';if(resetMode)document.getElementById('userinfoMode').value='none'}}
-document.querySelectorAll('.src-check').forEach(x=>x.onchange=()=>{loadNodes();syncUserinfo(true)});
-loadNodes();syncUserinfo(false);
-function syncNewOutputFields(){const f=document.getElementById('outFormat').value;const tpl=document.getElementById('outTemplate');tpl.disabled=f==='v2ray';tpl.closest('div')?.querySelector('label')&&(tpl.previousElementSibling&&(tpl.previousElementSibling.style.opacity=f==='v2ray'?'0.5':'1'));
-const q=document.getElementById('quotaMode').value;const showPulls=q==='pulls',showUp=q==='upstream';document.getElementById('quotaLimit').closest('div').style.display=showPulls?'':'none';document.getElementById('quotaPeriod').closest('div').style.display=showPulls?'':'none';document.getElementById('quotaGiB').closest('div').style.display=showUp?'':'none'}
-document.getElementById('outFormat').onchange=syncNewOutputFields;document.getElementById('quotaMode').onchange=syncNewOutputFields;syncNewOutputFields();
-let linkSaved=false;document.getElementById('savedLinkBtn').onclick=()=>{linkSaved=true};
-window.addEventListener('beforeunload',e=>{if(!linkSaved&&document.querySelector('.step[data-step="4"]')?.classList.contains('on')){e.preventDefault()}});
-document.getElementById('toStep2').onclick=()=>{if(!document.querySelector('.src-check:checked')){alert('至少选择一个订阅源');return}gotoStep(2)};
-document.getElementById('toStep3').onclick=()=>{if(!document.getElementById('outName').value.trim()){alert('请填写出口名称');return}gotoStep(3)};
-document.getElementById('createOutBtn').onclick=async()=>{const m=document.getElementById('outMsg');try{
-const format=document.getElementById('outFormat').value;const mode=document.querySelector('input[name=selMode]:checked').value;
-const selection={sources:[...document.querySelectorAll('.src-check:checked')].map(x=>Number(x.value)),mode};
-if(mode==='pins')selection.pins=[...document.querySelectorAll('.pin-check:checked')].map(x=>x.value);
-if(mode==='filter'){selection.keyword=document.getElementById('kwInclude').value.trim();selection.excludeKeyword=document.getElementById('kwExclude').value.trim()}
-const quotaMode=document.getElementById('quotaMode').value;const gib=Number(document.getElementById('quotaGiB').value||0);
-const body={name:document.getElementById('outName').value.trim(),format,selection,policyTemplateId:document.getElementById('outTemplate').value?Number(document.getElementById('outTemplate').value):null,quotaMode,quotaPeriod:document.getElementById('quotaPeriod').value,quotaLimit:quotaMode==='pulls'?Number(document.getElementById('quotaLimit').value||0):null,quotaLimitBytes:quotaMode==='upstream'?Math.floor(gib*1073741824):null,userinfoMode:document.getElementById('userinfoMode').value,userinfoSourceId:document.getElementById('userinfoSource').value?Number(document.getElementById('userinfoSource').value):null};
-const j=await api('/admin/api/outputs',{method:'POST',body:JSON.stringify(body)});
-document.getElementById('newUrl').textContent=new URL(j.url,location.origin).href;gotoStep(4);
-}catch(e){m.innerHTML='<span class=err>'+esc(e.message)+'</span>'}};
-document.getElementById('copyUrlBtn').onclick=async()=>{try{await navigator.clipboard.writeText(document.getElementById('newUrl').textContent);document.getElementById('copyUrlBtn').textContent='已复制'}catch{document.getElementById('copyUrlBtn').textContent='请手动复制'}};
-`}} />
-        </Shell>
-    );
-}
-
-function renderOutputEditPage(output: Row, sources: Row[], templates: Row[], allNodes: Array<{ sourceId: number; sourceName: string; name: string; rawName: string; country: string; nodeKey: string; proto: string; matchIndex?: string }>, rebindNodes: Array<NormalizedNode & { rawName?: string; sourceId?: number }> = []) {
-    const selection = parseOutputSelection(output.selection_json);
-    const selectedSources = new Set((selection.sources ?? []).map(Number));
-    const pins = new Set(selection.pins ?? []);
-    const mode = selection.mode ?? 'all';
-    const selectedEnabledNodes = rebindNodes.filter(node => node.sourceId !== undefined && selectedSources.has(node.sourceId));
-    const stalePinList = stalePinDetails(selection, selectedEnabledNodes);
-    const nodeSourceIds = new Map(allNodes.map(node => [node.nodeKey, node.sourceId]));
-    const editNodesJson = JSON.stringify(allNodes).replace(/</g, '\\u003c');
-    const pinMetaJson = JSON.stringify(selection.pinMeta ?? {}).replace(/</g, '\\u003c');
-    const pinsJson = JSON.stringify([...pins]).replace(/</g, '\\u003c');
-    const initialGiB = output.quota_limit_bytes ? String(Number(output.quota_limit_bytes) / 1073741824) : '';
-    const gib = output.quota_limit_bytes ? initialGiB : '50';
-    return (
-        <Shell title="编辑出口" active="outputs">
-            <p><a href="/admin/outputs">← 返回订阅出口</a></p>
-            <h1>编辑出口</h1>
-            <p class="lead">格式 {String(output.format)} 创建后不可修改；其余项保存后会在下次拉取时更新。Token 不在此页更换，需要时到出口列表点“重新生成链接”。</p>
-            <div class="card">
-                <input type="hidden" id="outId" value={String(output.id)} />
-                <input type="hidden" id="outVersion" value={String(output.version)} />
-                <div class="seg-tabs">
-                    <button class="seg-tab on" data-edit-tab="basic" type="button">基本配置</button>
-                    <button class="seg-tab" data-edit-tab="sources" type="button">来源与节点</button>
-                    <button class="seg-tab" data-edit-tab="quota" type="button">用量与配额</button>
-                </div>
-                <div class="seg-panel on" data-edit-panel="basic">
-                    <label>出口名称</label><input id="outName" value={String(output.name)} />
-                    <label>启用状态</label>
-                    <select id="outEnabled"><option value="1" selected={Number(output.enabled) === 1}>启用</option><option value="0" selected={Number(output.enabled) !== 1}>停用</option></select>
-                    <label>策略模板</label>
-                    <select id="outTemplate">{templates.map(t => <option value={String(t.id)} selected={Number(output.policy_template_id) === Number(t.id)}>{String(t.name)}</option>)}</select>
-                </div>
-                <div class="seg-panel" data-edit-panel="sources">
-                    <h3 style="margin-top:0">订阅源</h3>
-                    {sources.map(source => <label style="color:var(--ink)"><input type="checkbox" class="src-check" value={String(source.id)} checked={selectedSources.has(Number(source.id))} style="width:auto" /> {String(source.name)} <span class="sub">{Number(source.node_count ?? 0)} 个节点</span></label>)}
-                    <h3>选节点</h3>
-                    <label style="color:var(--ink)"><input type="radio" name="selMode" value="all" checked={mode === 'all'} style="width:auto" /> 全部节点</label>
-                    <label style="color:var(--ink)"><input type="radio" name="selMode" value="filter" checked={mode === 'filter'} style="width:auto" /> 按名称筛选</label>
-                    <div class="row">
-                        <div><label>名称包含</label><input id="kwInclude" value={String(selection.keyword ?? '')} /></div>
-                        <div><label>名称不包含</label><input id="kwExclude" value={String(selection.excludeKeyword ?? '')} /></div>
-                    </div>
-                    <label style="color:var(--ink)"><input type="radio" name="selMode" value="pins" checked={mode === 'pins'} style="width:auto" /> 手动选择</label>
-                    <div id="pinPool">
-                        {allNodes.map(node => (
-                            <label class="pin-node" style={`color:var(--ink);display:${selectedSources.has(node.sourceId) ? 'block' : 'none'}`} data-source-id={String(node.sourceId)}>
-                                <input type="checkbox" class="pin-check" value={node.nodeKey} checked={pins.has(node.nodeKey)} style="width:auto" />{' '}
-                                <span class="badge">{node.country}</span> {node.name} <span class="sub">{node.proto} · {node.sourceName}</span>
-                            </label>
-                        ))}
-                        {allNodes.length === 0 && <p class="sub">暂无可选节点。</p>}
-                    </div>
-                    <div id="stalePinsBox">
-                    {stalePinList.length > 0 && (
-                        <div>
-                            <h3>已失效的手选节点（{stalePinList.length}）</h3>
-                            <p class="sub">这些节点当前不在选中的启用来源中。默认保留选择，节点恢复后会自动重新命中；取消勾选才会移除。</p>
-                            {stalePinList.map(detail => (
-                                <div class="stale-pin-row" style="margin:8px 0">
-                                    <label style="color:var(--ink);display:block">
-                                        <input type="checkbox" class="pin-check-stale" value={detail.pin} checked style="width:auto" />{' '}
-                                        <span class="warn">已失效</span>{' '}
-                                        {detail.meta ? <span class="pin-stale-meta">{detail.meta.name} <span class="sub">· {detail.meta.proto} · {detail.meta.country}</span></span> : <span class="mono">{detail.pin.slice(0, 12)}…</span>}
-                                    </label>
-                                    {detail.suggestions.length > 0 && (
-                                        <div class="rebind-list">
-                                            <div class="rebind-title">建议重绑（人工确认，保存后生效）：</div>
-                                            {detail.suggestions.map(s => {
-                                                const targetSourceId = nodeSourceIds.get(s.nodeKey);
-                                                return (
-                                                    <div class="rebind-item" data-source-id={targetSourceId === undefined ? '' : String(targetSourceId)}>
-                                                        <span class="rebind-info">候选：<strong>{s.name}</strong> · {s.proto}{s.reason === 'match_index' ? '（同协议/服务器/端口）' : '（同名同协议）'}</span>
-                                                        <button type="button" class="btn small ghost pin-rebind" data-stale={detail.pin} data-target={s.nodeKey}>改用</button>
-                                                    </div>
-                                                );
-                                            })}
-                                        </div>
-                                    )}
-                                    {detail.meta && detail.suggestions.length === 0 && <p class="sub" style="margin:2px 0 0 24px">未找到匹配的现有节点，可手动勾选上方节点。</p>}
-                                </div>
-                            ))}
-                        </div>
-                    )}
-                    </div>
-                </div>
-                <div class="seg-panel" data-edit-panel="quota">
-                    <h3 style="margin-top:0">用量与配额</h3>
-                    <div class="row">
-                        <div><label>限额方式</label>
-                            <select id="quotaMode">
-                                <option value="none" selected={String(output.quota_mode) === 'none'}>不限制</option>
-                                <option value="pulls" selected={String(output.quota_mode) === 'pulls'}>限制拉取次数</option>
-                                <option value="upstream" selected={String(output.quota_mode) === 'upstream'}>跟随机场用量</option>
-                            </select></div>
-                        <div><label>周期</label><select id="quotaPeriod"><option value="monthly" selected={String(output.quota_period) === 'monthly'}>每月</option><option value="total" selected={String(output.quota_period) === 'total'}>总量</option></select></div>
-                        <div><label>次数上限</label><input id="quotaLimit" type="number" value={output.quota_limit ? String(output.quota_limit) : '100'} /></div>
-                        <div><label>用量上限（GiB）</label><input id="quotaGiB" type="number" step="any" value={gib} /></div>
-                    </div>
-                    <div class="row">
-                        <div><label>客户端显示谁的用量</label>
-                            <select id="userinfoMode">
-                                <option value="none" selected={String(output.userinfo_mode) === 'none'}>不显示</option>
-                                <option value="pinned" selected={String(output.userinfo_mode) === 'pinned'}>固定源</option>
-                                <option value="auto" selected={String(output.userinfo_mode) === 'auto'}>自动第一个</option>
-                            </select></div>
-                        <div><label>绑定用量源</label>
-                            <select id="userinfoSource"><option value="">不绑定</option>{sources.filter(s => s.kind === 'airport').map(s => <option value={String(s.id)} selected={Number(output.userinfo_source_id) === Number(s.id)}>{String(s.name)}</option>)}</select></div>
-                    </div>
-                </div>
-                <p id="editMsg"></p>
-                <p><button class="btn yellow" id="saveOutBtn" type="button">保存修改</button> <a class="btn ghost" href="/admin/outputs">取消</a></p>
-            </div>
-            <div class="card">
-                <div style="display:flex;align-items:center;justify-content:space-between;gap:12px">
-                    <h3 style="margin:0">配置诊断 <span class="sub" style="font-weight:400;font-size:13px">基于已保存配置</span></h3>
-                    <button class="btn small ghost" id="diagBtn" type="button">重新诊断</button>
-                </div>
-                <div id="diagBox"><p class="sub">诊断中…</p></div>
-            </div>
-            <script dangerouslySetInnerHTML={{ __html: CLIENT_SCRIPT + `
-const airportEnabledIds=new Set(${JSON.stringify(sources.filter(s => s.kind === 'airport' && Number(s.enabled) === 1).map(s => Number(s.id)))});
-const initialQuotaMode=${JSON.stringify(String(output.quota_mode))};const initialQuotaGiB=${JSON.stringify(initialGiB)};
-document.querySelectorAll('[data-edit-tab]').forEach(b=>b.onclick=()=>{document.querySelectorAll('[data-edit-tab]').forEach(x=>x.classList.toggle('on',x===b));document.querySelectorAll('[data-edit-panel]').forEach(p=>p.classList.toggle('on',p.dataset.editPanel===b.dataset.editTab))});
-function syncUserinfo(resetMode){const selected=new Set([...document.querySelectorAll('.src-check:checked')].map(x=>x.value));const sel=document.getElementById('userinfoSource');const current=sel.value;let valid=false;[...sel.options].forEach(o=>{if(!o.value)return;const keep=selected.has(o.value)&&airportEnabledIds.has(Number(o.value));o.hidden=!keep;o.disabled=!keep;if(keep&&o.value===current)valid=true});if(current&&!valid){sel.value='';if(resetMode)document.getElementById('userinfoMode').value='none'}}
-const editNodes=${editNodesJson};const editPinMeta=${pinMetaJson};const selectedPins=new Set(${pinsJson});
-function metaForPin(pin){if(editPinMeta[pin])return editPinMeta[pin];const n=editNodes.find(x=>x.nodeKey===pin);if(!n)return null;return {name:n.rawName||n.name,proto:n.proto,country:n.country,matchIndex:n.matchIndex}}
-function selectedSourceIdSet(){return new Set([...document.querySelectorAll('.src-check:checked')].map(x=>x.value))}
-function availableEditNodes(){const s=selectedSourceIdSet();return editNodes.filter(n=>s.has(String(n.sourceId)))}
-function syncPinPool(){const s=selectedSourceIdSet();document.querySelectorAll('.pin-node').forEach(l=>{const on=s.has(l.dataset.sourceId);l.style.display=on?'block':'none';const cb=l.querySelector('.pin-check');if(cb)cb.checked=selectedPins.has(cb.value)})}
-function editSuggestions(pin){const meta=metaForPin(pin);if(!meta)return [];const avail=availableEditNodes();const valid=new Set(avail.filter(n=>selectedPins.has(n.nodeKey)).map(n=>n.nodeKey));const seen=new Set();const out=[];for(const n of avail){if(valid.has(n.nodeKey))continue;const byMatch=Boolean(meta.matchIndex&&n.matchIndex===meta.matchIndex);const byName=Boolean(meta.name&&(!meta.proto||n.proto===meta.proto)&&(n.name===meta.name||n.rawName===meta.name));if(!byMatch&&!byName)continue;if(seen.has(n.nodeKey))continue;seen.add(n.nodeKey);out.push({n,reason:byMatch?'match_index':'name_proto'})}out.sort((a,b)=>a.reason===b.reason?a.n.name.localeCompare(b.n.name):a.reason==='match_index'?-1:1);return out.slice(0,5)}
-function renderStalePins(){const box=document.getElementById('stalePinsBox');if(!box)return;const avail=availableEditNodes();const availKeys=new Set(avail.map(n=>n.nodeKey));const stale=[...selectedPins].filter(p=>!availKeys.has(p));if(!stale.length){box.innerHTML='';return}let html='<h3>已失效的手选节点（'+stale.length+'）</h3><p class="sub">这些节点当前不在选中的启用来源中。默认保留选择，节点恢复后会自动重新命中；取消勾选才会移除。</p>';for(const pin of stale){const meta=metaForPin(pin);const sugs=editSuggestions(pin);html+='<div class="stale-pin-row" style="margin:8px 0"><label style="color:var(--ink);display:block"><input type="checkbox" class="pin-check-stale" value="'+esc(pin)+'" checked style="width:auto"> <span class="warn">已失效</span> ';html+=meta?'<span class="pin-stale-meta">'+esc(meta.name)+' <span class="sub">· '+esc(meta.proto||'')+' · '+esc(meta.country||'')+'</span></span>':'<span class="mono">'+esc(pin.slice(0,12))+'…</span>';html+='</label>';if(sugs.length){html+='<div class="rebind-list"><div class="rebind-title">建议重绑（人工确认，保存后生效）：</div>';for(const s of sugs){const n=s.n;html+='<div class="rebind-item" data-source-id="'+esc(String(n.sourceId))+'" data-node-key="'+esc(n.nodeKey)+'"><span class="rebind-info">候选：<strong>'+esc(n.name)+'</strong> · '+esc(n.proto)+(s.reason==='match_index'?'（同协议/服务器/端口）':'（同名同协议）')+'</span><button type="button" class="btn small ghost pin-rebind" data-stale="'+esc(pin)+'" data-target="'+esc(n.nodeKey)+'">改用</button></div>'}html+='</div>'}else if(meta){html+='<p class="sub" style="margin:2px 0 0 24px">未找到匹配的现有节点，可手动勾选上方节点。</p>'}html+='</div>'}box.innerHTML=html}
-function refreshEditCandidates(){syncPinPool();renderStalePins()}
-const editPinPool=document.getElementById('pinPool');if(editPinPool)editPinPool.addEventListener('change',e=>{const cb=e.target.closest('.pin-check');if(!cb)return;if(cb.checked)selectedPins.add(cb.value);else selectedPins.delete(cb.value);refreshEditCandidates()});
-const stalePinsBox=document.getElementById('stalePinsBox');if(stalePinsBox){stalePinsBox.addEventListener('change',e=>{const cb=e.target.closest('.pin-check-stale');if(!cb)return;if(cb.checked)selectedPins.add(cb.value);else selectedPins.delete(cb.value);refreshEditCandidates()});stalePinsBox.addEventListener('click',e=>{const b=e.target.closest('.pin-rebind');if(!b)return;const target=availableEditNodes().find(n=>n.nodeKey===b.dataset.target);if(!target){alert('目标节点当前不可选，请刷新页面');return}selectedPins.delete(b.dataset.stale);selectedPins.add(b.dataset.target);dirty=true;refreshEditCandidates()})}
-document.querySelectorAll('.src-check').forEach(x=>x.onchange=()=>{syncUserinfo(true);refreshEditCandidates()});
-document.getElementById('userinfoMode').onchange=()=>syncUserinfo(false);
-refreshEditCandidates();syncUserinfo(false);
-let dirty=false;document.querySelectorAll('input,select,textarea').forEach(el=>el.addEventListener('input',()=>{dirty=true}));document.querySelectorAll('input,select,textarea').forEach(el=>el.addEventListener('change',()=>{dirty=true}));
-window.addEventListener('beforeunload',e=>{if(dirty){e.preventDefault();e.returnValue=''}});
-document.getElementById('saveOutBtn').onclick=async()=>{const m=document.getElementById('editMsg');try{
-const mode=document.querySelector('input[name=selMode]:checked').value;
-const selection={sources:[...document.querySelectorAll('.src-check:checked')].map(x=>Number(x.value)),mode};
-if(mode==='pins')selection.pins=[...selectedPins];
-if(mode==='filter'){selection.keyword=document.getElementById('kwInclude').value.trim();selection.excludeKeyword=document.getElementById('kwExclude').value.trim()}
-const quotaMode=document.getElementById('quotaMode').value;const gib=Number(document.getElementById('quotaGiB').value||0);
-const quotaRaw=document.getElementById('quotaGiB').value;
-const body={version:Number(document.getElementById('outVersion').value||1),name:document.getElementById('outName').value.trim(),enabled:document.getElementById('outEnabled').value==='1',selection,policyTemplateId:document.getElementById('outTemplate').value?Number(document.getElementById('outTemplate').value):null,quotaMode,quotaPeriod:document.getElementById('quotaPeriod').value,quotaLimit:quotaMode==='pulls'?Number(document.getElementById('quotaLimit').value||0):null,userinfoMode:document.getElementById('userinfoMode').value,userinfoSourceId:document.getElementById('userinfoSource').value?Number(document.getElementById('userinfoSource').value):null};
-if(quotaMode==='upstream'){if(quotaMode!==initialQuotaMode||quotaRaw!==initialQuotaGiB)body.quotaLimitBytes=Math.floor(gib*1073741824)}else body.quotaLimitBytes=null;
-await api('/admin/api/outputs/'+document.getElementById('outId').value,{method:'PUT',body:JSON.stringify(body)});
-dirty=false;
-location.href='/admin/outputs';
-}catch(e){m.innerHTML='<span class=err>'+esc(e.message)+'</span>'}};
-const diagOutputId=Number(document.getElementById('outId').value);
-async function runDiagnosis(){const box=document.getElementById('diagBox');if(!box)return;try{const j=await api('/admin/api/outputs/'+diagOutputId+'/test-pull',{method:'POST',body:'{}'});const cls=j.status===200?'ok':j.status===403?'err':'warn';box.innerHTML='<p style="margin:10px 0 4px"><span class="'+cls+'">HTTP '+j.status+'</span> · <strong>'+esc(j.reason||'ok')+'</strong></p><p class="sub" style="margin:2px 0">'+esc(j.detail||j.publicMsg||'')+'</p>'+(j.internalReason?'<p class="sub" style="margin:2px 0">内部原因：'+esc(j.internalReason)+'</p>':'')+((j.alerts&&j.alerts.length)?'<p class="warn" style="margin:4px 0">'+esc(j.alerts.join('；'))+'</p>':'')}catch(e){box.innerHTML='<p class=err>'+esc(e.message)+'</p>'}}
-document.getElementById('diagBtn').onclick=runDiagnosis;runDiagnosis();
-`}} />
-        </Shell>
-    );
-}
-
-function renderPullsPage(pulls: Row[], filter: string) {
-    const filtered = filter === 'all' ? pulls : pulls.filter(p => String(p.status) === filter);
-    const tab = (key: string, label: string) => <a class={filter === key ? 'on' : ''} href={`/admin/pulls?status=${key}`}>{label}</a>;
-    return (
-        <Shell title="拉取记录" active="pulls">
-            <h1>拉取记录</h1>
-            <p class="lead">保留 90 天。清理记录不会重置限额。</p>
-            <div class="tabs">{tab('all', '全部')}{tab('ok', '成功')}{tab('blocked', '被拦截')}{tab('error', '出错')}</div>
-            <table class="t">
-                <thead><tr><th>时间</th><th>出口</th><th>结果</th><th>说明</th><th>缓存</th><th>字节</th><th>客户端</th></tr></thead>
-                <tbody>
-                    {filtered.map(pull => (
-                        <tr>
-                            <td class="num">{fmtTime(pull.ts)}</td><td class="num">#{String(pull.output_id)}</td>
-                            <td><span class={pull.status === 'ok' ? 'ok' : pull.status === 'blocked' ? 'err' : 'warn'}>{pull.status === 'ok' ? '成功' : pull.status === 'blocked' ? '已拦截' : '出错'}</span></td>
-                            <td>{String(pull.public_msg ?? '')}<div class="sub">{String(pull.internal_reason ?? '')}</div></td>
-                            <td>{String(pull.cache_path ?? '')}</td><td class="num">{Number(pull.bytes ?? 0)}</td><td class="sub">{String(pull.ua ?? '')}</td>
-                        </tr>
-                    ))}
-                    {filtered.length === 0 && <tr><td colspan={7}><strong>没有符合条件的拉取记录</strong><div class="sub">节点为空、生成失败或被限额拦截时，会在这里显示原因。</div></td></tr>}
-                </tbody>
-            </table>
-        </Shell>
-    );
 }
 
 export async function applyHangarMigrations(db: D1DatabaseLike): Promise<void> {
