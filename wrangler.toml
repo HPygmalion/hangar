@@ -1,9 +1,10 @@
 #:schema node_modules/wrangler/config-schema.json
 # Hangar deployment (Worker name: hanger; D1 database name: hangar).
-# The database_id below is a local-development placeholder:
-# create your own D1 database (`wrangler d1 create hangar`), copy the returned
-# id here, then apply migrations (`wrangler d1 migrations apply DB --remote`).
-# See .env.example for the secrets the Worker requires.
+# The database_id below is a placeholder: create your own D1 database in the
+# Cloudflare Dashboard or with `wrangler d1 create hangar`, copy its ID here,
+# then apply the SQL files in ./migrations. For Dashboard deployment, edit this
+# file in your fork before connecting the repository to Workers Builds.
+# See .env.example for the runtime secrets the Worker requires.
 name = "hanger"
 main = "src/worker.ts"
 compatibility_date = "2024-07-24"
