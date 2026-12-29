@@ -49,6 +49,10 @@ export async function userinfoHeader(db: D1DatabaseLike, output: Record<string, 
     for (const sourceId of sourcesToCheck) {
         const source = await getSource(db, sourceId, true);
         if (!source?.traffic_json) continue;
+        // Never publish stale/unverifiable usage to clients: same freshness
+        // rule as the upstream soft limit (stale flag or failed refresh).
+        if (source.traffic_stale_at || String(source.last_status ?? '') === 'error') continue;
+        if (Number(source.enabled) !== 1) continue;
         const parsed = JSON.parse(String(source.traffic_json)) as TrafficInfo;
         if (parsed.upload !== undefined || parsed.download !== undefined || parsed.total !== undefined) return format(parsed);
     }

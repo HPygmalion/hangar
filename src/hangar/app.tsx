@@ -5,9 +5,9 @@ import type { Context } from 'hono';
 import { CryptoBox, hmacHex, randomToken, sha256Hex, timingSafeEqual } from './crypto.js';
 import { handleSubPull, userinfoHeader } from './gateway.js';
 import { refreshSource, acceptPendingSource, discardPendingSource, rebuildSnapshotFieldsFromRaw, rebuildSnapshotFromCurrentContent, runScheduledRefresh, ConflictError, RefreshError } from './refresh.js';
-import { renderFromNodesAndTemplate, parseClashGroups, previewGroupPlan } from './render.js';
+import { renderFromNodesAndTemplate, renderWithStats, parseClashGroups, parseSingboxGroups, parseSurgeGroups } from './render.js';
 import {
-    assessOutputCache, buildPinMeta, diagnoseOutput, filterNodesForSelection, isSourceContentCurrent, loadNodesForSelection, parseOutputSelection,
+    assessOutputCache, buildPinMeta, deriveSourceState, diagnoseOutput, filterNodesForSelection, isSourceContentCurrent, loadNodesForSelection, parseOutputSelection,
     positiveSafeInteger, preflightOutput, selectionSourceIds, stalePinDetails,
     type OutputDerivedStatus, type OutputDiagnosis, type OutputPinMeta, type OutputSelection, type TemplateSpec,
 } from './delivery.js';
@@ -15,11 +15,12 @@ import { safeFetchText } from './safeFetch.js';
 import { applyOperators, validateOperators } from './operators.js';
 import { normalizeProxies } from './intake.js';
 import { parseCustomRules } from '../config/customRules.js';
+import { getRuleCatalog, isKnownPreset, parseSelectedRules } from '../config/rules.js';
 import { HANGAR_LIMITS } from '../config/hangarLimits.js';
 import {
     applyMigrations, cleanupPulls, createOutput, createSourceRow, createTemplate, deleteOutput, deleteTemplate,
     deleteSourceAndInvalidateOutputs, ensureSeedTemplates, getOutputById, getPrevCache, getSource, getTemplate, listOutputs, listPulls, listSources, listTemplates,
-    nowSeconds, reserveLoginAttempt, resetLoginFailures,
+    getAppSettings, nowSeconds, recordRotatedTokenHistory, reserveLoginAttempt, resetLoginFailures, setAppSettings,
     saveSourceOperatorsAndClaim, templateReferenceCount, updateSource, updateTemplate, type Row,
     updateOutputCas, updateOutputPinMetaCas, updateSourceAndInvalidateOutputs,
 } from './store.js';
@@ -442,8 +443,10 @@ export function createHangarApp(deps: { fetchText?: typeof safeFetchText } = {})
             if (['disabled', 'quota_exceeded', 'no_nodes', 'over_limit', 'misconfigured', 'unavailable'].includes(derived.status)) stoppedOutputs += 1;
             if (derived.alerts.length > 0) outputAlerts += 1;
         }
+        const healthySources = sources.filter(src => deriveSourceState(src) === 'ok').length;
         return c.json({
             sources: sources.length,
+            healthySources,
             outputs: outputs.length,
             pendingReview: sources.filter(s => s.status === 'pending_review').length,
             stoppedOutputs,
@@ -725,17 +728,22 @@ export function createHangarApp(deps: { fetchText?: typeof safeFetchText } = {})
     });
 
     // ---------- templates API ----------
-    app.get('/admin/api/templates', async (c) => c.json({ templates: await listTemplates((c.env as HangarEnv).DB!) }));
+    app.get('/admin/api/templates', async (c) => c.json({ templates: await listTemplates((c.env as HangarEnv).DB!), catalog: getRuleCatalog() }));
 
     app.post('/admin/api/templates', async (c) => {
         const db = (c.env as HangarEnv).DB!;
-        const body = await readJson<{ name?: string; desc?: string; is_default?: boolean; base_preset?: string; group_by_country?: boolean; auto_select?: boolean; custom_rules_json?: string; customRules?: unknown }>(c).catch(() => null);
+        const body = await readJson<{ name?: string; desc?: string; is_default?: boolean; base_preset?: string; selected_rules_json?: unknown; selectedRules?: unknown; group_by_country?: boolean; auto_select?: boolean; custom_rules_json?: string; customRules?: unknown }>(c).catch(() => null);
         if (!body?.name) return jsonError(c, 400, 'name is required');
+        if (body.base_preset !== undefined && !isKnownPreset(body.base_preset)) return jsonError(c, 400, 'Unknown base_preset');
         const customRulesJson = body.custom_rules_json ?? JSON.stringify(body.customRules ?? []);
-        try { parseCustomRules(customRulesJson); } catch (error) { return jsonError(c, 400, error instanceof Error ? error.message : 'Invalid customRules'); }
+        let selectedRulesJson: string | null = null;
+        try {
+            parseCustomRules(customRulesJson);
+            selectedRulesJson = parseSelectedRules(body.selected_rules_json ?? body.selectedRules);
+        } catch (error) { return jsonError(c, 400, error instanceof Error ? error.message : 'Invalid customRules'); }
         const template = await createTemplate(db, {
             name: String(body.name), desc: body.desc ?? null, is_default: Boolean(body.is_default),
-            base_preset: body.base_preset ?? 'balanced', group_by_country: body.group_by_country !== false,
+            base_preset: body.base_preset ?? 'balanced', selected_rules_json: selectedRulesJson, group_by_country: body.group_by_country !== false,
             auto_select: body.auto_select !== false, custom_rules_json: customRulesJson,
         });
         return c.json({ template }, 201 as never);
@@ -744,19 +752,25 @@ export function createHangarApp(deps: { fetchText?: typeof safeFetchText } = {})
     app.put('/admin/api/templates/:id', async (c) => {
         const db = (c.env as HangarEnv).DB!;
         const id = Number(c.req.param('id'));
-        const body = await readJson<{ name?: string; desc?: string; is_default?: boolean; base_preset?: string; group_by_country?: boolean; auto_select?: boolean; custom_rules_json?: string; customRules?: unknown; version?: number }>(c).catch(() => null);
+        const body = await readJson<{ name?: string; desc?: string; is_default?: boolean; base_preset?: string; selected_rules_json?: unknown; selectedRules?: unknown; group_by_country?: boolean; auto_select?: boolean; custom_rules_json?: string; customRules?: unknown; version?: number }>(c).catch(() => null);
         if (!body?.name || typeof body.version !== 'number') return jsonError(c, 400, 'name and version are required');
+        if (body.base_preset !== undefined && !isKnownPreset(body.base_preset)) return jsonError(c, 400, 'Unknown base_preset');
         const customRulesJson = body.custom_rules_json ?? JSON.stringify(body.customRules ?? []);
-        try { parseCustomRules(customRulesJson); } catch (error) { return jsonError(c, 400, error instanceof Error ? error.message : 'Invalid customRules'); }
+        let selectedRulesJson: string | null = null;
+        try {
+            parseCustomRules(customRulesJson);
+            selectedRulesJson = parseSelectedRules(body.selected_rules_json ?? body.selectedRules);
+        } catch (error) { return jsonError(c, 400, error instanceof Error ? error.message : 'Invalid customRules'); }
         const existingTemplate = await getTemplate(db, id);
         const contentChanged = !existingTemplate
             || String(existingTemplate.base_preset ?? '') !== String(body.base_preset ?? 'balanced')
+            || (existingTemplate.selected_rules_json == null ? null : String(existingTemplate.selected_rules_json)) !== selectedRulesJson
             || Number(existingTemplate.group_by_country ?? 1) !== (body.group_by_country === false ? 0 : 1)
             || Number(existingTemplate.auto_select ?? 1) !== (body.auto_select === false ? 0 : 1)
             || String(existingTemplate.custom_rules_json ?? '[]') !== String(customRulesJson);
         const updated = await updateTemplate(db, id, {
             name: String(body.name), desc: body.desc ?? null, is_default: Boolean(body.is_default),
-            base_preset: body.base_preset ?? 'balanced', group_by_country: body.group_by_country !== false,
+            base_preset: body.base_preset ?? 'balanced', selected_rules_json: selectedRulesJson, group_by_country: body.group_by_country !== false,
             auto_select: body.auto_select !== false, custom_rules_json: customRulesJson,
         }, body.version, { invalidateOutputs: contentChanged, clearCaches: true });
         if (!updated) return jsonError(c, 409, 'Template changed elsewhere, reload before saving');
@@ -774,18 +788,28 @@ export function createHangarApp(deps: { fetchText?: typeof safeFetchText } = {})
 
     app.post('/admin/api/templates/preview', async (c) => {
         const db = (c.env as HangarEnv).DB!;
-        const body = await readJson<{ templateId?: number; base_preset?: string; group_by_country?: boolean; auto_select?: boolean; custom_rules_json?: string; customRules?: unknown; sourceIds?: number[] }>(c).catch(() => null);
+        const body = await readJson<{ templateId?: number; base_preset?: string; selected_rules_json?: unknown; selectedRules?: unknown; group_by_country?: boolean; auto_select?: boolean; custom_rules_json?: string; customRules?: unknown; sourceIds?: number[]; format?: string }>(c).catch(() => null);
         if (!body) return jsonError(c, 400, 'Invalid JSON body');
+        const format = (['clash', 'singbox', 'surge', 'v2ray'].includes(String(body.format ?? '')) ? String(body.format) : 'clash') as OutputFormat;
         const hasDraft = body.base_preset !== undefined || body.group_by_country !== undefined || body.auto_select !== undefined
-            || body.custom_rules_json !== undefined || body.customRules !== undefined;
+            || body.custom_rules_json !== undefined || body.customRules !== undefined
+            || body.selected_rules_json !== undefined || body.selectedRules !== undefined;
+        let draftSelected: string | null | undefined;
+        if (body.selected_rules_json !== undefined || body.selectedRules !== undefined) {
+            try { draftSelected = parseSelectedRules(body.selected_rules_json ?? body.selectedRules); }
+            catch (error) { return jsonError(c, 400, error instanceof Error ? error.message : 'Invalid selected rules'); }
+        }
         const templateRow: Row | null = body.templateId ? await getTemplate(db, Number(body.templateId)) : null;
+        const rowSelected = templateRow?.selected_rules_json === null || templateRow?.selected_rules_json === undefined ? null : String(templateRow.selected_rules_json);
         const template = !hasDraft && templateRow ? {
             base_preset: String(templateRow.base_preset ?? 'balanced'),
+            selected_rules_json: rowSelected,
             group_by_country: Number(templateRow.group_by_country ?? 1) === 1,
             auto_select: Number(templateRow.auto_select ?? 1) === 1,
             custom_rules_json: String(templateRow.custom_rules_json ?? '[]'),
         } : {
             base_preset: body.base_preset ?? (templateRow ? String(templateRow.base_preset ?? 'balanced') : 'balanced'),
+            selected_rules_json: draftSelected !== undefined ? draftSelected : rowSelected,
             group_by_country: body.group_by_country !== undefined ? body.group_by_country : (templateRow ? Number(templateRow.group_by_country ?? 1) === 1 : true),
             auto_select: body.auto_select !== undefined ? body.auto_select : (templateRow ? Number(templateRow.auto_select ?? 1) === 1 : true),
             custom_rules_json: body.custom_rules_json ?? (body.customRules !== undefined ? JSON.stringify(body.customRules) : (templateRow ? String(templateRow.custom_rules_json ?? '[]') : '[]')),
@@ -793,7 +817,9 @@ export function createHangarApp(deps: { fetchText?: typeof safeFetchText } = {})
         const sourceIds = body.sourceIds ?? (await listSources(db)).filter(s => Number(s.enabled) === 1).map(s => Number(s.id));
         const nodes = await loadNodesForSelection(db, { sources: sourceIds, mode: 'all' });
         try {
-            return c.json({ groups: await previewGroupPlan(nodes, template), nodeCount: nodes.length });
+            const stats = await renderWithStats(nodes, template, format);
+            const groups = format === 'v2ray' ? [] : format === 'singbox' ? parseSingboxGroups(stats.text) : format === 'surge' ? parseSurgeGroups(stats.text) : parseClashGroups(stats.text);
+            return c.json({ groups, nodeCount: nodes.length, exported: stats.exported, dropped: stats.dropped, format });
         } catch (error) {
             return jsonError(c, 400, error instanceof Error ? error.message : 'Invalid template preview');
         }
@@ -1052,6 +1078,7 @@ export function createHangarApp(deps: { fetchText?: typeof safeFetchText } = {})
             version: Number(existing.version) + 1,
         }, Number(body.version));
         if (!updated) return jsonError(c, 409, 'Output changed elsewhere, reload before rotating');
+        await recordRotatedTokenHistory(db, id, String(existing.token_hash), nowSeconds() + 7 * 24 * 3600).catch(() => {});
         c.header('Cache-Control', 'no-store');
         return c.json({ token, url: `/sub/${token}`, version: Number(updated.version ?? Number(body.version) + 1) });
     });
@@ -1072,7 +1099,7 @@ export function createHangarApp(deps: { fetchText?: typeof safeFetchText } = {})
         if (nodes.length > HANGAR_LIMITS.maxOutputNodes) return jsonError(c, 413, 'Output exceeds node limit', { count: nodes.length });
         let template: TemplateSpec;
         if (format === 'v2ray') {
-            template = { base_preset: 'minimal', group_by_country: false, auto_select: false, custom_rules_json: '[]' };
+            template = { base_preset: 'minimal', selected_rules_json: null, group_by_country: false, auto_select: false, custom_rules_json: '[]' };
         } else {
             const templateRow = output.policy_template_id ? await getTemplate(db, Number(output.policy_template_id)) : null;
             if (!templateRow) {
@@ -1083,6 +1110,7 @@ export function createHangarApp(deps: { fetchText?: typeof safeFetchText } = {})
             }
             template = {
                 base_preset: String(templateRow.base_preset ?? 'balanced'),
+                selected_rules_json: templateRow.selected_rules_json === null || templateRow.selected_rules_json === undefined ? null : String(templateRow.selected_rules_json),
                 group_by_country: Number(templateRow.group_by_country ?? 1) === 1,
                 auto_select: Number(templateRow.auto_select ?? 1) === 1,
                 custom_rules_json: String(templateRow.custom_rules_json ?? '[]'),
@@ -1107,7 +1135,9 @@ export function createHangarApp(deps: { fetchText?: typeof safeFetchText } = {})
                 }
             }
         } catch { cachePath = 'none'; }
-        const text = deliveredText ?? await renderFromNodesAndTemplate(nodes, template, format);
+        const stats = await renderWithStats(nodes, template, format).catch(() => null);
+        if (!stats && deliveredText === null) return jsonError(c, 503, 'Render failed', { status: 503, reason: 'render_failed' });
+        const text = deliveredText ?? stats!.text;
         const bytes = new TextEncoder().encode(text).byteLength;
         if (bytes > HANGAR_LIMITS.maxRenderedCacheBytes) return jsonError(c, 413, 'Rendered output exceeds the size limit', { bytes });
         const contentType = format === 'clash' ? 'text/yaml; charset=utf-8'
@@ -1121,7 +1151,8 @@ export function createHangarApp(deps: { fetchText?: typeof safeFetchText } = {})
         if (userinfo) headers['subscription-userinfo'] = userinfo;
         return c.json({
             format, bytes, nodeCount: nodes.length, sourceCount: selectionSourceIds(selection).length,
-            text, groups: format === 'v2ray' ? [] : format === 'clash' ? parseClashGroups(text) : await previewGroupPlan(nodes, template),
+            text, groups: format === 'v2ray' ? [] : format === 'clash' ? parseClashGroups(text) : format === 'singbox' ? parseSingboxGroups(text) : parseSurgeGroups(text),
+            exportedNodeCount: stats ? stats.exported : null, dropped: stats ? stats.dropped : [],
             headers, cachePath, diagnosis, textOrigin: deliveredText !== null ? 'cache' : 'rendered',
         });
     });
@@ -1131,7 +1162,13 @@ export function createHangarApp(deps: { fetchText?: typeof safeFetchText } = {})
         const output = await getOutputById(db, Number(c.req.param('id')));
         if (!output) return jsonError(c, 404, 'Output not found');
         const derived = await deriveOutputStatus(db, output);
-        if (derived.status === 'disabled') return c.json({ status: 403, reason: 'disabled', publicMsg: 'Subscription disabled', internalReason: 'disabled' });
+        const recentPulls = await listPulls(db, Number(output.id), 1).catch(() => []);
+        const lastRealPull = recentPulls[0] ? {
+            ts: Number(recentPulls[0].ts), status: String(recentPulls[0].status),
+            cachePath: String(recentPulls[0].cache_path ?? 'none'), bytes: Number(recentPulls[0].bytes ?? 0),
+            internalReason: recentPulls[0].internal_reason ? String(recentPulls[0].internal_reason) : null,
+        } : null;
+        if (derived.status === 'disabled') return c.json({ status: 403, reason: 'disabled', publicMsg: 'Subscription disabled', internalReason: 'disabled', lastRealPull });
         if (derived.httpStatus !== 200) {
             return c.json({
                 status: derived.httpStatus,
@@ -1140,12 +1177,100 @@ export function createHangarApp(deps: { fetchText?: typeof safeFetchText } = {})
                 internalReason: derived.internalReason,
                 detail: derived.detail,
                 alerts: derived.alerts,
+                lastRealPull,
             });
         }
+        // Dry run: actually render in the output's format (no quota, no pull
+        // record, no cache write) so format incompatibility and render
+        // failures surface here instead of on the client's first pull.
+        const format = String(output.format) as OutputFormat;
+        let render: Record<string, unknown> = { ok: false, error: 'render_unavailable' };
+        try {
+            const preflight = await preflightOutput(db, output);
+            if (preflight.kind === 'ready' && preflight.template) {
+                const stats = await renderWithStats(preflight.nodes, preflight.template, format);
+                render = {
+                    ok: true,
+                    bytes: new TextEncoder().encode(stats.text).byteLength,
+                    exported: stats.exported,
+                    dropped: stats.dropped.slice(0, 20),
+                    droppedCount: stats.dropped.length,
+                };
+            }
+        } catch (error) {
+            render = { ok: false, error: error instanceof Error ? error.message : 'render_failed' };
+        }
         return c.json({
-            status: 200, reason: 'ok', nodeCount: derived.nodeCount,
+            status: render.ok ? 200 : 503, reason: render.ok ? 'ok' : 'render_failed', nodeCount: derived.nodeCount,
             cacheState: String(output.cache_state ?? ''), detail: derived.detail, alerts: derived.alerts,
+            render, lastRealPull,
         });
+    });
+
+    app.post('/admin/api/outputs/dry-run', async (c) => {
+        const db = (c.env as HangarEnv).DB!;
+        const body = await readJson<{ format?: string; selection?: OutputSelection; policyTemplateId?: number | null }>(c).catch(() => null);
+        if (!body) return jsonError(c, 400, 'Invalid JSON body');
+        const format = String(body.format ?? '') as OutputFormat;
+        if (!['clash', 'singbox', 'surge', 'v2ray'].includes(format)) return jsonError(c, 400, 'Invalid format');
+        const selection = (body.selection ?? {}) as OutputSelection;
+        if (selectionSourceIds(selection).length === 0) return jsonError(c, 400, 'selection.sources is required');
+        let template: TemplateSpec = { base_preset: 'minimal', selected_rules_json: null, group_by_country: false, auto_select: false, custom_rules_json: '[]' };
+        if (format !== 'v2ray') {
+            const templateRow = body.policyTemplateId ? await getTemplate(db, Number(body.policyTemplateId)) : null;
+            if (!templateRow) return jsonError(c, 400, 'Policy template not found');
+            template = {
+                base_preset: String(templateRow.base_preset ?? 'balanced'),
+                selected_rules_json: templateRow.selected_rules_json === null || templateRow.selected_rules_json === undefined ? null : String(templateRow.selected_rules_json),
+                group_by_country: Number(templateRow.group_by_country ?? 1) === 1,
+                auto_select: Number(templateRow.auto_select ?? 1) === 1,
+                custom_rules_json: String(templateRow.custom_rules_json ?? '[]'),
+            };
+        }
+        const nodes = await loadNodesForSelection(db, selection);
+        if (nodes.length > HANGAR_LIMITS.maxOutputNodes) return jsonError(c, 400, `Selection exceeds the ${HANGAR_LIMITS.maxOutputNodes}-node limit`, { count: nodes.length });
+        try {
+            const stats = await renderWithStats(nodes, template, format);
+            return c.json({ format, nodeCount: nodes.length, exported: stats.exported, dropped: stats.dropped.slice(0, 50), droppedCount: stats.dropped.length, bytes: new TextEncoder().encode(stats.text).byteLength });
+        } catch (error) {
+            return jsonError(c, 400, error instanceof Error ? error.message : 'Render failed');
+        }
+    });
+
+    app.get('/admin/api/settings', async (c) => {
+        const db = (c.env as HangarEnv).DB!;
+        const stored = await getAppSettings(db).catch(() => ({} as Record<string, string>));
+        return c.json({
+            settings: {
+                default_format: ['clash', 'singbox', 'surge', 'v2ray'].includes(stored.default_format ?? '') ? stored.default_format : 'clash',
+                default_refresh_minutes: [0, 60, 120, 240, 360, 720, 1440].includes(Number(stored.default_refresh_minutes)) ? Number(stored.default_refresh_minutes) : 360,
+                default_template_id: stored.default_template_id ? Number(stored.default_template_id) : null,
+            },
+        });
+    });
+
+    app.put('/admin/api/settings', async (c) => {
+        const db = (c.env as HangarEnv).DB!;
+        const body = await readJson<{ default_format?: string; default_refresh_minutes?: number; default_template_id?: number | null }>(c).catch(() => null);
+        if (!body) return jsonError(c, 400, 'Invalid JSON body');
+        const values: Record<string, string> = {};
+        if (body.default_format !== undefined) {
+            if (!['clash', 'singbox', 'surge', 'v2ray'].includes(String(body.default_format))) return jsonError(c, 400, 'Invalid default_format');
+            values.default_format = String(body.default_format);
+        }
+        if (body.default_refresh_minutes !== undefined) {
+            if (![0, 60, 120, 240, 360, 720, 1440].includes(Number(body.default_refresh_minutes))) return jsonError(c, 400, 'Invalid default_refresh_minutes');
+            values.default_refresh_minutes = String(Number(body.default_refresh_minutes));
+        }
+        if (body.default_template_id !== undefined) {
+            if (body.default_template_id === null) values.default_template_id = '';
+            else {
+                if (!(await getTemplate(db, Number(body.default_template_id)))) return jsonError(c, 400, 'Default template not found');
+                values.default_template_id = String(Number(body.default_template_id));
+            }
+        }
+        await setAppSettings(db, values);
+        return c.json({ ok: true });
     });
 
     app.get('/admin/api/pulls', async (c) => {

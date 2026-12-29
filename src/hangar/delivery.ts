@@ -103,6 +103,25 @@ export function buildPinMeta(
     return result;
 }
 
+export type SourceDerivedState = 'ok' | 'disabled' | 'pending_review' | 'refresh_failed' | 'no_nodes' | 'not_current';
+
+/**
+ * Single source-health derivation shared by overview, source list and API.
+ * Priority mirrors product copy: disabled > pending snapshot > refresh
+ * failure > stale content > empty. "Online/healthy" is only `ok` — an
+ * enabled source whose last refresh failed serves an old snapshot but must
+ * never be reported as simply online.
+ */
+export function deriveSourceState(source: Record<string, unknown>): SourceDerivedState {
+    if (Number(source.enabled) !== 1) return 'disabled';
+    if (String(source.status ?? '') === 'pending_review') return 'pending_review';
+    if (String(source.last_status ?? '') === 'error') return 'refresh_failed';
+    if (!isSourceContentCurrent(source)) return 'not_current';
+    if (!source.nodes_json && Number(source.node_count ?? 0) === 0) return 'no_nodes';
+    if (Number(source.node_count ?? 0) === 0) return 'no_nodes';
+    return 'ok';
+}
+
 export function isSourceContentCurrent(source: Record<string, unknown>): boolean {
     const contentVersion = Number(source.content_version ?? 1);
     const snapshotContentVersion = source.snapshot_content_version === undefined || source.snapshot_content_version === null
@@ -168,6 +187,7 @@ export async function loadSelectedNodesForOutput(db: D1DatabaseLike, output: Row
 
 export interface TemplateSpec {
     base_preset: string;
+    selected_rules_json: string | null;
     group_by_country: boolean;
     auto_select: boolean;
     custom_rules_json: string;
@@ -176,6 +196,7 @@ export interface TemplateSpec {
 export function templateSpecFromRow(row: Row): TemplateSpec {
     return {
         base_preset: String(row.base_preset ?? 'balanced'),
+        selected_rules_json: row.selected_rules_json === null || row.selected_rules_json === undefined ? null : String(row.selected_rules_json),
         group_by_country: Number(row.group_by_country ?? 1) === 1,
         auto_select: Number(row.auto_select ?? 1) === 1,
         custom_rules_json: String(row.custom_rules_json ?? '[]'),
@@ -227,6 +248,22 @@ export async function evaluateUpstreamQuota(db: D1DatabaseLike, output: Row, now
             state: 'fail_open', detail, alerts: [detail],
             internalReason: `soft_limit_fail_open:source_not_airport source=${sourceName}`,
             pullInternalReason: `soft_limit_fail_open:source_not_airport source=${sourceName}`,
+        };
+    }
+    if (!isSourceContentCurrent(source)) {
+        const detail = `上游软限未生效：绑定源「${sourceName}」内容已变更，用量待核实`;
+        return {
+            state: 'fail_open', detail, alerts: [detail],
+            internalReason: `soft_limit_fail_open:content_not_current source=${sourceName}`,
+            pullInternalReason: `soft_limit_fail_open:content_not_current source=${sourceName}`,
+        };
+    }
+    if (String(source.last_status ?? '') === 'error') {
+        const detail = `上游软限未生效：绑定源「${sourceName}」刷新失败，用量待核实`;
+        return {
+            state: 'fail_open', detail, alerts: [detail],
+            internalReason: `soft_limit_fail_open:refresh_failed source=${sourceName}`,
+            pullInternalReason: `soft_limit_fail_open:refresh_failed source=${sourceName}`,
         };
     }
     let traffic: TrafficInfo | null = null;
@@ -425,7 +462,9 @@ export async function preflightOutput(db: D1DatabaseLike, output: Row, now = now
             });
         }
         template = templateSpecFromRow(templateRow);
-        templatePart = `${templateRow.id}:${templateRow.version}:${template.base_preset}:${template.group_by_country}:${template.auto_select}:${template.custom_rules_json}`;
+        // Content fingerprint only (no version): renaming a template or
+        // flipping the default must not churn every bound output's cache.
+        templatePart = `${templateRow.id}:${template.base_preset}:${template.selected_rules_json ?? ''}:${template.group_by_country}:${template.auto_select}:${template.custom_rules_json}`;
     }
     const cacheKey = await sha256Hex(`${format}|${templatePart}|${String(output.selection_json ?? '{}')}|${snapshotPart}`);
     return {

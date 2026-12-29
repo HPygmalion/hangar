@@ -5,6 +5,12 @@ function hostOf(node: ProxyNode): string {
     return String(node.server ?? '');
 }
 
+/** URI authority host: bare IPv6 literals (parsers strip brackets) need them back. */
+function authorityHost(node: ProxyNode): string {
+    const host = hostOf(node);
+    return host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
+}
+
 function portOf(node: ProxyNode): number {
     return Number(node.server_port ?? node.port ?? 443);
 }
@@ -25,76 +31,148 @@ function query(params: Array<[string, string | undefined]>): string {
     return text ? `?${text}` : '';
 }
 
+type AnyNode = ProxyNode & Record<string, any>;
+
+function fpOf(node: AnyNode): string | undefined {
+    return node.tls?.utls?.fingerprint;
+}
+
+function alpnOf(node: AnyNode): string | undefined {
+    const alpn = node.tls?.alpn ?? node.alpn;
+    if (Array.isArray(alpn) && alpn.length > 0) return alpn.join(',');
+    return typeof alpn === 'string' && alpn ? alpn : undefined;
+}
+
+function insecureOf(node: AnyNode): boolean {
+    return node.tls?.insecure === true || node.insecure === true;
+}
+
+function sniOf(node: AnyNode): string | undefined {
+    // server_name only — reality public keys are not SNI values.
+    return node.tls?.server_name ?? node.server_name;
+}
+
+function b64url(text: string): string {
+    return encodeBase64(text).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function pluginParam(node: AnyNode): string | undefined {
+    const plugin = typeof node.plugin === 'string' ? node.plugin : '';
+    if (!plugin) return undefined;
+    const opts = node.plugin_opts && typeof node.plugin_opts === 'object'
+        ? Object.entries(node.plugin_opts as Record<string, unknown>)
+            .filter(([, v]) => v !== undefined && v !== null && v !== '')
+            .map(([k, v]) => `${k}=${String(v).trim()}`)
+            .join(';')
+        : '';
+    return opts ? `${plugin};${opts}` : plugin;
+}
+
 export function proxyToShareLink(node: ProxyNode): string | null {
-    const server = hostOf(node);
-    const port = portOf(node);
-    const name = `#${nameOf(node)}`;
-    const sni = node.tls?.server_name ?? node.tls?.reality?.public_key ?? undefined;
-    switch (node.type) {
+    const n = node as AnyNode;
+    const server = authorityHost(n);
+    const port = portOf(n);
+    const name = `#${nameOf(n)}`;
+    const sni = sniOf(n);
+    const fp = fpOf(n);
+    const alpn = alpnOf(n);
+    switch (n.type) {
         case 'shadowsocks': {
-            const method = String(node.method ?? 'aes-128-gcm');
-            const password = String(node.password ?? '');
-            const userinfo = encodeBase64(`${method}:${password}`).replace(/=+$/, '');
-            return `ss://${userinfo}@${server}:${port}${name}`;
+            const method = String(n.method ?? 'aes-128-gcm');
+            const password = String(n.password ?? '');
+            const userinfo = b64url(`${method}:${password}`);
+            const plugin = pluginParam(n);
+            return `ss://${userinfo}@${server}:${port}${query([['plugin', plugin]])}${name}`;
         }
         case 'vmess': {
-            const payload = {
-                v: '2', ps: String(node.tag ?? ''), add: server, port: String(port),
-                id: String(node.uuid ?? ''), aid: String(node.alter_id ?? 0),
-                scy: String(node.security ?? 'auto'), net: node.transport?.type ?? node.network ?? 'tcp',
+            const payload: Record<string, string> = {
+                v: '2', ps: String(n.tag ?? ''), add: hostOf(n), port: String(port),
+                id: String(n.uuid ?? ''), aid: String(n.alter_id ?? 0),
+                scy: String(n.security ?? 'auto'), net: n.transport?.type ?? n.network ?? 'tcp',
                 type: 'none',
-                host: node.transport?.headers?.host ?? '',
-                path: Array.isArray(node.transport?.path) ? node.transport.path[0] ?? '' : node.transport?.path ?? '',
-                tls: node.tls?.enabled ? 'tls' : '',
-                sni: node.tls?.server_name ?? '',
+                host: firstValue(n.transport?.headers?.host) ?? '',
+                path: Array.isArray(n.transport?.path) ? n.transport.path[0] ?? '' : n.transport?.path ?? '',
+                tls: n.tls?.enabled ? 'tls' : '',
+                sni: sni ?? '',
             };
+            if (alpn) payload.alpn = alpn;
+            if (fp) payload.fp = fp;
+            if (insecureOf(n)) payload.allowInsecure = 'true';
+            const serviceName = n.transport?.service_name;
+            if (serviceName) payload.serviceName = String(serviceName);
             return `vmess://${encodeBase64(JSON.stringify(payload))}`;
         }
         case 'vless': {
             const params = query([
-                ['encryption', String(node.encryption ?? 'none')],
-                ['security', node.tls?.reality?.public_key ? 'reality' : node.tls?.enabled ? 'tls' : 'none'],
-                ['pbk', node.tls?.reality?.public_key],
-                ['sid', node.tls?.reality?.short_id],
-                ['sni', node.tls?.server_name],
-                ['type', node.transport?.type ?? 'tcp'],
-                ['host', firstValue(node.transport?.headers?.host)],
-                ['path', Array.isArray(node.transport?.path) ? node.transport?.path[0] : node.transport?.path],
-                ['serviceName', node.transport?.service_name],
-                ['flow', node.flow],
+                ['encryption', String(n.encryption ?? 'none')],
+                ['security', n.tls?.reality?.public_key ? 'reality' : n.tls?.enabled ? 'tls' : 'none'],
+                ['pbk', n.tls?.reality?.public_key],
+                ['sid', n.tls?.reality?.short_id],
+                ['spx', n.tls?.reality?.spx],
+                ['sni', sni],
+                ['fp', fp],
+                ['alpn', alpn],
+                ['allowInsecure', insecureOf(n) ? '1' : undefined],
+                ['type', n.transport?.type ?? 'tcp'],
+                ['host', firstValue(n.transport?.headers?.host)],
+                ['path', Array.isArray(n.transport?.path) ? n.transport?.path[0] : n.transport?.path],
+                ['serviceName', n.transport?.service_name],
+                ['headerType', n.transport?.header_type],
+                ['flow', n.flow],
             ]);
-            return `vless://${node.uuid ?? ''}@${server}:${port}${params}${name}`;
+            return `vless://${n.uuid ?? ''}@${server}:${port}${params}${name}`;
         }
         case 'trojan': {
             const params = query([
-                ['sni', node.tls?.server_name ?? sni],
-                ['type', node.transport?.type ?? 'tcp'],
-                ['host', firstValue(node.transport?.headers?.host)],
-                ['path', Array.isArray(node.transport?.path) ? node.transport?.path[0] : node.transport?.path],
-                ['serviceName', node.transport?.service_name],
+                ['security', n.tls?.reality?.public_key ? 'reality' : n.tls?.enabled ? 'tls' : undefined],
+                ['pbk', n.tls?.reality?.public_key],
+                ['sid', n.tls?.reality?.short_id],
+                ['sni', sni],
+                ['fp', fp],
+                ['alpn', alpn],
+                ['allowInsecure', insecureOf(n) ? '1' : undefined],
+                ['type', n.transport?.type ?? 'tcp'],
+                ['host', firstValue(n.transport?.headers?.host)],
+                ['path', Array.isArray(n.transport?.path) ? n.transport?.path[0] : n.transport?.path],
+                ['serviceName', n.transport?.service_name],
             ]);
-            return `trojan://${encodeURIComponent(String(node.password ?? ''))}@${server}:${port}${params}${name}`;
+            return `trojan://${encodeURIComponent(String(n.password ?? ''))}@${server}:${port}${params}${name}`;
         }
         case 'hysteria2': {
             const params = query([
-                ['sni', node.tls?.server_name ?? node.server_name],
-                ['insecure', node.tls?.insecure ? '1' : undefined],
-                ['obfs', node.obfs?.type],
-                ['obfs-password', String(node.obfs?.password ?? '') || undefined],
+                ['sni', sni],
+                ['fp', fp],
+                ['alpn', alpn],
+                ['insecure', insecureOf(n) ? '1' : undefined],
+                ['obfs', n.obfs?.type],
+                ['obfs-password', String(n.obfs?.password ?? '') || undefined],
+                ['up', n.up !== undefined && n.up !== null && n.up !== '' ? String(n.up) : undefined],
+                ['down', n.down !== undefined && n.down !== null && n.down !== '' ? String(n.down) : undefined],
+                ['ports', n.ports ? String(n.ports) : undefined],
+                ['hop-interval', n.hop_interval !== undefined && n.hop_interval !== null ? String(n.hop_interval) : undefined],
             ]);
-            return `hysteria2://${encodeURIComponent(String(node.password ?? node.auth ?? ''))}@${server}:${port}${params}${name}`;
+            return `hysteria2://${encodeURIComponent(String(n.password ?? n.auth ?? ''))}@${server}:${port}${params}${name}`;
         }
         case 'tuic': {
             const params = query([
-                ['sni', node.tls?.server_name],
-                ['alpn', node.tls?.alpn?.join(',')],
-                ['congestion_control', node.congestion_control],
+                ['sni', sni],
+                ['fp', fp],
+                ['alpn', alpn],
+                ['insecure', insecureOf(n) ? '1' : undefined],
+                ['disable-sni', n.tls?.disable_sni ? '1' : undefined],
+                ['udp_relay_mode', n.udp_relay_mode],
+                ['congestion_control', n.congestion_control],
             ]);
-            return `tuic://${encodeURIComponent(String(node.uuid ?? ''))}:${encodeURIComponent(String(node.password ?? ''))}@${server}:${port}${params}${name}`;
+            return `tuic://${encodeURIComponent(String(n.uuid ?? ''))}:${encodeURIComponent(String(n.password ?? ''))}@${server}:${port}${params}${name}`;
         }
         case 'anytls': {
-            const params = query([['sni', node.tls?.server_name], ['insecure', node.tls?.insecure ? '1' : undefined]]);
-            return `anytls://${encodeURIComponent(String(node.password ?? ''))}@${server}:${port}${params}${name}`;
+            const params = query([
+                ['sni', sni],
+                ['fp', fp],
+                ['alpn', alpn],
+                ['insecure', insecureOf(n) ? '1' : undefined],
+            ]);
+            return `anytls://${encodeURIComponent(String(n.password ?? ''))}@${server}:${port}${params}${name}`;
         }
         default:
             return null;
