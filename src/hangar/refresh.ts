@@ -88,12 +88,14 @@ export async function refreshSource(
     db: D1DatabaseLike,
     cryptoBox: CryptoBox,
     sourceId: number,
-    options: { manual?: boolean; fetchText?: typeof safeFetchText } = {}
+    options: { manual?: boolean; fetchText?: typeof safeFetchText; claimedId?: string } = {}
 ): Promise<RefreshResult> {
     const now = nowSeconds();
-    const claimId = randomId();
-    const claimed = await tryClaimSource(db, sourceId, claimId, now);
-    if (!claimed) throw new ConflictError('Source is already being refreshed or is pending review');
+    const claimId = options.claimedId ?? randomId();
+    if (!options.claimedId) {
+        const claimed = await tryClaimSource(db, sourceId, claimId, now);
+        if (!claimed) throw new ConflictError('Source is already being refreshed or is pending review');
+    }
     const fail = async (kind: string, message: string): Promise<never> => {
         const source = await getSource(db, sourceId, true);
         const retryCount = Number(source?.retry_count ?? 0) + 1;
@@ -239,18 +241,19 @@ export async function refreshSource(
 
 export async function acceptPendingSource(db: D1DatabaseLike, sourceId: number, expectedOpsVersion: number, expectedSnapshotHash: string): Promise<boolean> {
     const now = nowSeconds();
-    const guard = 'EXISTS (SELECT 1 FROM sources WHERE id = ? AND status = ? AND snapshot_hash = ? AND updated_at = ?)';
-    const guardParams = [sourceId, 'idle', expectedSnapshotHash, now];
+    const token = randomId();
+    const guard = 'EXISTS (SELECT 1 FROM sources WHERE id = ? AND mutation_token = ?)';
+    const guardParams = [sourceId, token];
     const statements = [db.prepare(
         `UPDATE sources SET nodes_json = pending_nodes_json,
            raw_nodes_json = pending_raw_nodes_json,
            node_count = json_array_length(pending_nodes_json),
            snapshot_hash = pending_snapshot_hash,
            status = 'idle', pending_ops_version = NULL, pending_raw_nodes_json = NULL, pending_nodes_json = NULL,
-           pending_snapshot_hash = NULL, pending_diff_summary = NULL, updated_at = ?
+           pending_snapshot_hash = NULL, pending_diff_summary = NULL, mutation_token = ?, updated_at = ?
          WHERE id = ? AND status = 'pending_review' AND ops_version = ? AND pending_ops_version = ? AND pending_snapshot_hash = ?
          RETURNING id`
-    ).bind(now, sourceId, expectedOpsVersion, expectedOpsVersion, expectedSnapshotHash)];
+    ).bind(token, now, sourceId, expectedOpsVersion, expectedOpsVersion, expectedSnapshotHash)];
     statements.push(...outputInvalidationStatementsForSource(db, sourceId, {
         clearCaches: true, now, guard, guardParams,
     }));
@@ -258,15 +261,17 @@ export async function acceptPendingSource(db: D1DatabaseLike, sourceId: number, 
     return Boolean(results[0]?.results[0]);
 }
 
-export async function discardPendingSource(db: D1DatabaseLike, sourceId: number): Promise<void> {
-    await updateSource(db, sourceId, {
-        status: 'idle',
-        pending_ops_version: null,
-        pending_raw_nodes_json: null,
-        pending_nodes_json: null,
-        pending_snapshot_hash: null,
-        pending_diff_summary: null,
-    });
+export async function discardPendingSource(db: D1DatabaseLike, sourceId: number, expectedOpsVersion: number, expectedSnapshotHash: string): Promise<boolean> {
+    const now = nowSeconds();
+    const row = await db.prepare(
+        `UPDATE sources SET status = 'idle', pending_ops_version = NULL, pending_raw_nodes_json = NULL,
+           pending_nodes_json = NULL, pending_snapshot_hash = NULL, pending_diff_summary = NULL,
+           mutation_token = ?, updated_at = ?
+         WHERE id = ? AND status = 'pending_review' AND ops_version = ? AND pending_ops_version = ? AND pending_snapshot_hash = ?
+         RETURNING id`
+    ).bind(randomId(), now, sourceId, expectedOpsVersion, expectedOpsVersion, expectedSnapshotHash)
+        .first<Row>();
+    return Boolean(row);
 }
 
 export async function runScheduledRefresh(db: D1DatabaseLike, cryptoBox: CryptoBox): Promise<{ refreshed: number; cleaned: number }> {

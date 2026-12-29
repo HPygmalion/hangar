@@ -25,6 +25,29 @@ export interface OutputSelection {
     pins?: string[];
     keyword?: string;
     excludeKeyword?: string;
+    pinMeta?: Record<string, OutputPinMeta>;
+}
+
+export interface OutputPinMeta {
+    name: string;
+    country?: string;
+    proto?: string;
+    matchIndex?: string;
+}
+
+export interface PinSuggestion {
+    nodeKey: string;
+    name: string;
+    country: string;
+    proto: string;
+    matchIndex: string;
+    reason: 'match_index' | 'name_proto';
+}
+
+export interface StalePinDetail {
+    pin: string;
+    meta: OutputPinMeta | null;
+    suggestions: PinSuggestion[];
 }
 
 export function parseOutputSelection(raw: unknown): OutputSelection {
@@ -51,6 +74,59 @@ export function filterNodesForSelection<T extends Pick<NormalizedNode, 'name' | 
         if (selection.excludeKeyword) selected = selected.filter(node => !node.name.includes(selection.excludeKeyword!));
     }
     return selected;
+}
+
+export function buildPinMeta(
+    pins: string[],
+    nodes: NormalizedNode[],
+    existing?: Record<string, OutputPinMeta>
+): Record<string, OutputPinMeta> {
+    const byKey = new Map(nodes.map(node => [node.nodeKey, node]));
+    const result: Record<string, OutputPinMeta> = {};
+    for (const pin of [...new Set(pins)]) {
+        const node = byKey.get(pin);
+        if (node) {
+            result[pin] = {
+                name: node.name,
+                country: node.country,
+                proto: String(node.proxy.type ?? ''),
+                matchIndex: node.matchIndex,
+            };
+        } else if (existing && existing[pin]) {
+            result[pin] = existing[pin];
+        }
+    }
+    return result;
+}
+
+export function stalePinDetails(selection: OutputSelection, currentNodes: NormalizedNode[]): StalePinDetail[] {
+    if (selection.mode !== 'pins' || !Array.isArray(selection.pins)) return [];
+    const currentKeys = new Set(currentNodes.map(node => node.nodeKey));
+    const activeValid = new Set(selection.pins.filter(pin => currentKeys.has(pin)));
+    const metaMap = selection.pinMeta ?? {};
+    return selection.pins.filter(pin => !currentKeys.has(pin)).map(pin => {
+        const meta = metaMap[pin] ?? null;
+        const suggestions: PinSuggestion[] = [];
+        if (meta) {
+            for (const node of currentNodes) {
+                if (activeValid.has(node.nodeKey)) continue;
+                const proto = String(node.proxy.type ?? '');
+                const byMatchIndex = Boolean(meta.matchIndex && node.matchIndex === meta.matchIndex);
+                const byNameProto = Boolean(meta.name && node.name === meta.name && (!meta.proto || proto === meta.proto));
+                if (!byMatchIndex && !byNameProto) continue;
+                suggestions.push({
+                    nodeKey: node.nodeKey,
+                    name: node.name,
+                    country: node.country,
+                    proto,
+                    matchIndex: node.matchIndex,
+                    reason: byMatchIndex ? 'match_index' : 'name_proto',
+                });
+            }
+            suggestions.sort((a, b) => a.reason === b.reason ? a.name.localeCompare(b.name) : a.reason === 'match_index' ? -1 : 1);
+        }
+        return { pin, meta, suggestions: suggestions.slice(0, 5) };
+    });
 }
 
 export async function loadNodesForSelection(db: D1DatabaseLike, selection: OutputSelection): Promise<NormalizedNode[]> {

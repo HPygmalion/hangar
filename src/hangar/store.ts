@@ -1,4 +1,4 @@
-import { sha256Hex } from './crypto.js';
+import { randomId, sha256Hex } from './crypto.js';
 import { MIGRATION_SQL, SEED_TEMPLATES } from './schema.js';
 import type { D1DatabaseLike, D1PreparedStatement, PolicyTemplateInput } from './types.js';
 
@@ -39,7 +39,7 @@ export async function ensureSeedTemplates(db: D1DatabaseLike): Promise<void> {
 
 // ---------- sources ----------
 
-const SOURCE_LIST_COLUMNS = 'id, name, kind, enabled, refresh_minutes, snapshot_hash, ops_json, ops_version, node_count, traffic_json, traffic_at, traffic_stale_at, status, last_status, last_error, last_fetch_at, next_due_at, next_retry_at, retry_count, pending_ops_version, pending_snapshot_hash, pending_diff_summary, created_at, updated_at';
+const SOURCE_LIST_COLUMNS = 'id, name, kind, enabled, refresh_minutes, snapshot_hash, ops_json, ops_version, node_count, traffic_json, traffic_at, traffic_stale_at, status, last_status, last_error, last_fetch_at, next_due_at, next_retry_at, retry_count, pending_ops_version, pending_snapshot_hash, pending_diff_summary, version, created_at, updated_at';
 
 export async function listSources(db: D1DatabaseLike): Promise<Row[]> {
     return all(db, `SELECT ${SOURCE_LIST_COLUMNS} FROM sources ORDER BY id ASC`);
@@ -177,22 +177,30 @@ export async function markOutputsDirtyForSource(
 export async function updateSourceAndInvalidateOutputs(
     db: D1DatabaseLike,
     id: number,
+    expectedVersion: number,
     fields: Record<string, unknown>,
     clearCaches = true
 ): Promise<boolean> {
     const entries = Object.entries(fields);
-    if (entries.length === 0) return Boolean(await getSource(db, id));
-    const assignments = entries.map(([key]) => `${key} = ?`).join(', ');
     const now = nowSeconds();
-    const results = await db.batch([
-        db.prepare(`UPDATE sources SET ${assignments}, updated_at = ? WHERE id = ? RETURNING id`)
-            .bind(...entries.map(([, value]) => value), now, id),
-        ...outputInvalidationStatementsForSource(db, id, {
-            clearCaches, now,
-            guard: 'EXISTS (SELECT 1 FROM sources WHERE id = ? AND updated_at = ?)',
-            guardParams: [id, now],
-        }),
-    ]);
+    const token = randomId();
+    const assignments = [
+        ...entries.map(([key]) => `${key} = ?`),
+        'version = version + 1',
+        'mutation_token = ?',
+        'updated_at = ?',
+    ].join(', ');
+    const statements: D1PreparedStatement[] = [db.prepare(
+        `UPDATE sources SET ${assignments} WHERE id = ? AND version = ? RETURNING id`
+    ).bind(...entries.map(([, value]) => value), token, now, id, expectedVersion)];
+    if (clearCaches) {
+        statements.push(...outputInvalidationStatementsForSource(db, id, {
+            clearCaches: true, now,
+            guard: 'EXISTS (SELECT 1 FROM sources WHERE id = ? AND mutation_token = ?)',
+            guardParams: [id, token],
+        }));
+    }
+    const results = await db.batch(statements);
     return Boolean(results[0]?.results[0]);
 }
 
@@ -214,15 +222,50 @@ export async function updateSourceWithClaimAndInvalidateOutputs(
     if (entries.length === 0) return true;
     const assignments = entries.map(([key]) => `${key} = ?`).join(', ');
     const writeNow = nowSeconds();
-    const guard = 'EXISTS (SELECT 1 FROM sources WHERE id = ? AND claim_id = ? AND claim_until >= ?)';
+    const token = randomId();
+    const guard = 'EXISTS (SELECT 1 FROM sources WHERE id = ? AND mutation_token = ?)';
     const results = await db.batch([
-        db.prepare(`UPDATE sources SET ${assignments}, updated_at = ? WHERE id = ? AND claim_id = ? AND claim_until >= ? RETURNING id`)
-            .bind(...entries.map(([, value]) => value), writeNow, id, claimId, writeNow),
+        db.prepare(`UPDATE sources SET ${assignments}, mutation_token = ?, updated_at = ? WHERE id = ? AND claim_id = ? AND claim_until >= ? RETURNING id`)
+            .bind(...entries.map(([, value]) => value), token, writeNow, id, claimId, writeNow),
         ...outputInvalidationStatementsForSource(db, id, {
-            clearCaches: false, now: writeNow, guard, guardParams: [id, claimId, writeNow],
+            clearCaches: false, now: writeNow, guard, guardParams: [id, token],
         }),
     ]);
     return Boolean(results[0]?.results[0]);
+}
+
+export type SaveSourceOperatorsResult =
+    | { ok: true; enabled: boolean; opsVersion: number; claimId: string }
+    | { ok: false; reason: 'not_found' | 'pending_review' | 'busy' | 'version_conflict' };
+
+export async function saveSourceOperatorsAndClaim(
+    db: D1DatabaseLike,
+    id: number,
+    operatorsJson: string,
+    expectedOpsVersion: number,
+    leaseSeconds = 180
+): Promise<SaveSourceOperatorsResult> {
+    const now = nowSeconds();
+    const claimId = randomId();
+    const token = randomId();
+    const row = await db.prepare(
+        `UPDATE sources SET ops_json = ?, ops_version = ops_version + 1,
+           claim_id = CASE WHEN enabled = 1 THEN ? ELSE claim_id END,
+           claim_until = CASE WHEN enabled = 1 THEN ? ELSE claim_until END,
+           mutation_token = ?, updated_at = ?
+         WHERE id = ? AND status != 'pending_review' AND ops_version = ?
+           AND (claim_id IS NULL OR claim_until IS NULL OR claim_until < ?)
+         RETURNING id, enabled, ops_version`
+    ).bind(operatorsJson, claimId, now + leaseSeconds, token, now, id, expectedOpsVersion, now)
+        .first<{ id: number; enabled: number; ops_version: number }>();
+    if (row) {
+        return { ok: true, enabled: Number(row.enabled) === 1, opsVersion: Number(row.ops_version), claimId };
+    }
+    const current = await getSource(db, id, true);
+    if (!current) return { ok: false, reason: 'not_found' };
+    if (current.status === 'pending_review') return { ok: false, reason: 'pending_review' };
+    if (Number(current.ops_version ?? 0) !== expectedOpsVersion) return { ok: false, reason: 'version_conflict' };
+    return { ok: false, reason: 'busy' };
 }
 
 // ---------- templates ----------

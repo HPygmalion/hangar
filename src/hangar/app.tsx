@@ -7,7 +7,8 @@ import { handleSubPull } from './gateway.js';
 import { refreshSource, acceptPendingSource, discardPendingSource, runScheduledRefresh, ConflictError, RefreshError } from './refresh.js';
 import { renderFromNodesAndTemplate, previewGroupPlan } from './render.js';
 import {
-    diagnoseOutput, filterNodesForSelection, loadNodesForSelection, parseOutputSelection, positiveSafeInteger, selectionSourceIds,
+    assessOutputCache, buildPinMeta, diagnoseOutput, filterNodesForSelection, loadNodesForSelection, parseOutputSelection,
+    positiveSafeInteger, preflightOutput, selectionSourceIds, stalePinDetails,
     type OutputDerivedStatus, type OutputDiagnosis, type OutputSelection, type TemplateSpec,
 } from './delivery.js';
 import { safeFetchText } from './safeFetch.js';
@@ -17,9 +18,9 @@ import { parseCustomRules } from '../config/customRules.js';
 import { HANGAR_LIMITS } from '../config/hangarLimits.js';
 import {
     applyMigrations, cleanupPulls, createOutput, createSourceRow, createTemplate, deleteOutput, deleteTemplate,
-    deleteSourceAndInvalidateOutputs, ensureSeedTemplates, getOutputById, getSource, getTemplate, listOutputs, listPulls, listSources, listTemplates,
+    deleteSourceAndInvalidateOutputs, ensureSeedTemplates, getOutputById, getPrevCache, getSource, getTemplate, listOutputs, listPulls, listSources, listTemplates,
     nowSeconds, reserveLoginAttempt, resetLoginFailures,
-    templateReferenceCount, updateSource, updateTemplate, type Row,
+    saveSourceOperatorsAndClaim, templateReferenceCount, updateSource, updateTemplate, type Row,
     updateOutputCas, updateSourceAndInvalidateOutputs,
 } from './store.js';
 import { CLIENT_SCRIPT, CountryBadge, HangarLogo, Shell } from './ui.js';
@@ -239,7 +240,7 @@ export function createHangarApp(deps: { fetchText?: typeof safeFetchText } = {})
         const pending = sources.filter(s => s.status === 'pending_review');
         const stopped = outputs.filter(o => ['disabled', 'quota_exceeded', 'no_nodes', 'over_limit', 'misconfigured', 'unavailable'].includes(statuses.get(Number(o.id))?.status ?? 'ok'));
         const stale = sources.filter(s => s.traffic_stale_at);
-        const totalNodes = sources.reduce((sum, s) => sum + Number(s.node_count ?? 0), 0);
+        const totalNodes = sources.reduce((sum, s) => Number(s.enabled) === 1 ? sum + Number(s.node_count ?? 0) : sum, 0);
         const budget = dailyBudget(sources);
         const fullSources = new Map<number, Row>();
         for (const source of sources) {
@@ -315,7 +316,11 @@ export function createHangarApp(deps: { fetchText?: typeof safeFetchText } = {})
             const nodes = full?.nodes_json ? JSON.parse(String(full.nodes_json)) as NormalizedNode[] : [];
             for (const node of nodes) allNodes.push({ sourceId: Number(source.id), sourceName: String(source.name), name: node.name, country: node.country, nodeKey: node.nodeKey, proto: String(node.proxy.type ?? '') });
         }
-        return c.html(renderOutputEditPage(output, sources, templates, allNodes));
+        const outputSelection = parseOutputSelection(output.selection_json);
+        const rebindNodes = outputSelection.mode === 'pins'
+            ? await loadNodesForSelection(db, { sources: selectionSourceIds(outputSelection), mode: 'all' })
+            : [];
+        return c.html(renderOutputEditPage(output, sources, templates, allNodes, rebindNodes));
     });
 
     app.get('/admin/pulls', async (c) => {
@@ -390,10 +395,11 @@ export function createHangarApp(deps: { fetchText?: typeof safeFetchText } = {})
         const db = (c.env as HangarEnv).DB!;
         const source = await getSource(db, Number(c.req.param('id')), true);
         if (!source) return jsonError(c, 404, 'Source not found');
-        const { payload_enc, raw_nodes_json, nodes_json, pending_raw_nodes_json, pending_nodes_json, ...safe } = source as Row & {
+        const { payload_enc, raw_nodes_json, nodes_json, pending_raw_nodes_json, pending_nodes_json, mutation_token, ...safe } = source as Row & {
             payload_enc?: string; raw_nodes_json?: string; nodes_json?: string; pending_raw_nodes_json?: string; pending_nodes_json?: string;
+            mutation_token?: string;
         };
-        void payload_enc; void raw_nodes_json; void nodes_json; void pending_raw_nodes_json; void pending_nodes_json;
+        void payload_enc; void raw_nodes_json; void nodes_json; void pending_raw_nodes_json; void pending_nodes_json; void mutation_token;
         const nodes = source.nodes_json ? (JSON.parse(String(source.nodes_json)) as NormalizedNode[]).map(n => ({ name: n.name, country: n.country, nodeKey: n.nodeKey, proto: String(n.proxy.type ?? '') })) : [];
         return c.json({ source: safe, nodes });
     });
@@ -458,10 +464,17 @@ export function createHangarApp(deps: { fetchText?: typeof safeFetchText } = {})
     app.put('/admin/api/sources/:id', async (c) => {
         const db = (c.env as HangarEnv).DB!;
         const id = Number(c.req.param('id'));
-        const body = await readJson<{ name?: string; enabled?: boolean; refreshMinutes?: number; payload?: string }>(c).catch(() => null);
+        const body = await readJson<{ version?: number; name?: string; enabled?: boolean; refreshMinutes?: number; payload?: string }>(c).catch(() => null);
         if (!body) return jsonError(c, 400, 'Invalid JSON body');
         const existing = await getSource(db, id, true);
         if (!existing) return jsonError(c, 404, 'Source not found');
+        const expectedVersion = Number(body.version);
+        if (!Number.isInteger(expectedVersion) || expectedVersion < 1) {
+            return jsonError(c, 400, 'version is required');
+        }
+        if (expectedVersion !== Number(existing.version ?? 1)) {
+            return jsonError(c, 409, 'Source changed elsewhere, reload before saving');
+        }
         const enabledChanged = body.enabled !== undefined && (body.enabled ? 1 : 0) !== Number(existing.enabled);
         const fields: Record<string, unknown> = {};
         if (body.name !== undefined) fields.name = String(body.name).trim();
@@ -476,8 +489,8 @@ export function createHangarApp(deps: { fetchText?: typeof safeFetchText } = {})
         if (body.payload !== undefined && String(body.payload).trim()) {
             fields.payload_enc = await cryptoBox(c.env as HangarEnv).encrypt(String(body.payload).trim(), `source:${id}:${String(existing.kind)}`);
         }
-        if (enabledChanged) await updateSourceAndInvalidateOutputs(db, id, fields, true);
-        else await updateSource(db, id, fields);
+        const updated = await updateSourceAndInvalidateOutputs(db, id, expectedVersion, fields, enabledChanged);
+        if (!updated) return jsonError(c, 409, 'Source changed elsewhere, reload before saving');
         return c.json({ source: await getSource(db, id) });
     });
 
@@ -504,7 +517,7 @@ export function createHangarApp(deps: { fetchText?: typeof safeFetchText } = {})
         const env = c.env as HangarEnv;
         const db = env.DB!;
         const id = Number(c.req.param('id'));
-        const body = await readJson<{ operators?: HangarSourceOperator[] }>(c).catch(() => null);
+        const body = await readJson<{ operators?: HangarSourceOperator[]; expectedOpsVersion?: number }>(c).catch(() => null);
         if (!body || !Array.isArray(body.operators)) return jsonError(c, 400, 'operators array is required');
         let operators: HangarSourceOperator[];
         try { operators = validateOperators(body.operators); } catch (error) {
@@ -513,20 +526,36 @@ export function createHangarApp(deps: { fetchText?: typeof safeFetchText } = {})
         const source = await getSource(db, id, true);
         if (!source) return jsonError(c, 404, 'Source not found');
         if (source.status === 'pending_review') return jsonError(c, 409, '该源有待确认快照，请先接受或丢弃再修改处理规则');
+        const expectedOpsVersion = body.expectedOpsVersion === undefined ? Number(source.ops_version ?? 1) : Number(body.expectedOpsVersion);
+        if (!Number.isInteger(expectedOpsVersion) || expectedOpsVersion < 1) return jsonError(c, 400, 'expectedOpsVersion must be a positive integer');
+        if (expectedOpsVersion !== Number(source.ops_version ?? 0)) {
+            return jsonError(c, 409, 'Operators changed elsewhere, reload before saving');
+        }
         // Validate the chain against current nodes before persisting it.
         try {
-            const current = source.nodes_json ? JSON.parse(String(source.nodes_json)) as NormalizedNode[] : [];
-            if (current.length) applyOperators(current, operators);
+            const rawJson = source.raw_nodes_json ? String(source.raw_nodes_json) : (source.nodes_json ? String(source.nodes_json) : '');
+            const base = rawJson ? JSON.parse(rawJson) as NormalizedNode[] : [];
+            if (base.length) applyOperators(base, operators);
         } catch (error) {
             return jsonError(c, 400, error instanceof Error ? error.message : 'Invalid operators');
         }
-        const opsVersion = Number(source.ops_version ?? 1) + 1;
-        await updateSource(db, id, { ops_json: JSON.stringify(operators), ops_version: opsVersion });
+        const saved = await saveSourceOperatorsAndClaim(db, id, JSON.stringify(operators), expectedOpsVersion);
+        if ('reason' in saved) {
+            if (saved.reason === 'not_found') return jsonError(c, 404, 'Source not found');
+            if (saved.reason === 'pending_review') return jsonError(c, 409, '该源有待确认快照，请先接受或丢弃再修改处理规则');
+            if (saved.reason === 'version_conflict') return jsonError(c, 409, 'Operators changed elsewhere, reload before saving');
+            return jsonError(c, 409, 'Source is being refreshed, retry after it finishes');
+        }
+        const opsVersion = saved.opsVersion;
         let refreshStatus = 'saved';
-        try {
-            await refreshSource(db, cryptoBox(env), id, { manual: true, fetchText: deps.fetchText });
-            refreshStatus = 'refreshed';
-        } catch { refreshStatus = 'saved_refresh_failed'; }
+        if (saved.enabled) {
+            try {
+                const result = await refreshSource(db, cryptoBox(env), id, { manual: true, fetchText: deps.fetchText, claimedId: saved.claimId });
+                refreshStatus = result.status === 'pending_review' ? 'pending_review' : 'refreshed';
+            } catch { refreshStatus = 'saved_refresh_failed'; }
+        } else {
+            refreshStatus = 'skipped_disabled';
+        }
         return c.json({ source: await getSource(db, id), opsVersion, refreshStatus });
     });
 
@@ -535,16 +564,28 @@ export function createHangarApp(deps: { fetchText?: typeof safeFetchText } = {})
         const id = Number(c.req.param('id'));
         const source = await getSource(db, id, true);
         if (!source || source.status !== 'pending_review') return jsonError(c, 409, 'No pending snapshot to accept');
-        const body = await readJson<{ expectedOpsVersion?: number }>(c).catch(() => ({} as { expectedOpsVersion?: number }));
-        const expected = body.expectedOpsVersion ?? Number(source.ops_version ?? 0);
-        const accepted = await acceptPendingSource(db, id, expected, String(source.pending_snapshot_hash ?? ''));
+        const body = await readJson<{ expectedOpsVersion?: number; expectedSnapshotHash?: string }>(c).catch(() => ({} as { expectedOpsVersion?: number; expectedSnapshotHash?: string }));
+        const expected = Number(body.expectedOpsVersion);
+        const expectedHash = typeof body.expectedSnapshotHash === 'string' ? body.expectedSnapshotHash : '';
+        if (!Number.isInteger(expected) || expected < 1 || !expectedHash) {
+            return jsonError(c, 400, 'expectedOpsVersion and expectedSnapshotHash are required');
+        }
+        const accepted = await acceptPendingSource(db, id, expected, expectedHash);
         if (!accepted) return jsonError(c, 409, 'Pending snapshot changed, refresh the page');
         return c.json({ source: await getSource(db, id) });
     });
 
     app.post('/admin/api/sources/:id/discard-pending', async (c) => {
         const db = (c.env as HangarEnv).DB!;
-        await discardPendingSource(db, Number(c.req.param('id')));
+        const id = Number(c.req.param('id'));
+        const body = await readJson<{ expectedOpsVersion?: number; expectedSnapshotHash?: string }>(c).catch(() => ({} as { expectedOpsVersion?: number; expectedSnapshotHash?: string }));
+        const expected = Number(body.expectedOpsVersion);
+        const expectedHash = typeof body.expectedSnapshotHash === 'string' ? body.expectedSnapshotHash : '';
+        if (!Number.isInteger(expected) || expected < 1 || !expectedHash) {
+            return jsonError(c, 400, 'expectedOpsVersion and expectedSnapshotHash are required');
+        }
+        const discarded = await discardPendingSource(db, id, expected, expectedHash);
+        if (!discarded) return jsonError(c, 409, 'Pending snapshot changed, refresh the page');
         return c.json({ ok: true });
     });
 
@@ -687,8 +728,14 @@ export function createHangarApp(deps: { fetchText?: typeof safeFetchText } = {})
         }
         const token = randomToken('hgr_');
         const tokenHash = await sha256Hex(token);
+        let storedSelection: OutputSelection = { ...selection };
+        if (storedSelection.mode === 'pins') {
+            storedSelection.pinMeta = buildPinMeta(Array.isArray(storedSelection.pins) ? storedSelection.pins : [], selectedNodes);
+        } else {
+            delete storedSelection.pinMeta;
+        }
         const output = await createOutput(db, tokenHash, token.slice(-4), {
-            name, format, selection: selection as Record<string, unknown>, policyTemplateId: format === 'v2ray' ? null : policyTemplateId,
+            name, format, selection: storedSelection as Record<string, unknown>, policyTemplateId: format === 'v2ray' ? null : policyTemplateId,
             quotaMode, quotaPeriod: String(body.quotaPeriod ?? 'monthly') === 'total' ? 'total' : 'monthly',
             quotaLimit, quotaLimitBytes, userinfoMode, userinfoSourceId,
         });
@@ -706,11 +753,10 @@ export function createHangarApp(deps: { fetchText?: typeof safeFetchText } = {})
         void token_hash; void prev_token_hash; void rendered_cache;
         let stalePins: Array<Record<string, unknown>> = [];
         try {
-            const selection = JSON.parse(String(output.selection_json ?? '{}')) as { sources?: number[]; mode?: string; pins?: string[] };
+            const selection = parseOutputSelection(output.selection_json);
             if (selection.mode === 'pins' && Array.isArray(selection.pins)) {
                 const nodes = await loadNodesForSelection(db, { sources: selection.sources ?? [], mode: 'all' });
-                const currentKeys = new Set(nodes.map(n => n.nodeKey));
-                stalePins = selection.pins.filter(pin => !currentKeys.has(pin)).map(pin => ({ pin, suggestions: [] }));
+                stalePins = stalePinDetails(selection, nodes) as unknown as Array<Record<string, unknown>>;
             }
         } catch { stalePins = []; }
         return c.json({ output: safe, stalePins });
@@ -766,8 +812,12 @@ export function createHangarApp(deps: { fetchText?: typeof safeFetchText } = {})
                 return jsonError(c, 400, 'policyTemplateId is required for this format');
             }
         }
+        let nextSelectedNodes: NormalizedNode[] = [];
+        if (selectionChanged || (body.selection !== undefined && nextSelection.mode === 'pins')) {
+            nextSelectedNodes = await loadNodesForSelection(db, nextSelection);
+        }
         if (selectionChanged) {
-            const selectedNodes = await loadNodesForSelection(db, nextSelection);
+            const selectedNodes = nextSelectedNodes;
             if (selectedNodes.length > HANGAR_LIMITS.maxOutputNodes) {
                 return jsonError(c, 400, `Output selection exceeds the ${HANGAR_LIMITS.maxOutputNodes}-node limit`, { count: selectedNodes.length });
             }
@@ -798,8 +848,23 @@ export function createHangarApp(deps: { fetchText?: typeof safeFetchText } = {})
         }
         if (body.name !== undefined) fields.name = String(body.name).trim();
         if (body.enabled !== undefined) fields.enabled = body.enabled ? 1 : 0;
-        if (body.selection !== undefined && canonicalSelectionKey(existingSelection) !== canonicalSelectionKey(nextSelection)) {
-            fields.selection_json = JSON.stringify(nextSelection);
+        let persistedSelection: OutputSelection = nextSelection;
+        let pinMetaChanged = false;
+        if (body.selection !== undefined) {
+            persistedSelection = { ...nextSelection };
+            if (persistedSelection.mode === 'pins') {
+                persistedSelection.pinMeta = buildPinMeta(
+                    Array.isArray(persistedSelection.pins) ? persistedSelection.pins : [],
+                    nextSelectedNodes,
+                    existingSelection.pinMeta
+                );
+            } else {
+                delete persistedSelection.pinMeta;
+            }
+            pinMetaChanged = JSON.stringify(persistedSelection.pinMeta ?? {}) !== JSON.stringify(existingSelection.pinMeta ?? {});
+        }
+        if (body.selection !== undefined && (canonicalSelectionKey(existingSelection) !== canonicalSelectionKey(nextSelection) || pinMetaChanged)) {
+            fields.selection_json = JSON.stringify(persistedSelection);
         }
         if (body.policyTemplateId !== undefined) fields.policy_template_id = body.policyTemplateId ? Number(body.policyTemplateId) : null;
         fields.quota_mode = nextQuotaMode;
@@ -885,7 +950,30 @@ export function createHangarApp(deps: { fetchText?: typeof safeFetchText } = {})
         const text = await renderFromNodesAndTemplate(nodes, template, format);
         const bytes = new TextEncoder().encode(text).byteLength;
         if (bytes > HANGAR_LIMITS.maxRenderedCacheBytes) return jsonError(c, 413, 'Rendered output exceeds the size limit', { bytes });
-        return c.json({ format, bytes, nodeCount: nodes.length, text, groups: format === 'v2ray' ? [] : await previewGroupPlan(nodes, template) });
+        const diagnosis = await deriveOutputStatus(db, output);
+        let cachePath = 'none';
+        try {
+            const preflight = await preflightOutput(db, output);
+            if (preflight.kind === 'ready') {
+                const prevRow = await getPrevCache(db, Number(output.id));
+                const cache = assessOutputCache(output, preflight.cacheKey!, nowSeconds(), prevRow);
+                if (cache.cacheHit) cachePath = 'hit';
+                else if (cache.delivery === 'render') cachePath = 'lazy';
+                else if (cache.delivery === 'prev') cachePath = 'prev';
+            }
+        } catch { cachePath = 'none'; }
+        const contentType = format === 'clash' ? 'text/yaml; charset=utf-8'
+            : format === 'singbox' ? 'application/json; charset=utf-8' : 'text/plain; charset=utf-8';
+        const headers = {
+            'Content-Type': contentType,
+            'Cache-Control': 'no-store',
+            'X-Hangar-Cache': cachePath,
+        };
+        return c.json({
+            format, bytes, nodeCount: nodes.length, sourceCount: selectionSourceIds(selection).length,
+            text, groups: format === 'v2ray' ? [] : await previewGroupPlan(nodes, template),
+            headers, cachePath, diagnosis,
+        });
     });
 
     app.post('/admin/api/outputs/:id/test-pull', async (c) => {
@@ -1220,6 +1308,10 @@ function renderSourceDetailPage(source: Row) {
                     <button class="btn yellow" id="jumpSaveOps" type="button" disabled={isPending}>保存规则</button>
                 </div>
             </div>
+            <input type="hidden" id="srcVersion" value={String(source.version ?? 1)} />
+            <input type="hidden" id="opsVersion" value={String(source.ops_version ?? 1)} />
+            <input type="hidden" id="pendingSnapshotHash" value={isPending ? String(source.pending_snapshot_hash ?? '') : ''} />
+            <input type="hidden" id="pendingOpsVersion" value={isPending ? String(source.pending_ops_version ?? source.ops_version ?? 0) : ''} />
             {isPending && (
                 <div class="card">
                     <h3 style="margin-top:0" class="warn">有毒快照待确认</h3>
@@ -1297,7 +1389,7 @@ function renderSourceDetailPage(source: Row) {
             <script dangerouslySetInnerHTML={{ __html: CLIENT_SCRIPT + `
 const id=${Number(source.id)};
 document.querySelectorAll('.seg-tab').forEach(b=>b.onclick=()=>{document.querySelectorAll('.seg-tab').forEach(x=>x.classList.toggle('on',x===b));document.querySelectorAll('.seg-panel').forEach(p=>p.classList.toggle('on',p.dataset.tab===b.dataset.tab))});
-async function saveConn(){const m=document.getElementById('connMsg');try{await api('/admin/api/sources/'+id,{method:'PUT',body:JSON.stringify({name:document.getElementById('editName').value,refreshMinutes:Number(document.getElementById('editRefresh').value||0),enabled:document.getElementById('editEnabled').value==='1'})});m.innerHTML='<span class=ok>已保存</span>'}catch(e){m.innerHTML='<span class=err>'+esc(e.message)+'</span>'}}
+async function saveConn(){const m=document.getElementById('connMsg');try{const j=await api('/admin/api/sources/'+id,{method:'PUT',body:JSON.stringify({version:Number(document.getElementById('srcVersion').value||1),name:document.getElementById('editName').value,refreshMinutes:Number(document.getElementById('editRefresh').value||0),enabled:document.getElementById('editEnabled').value==='1'})});document.getElementById('srcVersion').value=String(j.source.version);m.innerHTML='<span class=ok>已保存</span>'}catch(e){m.innerHTML='<span class=err>'+esc(e.message)+'</span>'}}
 document.getElementById('saveConnBtn').onclick=saveConn;
 document.getElementById('refreshBtn').onclick=async()=>{try{const j=await api('/admin/api/sources/'+id+'/refresh',{method:'POST',body:'{}'});location.reload()}catch(e){alert(e.message)}};
 const opLabels={filter_exclude:'排除节点',filter_include:'只保留匹配',regex_replace:'替换名称',rename_template:'模板改名',region_badge:'添加地区标识',remove_flag:'去除国旗',sort:'排序',dedupe:'去重'};
@@ -1316,10 +1408,10 @@ function loadVisualOps(){if(!opsTa)return;try{const parsed=JSON.parse(opsTa.valu
 document.querySelectorAll('.preset-op').forEach(b=>b.onclick=()=>{if(!opsTa||opsTa.disabled)return;const op=clonePreset(b.dataset.op);if(!op)return;currentOps.push(op);opsTa.value=JSON.stringify(currentOps,null,2);renderVisualOps();scheduleRulesPreview()});
 if(opsVisual){const applyField=t=>{const idx=Number(t.dataset.opIndex);if(!Number.isInteger(idx)||!currentOps[idx]||opsLocked)return;const field=t.dataset.field;if(!field)return;if(t.type==='checkbox')currentOps[idx][field]=t.checked;else{currentOps[idx][field]=t.value;if(field==='pattern'&&(currentOps[idx].op==='filter_exclude'||currentOps[idx].op==='filter_include'))delete currentOps[idx].value}opsTa.value=JSON.stringify(currentOps,null,2);scheduleRulesPreview()};opsVisual.addEventListener('input',e=>applyField(e.target));opsVisual.addEventListener('change',e=>applyField(e.target));opsVisual.addEventListener('click',e=>{const btn=e.target.closest('button');if(!btn||opsLocked)return;const idx=Number(btn.dataset.index);if(!Number.isInteger(idx)||!currentOps[idx])return;if(btn.classList.contains('op-del'))currentOps.splice(idx,1);else if(btn.classList.contains('op-move')){const next=idx+Number(btn.dataset.dir);if(next<0||next>=currentOps.length)return;[currentOps[idx],currentOps[next]]=[currentOps[next],currentOps[idx]]}else return;opsTa.value=JSON.stringify(currentOps,null,2);renderVisualOps();scheduleRulesPreview()})}
 loadVisualOps();
-document.getElementById('saveOpsBtn').onclick=async()=>{const m=document.getElementById('opsMsg');try{const ops=JSON.parse(document.getElementById('opsJson').value||'[]');const j=await api('/admin/api/sources/'+id+'/operators',{method:'PUT',body:JSON.stringify({operators:ops})});m.innerHTML='<span class=ok>规则已保存（版本 '+j.opsVersion+'），重算：'+esc(j.refreshStatus)+'</span>';setTimeout(()=>location.reload(),700)}catch(e){m.innerHTML='<span class=err>'+esc(e.message)+'</span>'}};
+document.getElementById('saveOpsBtn').onclick=async()=>{const m=document.getElementById('opsMsg');try{const ops=JSON.parse(document.getElementById('opsJson').value||'[]');const j=await api('/admin/api/sources/'+id+'/operators',{method:'PUT',body:JSON.stringify({operators:ops,expectedOpsVersion:Number(document.getElementById('opsVersion').value||1)})});let msg='规则已保存（版本 '+j.opsVersion+'）';let cls='ok';if(j.refreshStatus==='refreshed')msg+='，已重算';else if(j.refreshStatus==='pending_review'){cls='warn';msg+='，新快照差异过大，待确认'}else if(j.refreshStatus==='skipped_disabled'){cls='warn';msg+='，源已停用未重算'}else if(j.refreshStatus==='saved_refresh_failed'){cls='warn';msg+='，重算失败，请稍后重试'}m.innerHTML='<span class='+cls+'>'+esc(msg)+'</span>';setTimeout(()=>location.reload(),j.refreshStatus==='pending_review'?1200:900)}catch(e){m.innerHTML='<span class=err>'+esc(e.message)+'</span>'}};
 const jumpSave=document.getElementById('jumpSaveOps');if(jumpSave)jumpSave.onclick=()=>document.getElementById('saveOpsBtn').click();
-const acceptBtn=document.getElementById('acceptBtn');if(acceptBtn)acceptBtn.onclick=async()=>{try{await api('/admin/api/sources/'+id+'/accept-pending',{method:'POST',body:'{}'});location.reload()}catch(e){alert(e.message)}};
-const discardBtn=document.getElementById('discardBtn');if(discardBtn)discardBtn.onclick=async()=>{try{await api('/admin/api/sources/'+id+'/discard-pending',{method:'POST',body:'{}'});location.reload()}catch(e){alert(e.message)}};
+const acceptBtn=document.getElementById('acceptBtn');if(acceptBtn)acceptBtn.onclick=async()=>{try{await api('/admin/api/sources/'+id+'/accept-pending',{method:'POST',body:JSON.stringify({expectedOpsVersion:Number(document.getElementById('pendingOpsVersion').value||0),expectedSnapshotHash:document.getElementById('pendingSnapshotHash').value})});location.reload()}catch(e){alert(e.message)}};
+const discardBtn=document.getElementById('discardBtn');if(discardBtn)discardBtn.onclick=async()=>{try{await api('/admin/api/sources/'+id+'/discard-pending',{method:'POST',body:JSON.stringify({expectedOpsVersion:Number(document.getElementById('pendingOpsVersion').value||0),expectedSnapshotHash:document.getElementById('pendingSnapshotHash').value})});location.reload()}catch(e){alert(e.message)}};
 let sourceOutputs=[];let previewSeq=0;let previewTimer=null;
 async function renderRulesPreview(){const ta=document.getElementById('opsJson');const summary=document.getElementById('ruleSummary');const box=document.getElementById('ruleRows');const impact=document.getElementById('ruleImpact');if(!ta||!summary||!box||!impact)return;let ops=[];try{const parsed=JSON.parse(ta.value||'[]');if(!Array.isArray(parsed))throw new Error('必须为 JSON 数组');ops=parsed}catch(e){summary.textContent='规则 JSON 格式有误';box.innerHTML='<div class="rules-row"><span class="raw">'+esc(e.message)+'</span><span class="out"></span></div>';return}
 const seq=++previewSeq;try{const j=await api('/admin/api/sources/'+id+'/operators/preview',{method:'POST',body:JSON.stringify({operators:ops})});if(seq!==previewSeq)return;const rows=Array.isArray(j.rows)?j.rows:[];summary.textContent='保留 '+j.keptCount+' 个，过滤 '+j.droppedCount+' 个，改名 '+j.renamedCount+' 个';const only=document.getElementById('onlyChanged')?.checked;const visible=rows.filter(r=>!only||!r.keep||r.name!==r.raw);box.innerHTML=visible.length?visible.map(r=>'<div class="rules-row"><span class="raw">'+esc(r.raw)+'</span><span class="out'+(r.keep?'':' gone')+'">'+(r.keep?esc(r.name):'已过滤')+'</span></div>').join(''):'<div class="rules-row"><span class="raw">'+(only?'没有变化的节点':'暂无节点')+'</span><span class="out"></span></div>';const affected=sourceOutputs.filter(o=>{try{const sel=JSON.parse(o.selection_json||'{}');return Array.isArray(sel.sources)&&sel.sources.map(Number).includes(id)}catch{return false}});const names=affected.map(o=>String(o.name));let text=names.length?('保存后会影响 '+names.length+' 个出口：'+names.join('、')+'。'):'还没有出口引用这个源。';if(names.length&&j.keptCount===0)text+=' 处理结果没有可用节点，这些出口将无法下发。';impact.textContent=text}catch(e){if(seq!==previewSeq)return;summary.textContent=e.message;box.innerHTML='<div class="rules-row"><span class="raw">'+esc(e.message)+'</span><span class="out"></span></div>'}}
@@ -1512,12 +1604,12 @@ function renderOutputsPage(outputs: Row[], statuses: Map<number, OutputDiagnosis
                 </div>
             </div>
             <p class="sub" style="margin-top:12px">订阅链接只在创建或重新生成时显示一次。丢失后请重新生成，旧链接会立即失效（7 天内访问旧链返回 410）。</p>
-            <div class="card" id="previewBox" style="display:none"><h3 style="margin-top:0">配置预览</h3><pre class="code" id="previewText"></pre></div>
+            <div class="card" id="previewBox" style="display:none"><h3 style="margin-top:0">配置预览</h3><div id="previewMeta" class="sub" style="margin-bottom:8px"></div><div id="previewHeaders" class="mono" style="font-size:13px;background:var(--head);border:1px solid var(--line);border-radius:6px;padding:8px 10px;margin-bottom:10px"></div><pre class="code" id="previewText"></pre></div>
             <script dangerouslySetInnerHTML={{ __html: CLIENT_SCRIPT + `
 document.querySelectorAll('.out-toggle').forEach(b=>b.onclick=()=>{const item=b.closest('.out-item');if(!item)return;const open=item.classList.toggle('open');b.setAttribute('aria-expanded',String(open));b.textContent=open?'收起':'展开更多'});
 document.querySelectorAll('.out-act').forEach(b=>b.onclick=async()=>{const id=b.dataset.id;const box=document.querySelector('.out-result[data-id="'+id+'"]');const show=html=>{box.innerHTML=html};
 try{
-if(b.dataset.act==='preview'){const j=await api('/admin/api/outputs/'+id+'/preview',{method:'POST',body:'{}'});document.getElementById('previewBox').style.display='block';document.getElementById('previewText').textContent=j.text;window.scrollTo(0,document.body.scrollHeight)}
+if(b.dataset.act==='preview'){const j=await api('/admin/api/outputs/'+id+'/preview',{method:'POST',body:'{}'});document.getElementById('previewBox').style.display='block';const d=j.diagnosis||{};document.getElementById('previewMeta').innerHTML='格式 '+esc(j.format)+' · '+Number(j.bytes||0)+' 字节 · '+Number(j.nodeCount||0)+' 节点 · '+Number(j.sourceCount||0)+' 个来源 · <span class="'+(Number(d.httpStatus)===200?'ok':'warn')+'">HTTP '+esc(String(d.httpStatus??''))+' '+esc(d.reason||'')+'</span> · 预计缓存路径 '+esc(j.cachePath||'none')+(d.detail?' · '+esc(d.detail):'')+(d.alerts&&d.alerts.length?'<br><span class="warn">'+esc(d.alerts.join('；'))+'</span>':'');document.getElementById('previewHeaders').innerHTML=Object.entries(j.headers||{}).map(([k,v])=>esc(k+': '+v)).join('<br>');document.getElementById('previewText').textContent=j.text;window.scrollTo(0,document.body.scrollHeight)}
 else if(b.dataset.act==='test-pull'){const j=await api('/admin/api/outputs/'+id+'/test-pull',{method:'POST',body:'{}'});show('<p>诊断：HTTP '+j.status+' · '+(j.reason||'')+' · '+esc(j.publicMsg||'')+' <span class=sub>'+esc(j.internalReason||'')+'</span>'+(j.alerts?.length?'<br><span class=warn>'+esc(j.alerts.join('；'))+'</span>':'')+'</p>')}
 else if(b.dataset.act==='regenerate-token'){if(!confirm('重新生成后旧链接立即失效（7 天内返回 410），继续？'))return;const j=await api('/admin/api/outputs/'+id+'/regenerate-token',{method:'POST',body:JSON.stringify({version:Number(b.dataset.version)})});b.dataset.version=String(j.version||Number(b.dataset.version)+1);const abs=new URL(j.url,location.origin).href;show('<p class=warn>新链接只显示一次，请立即复制保存，关闭后将无法再次查看：</p><p class=mono><a href="'+esc(abs)+'">'+esc(abs)+'</a></p><button class="btn small regen-copy" type="button" data-url="'+esc(abs)+'">复制链接</button>');box.querySelector('.regen-copy')?.addEventListener('click',async ev=>{try{await navigator.clipboard.writeText(abs);ev.currentTarget.textContent='已复制'}catch{}})}
 else if(b.dataset.act==='toggle'){const cur=await api('/admin/api/outputs/'+id);await api('/admin/api/outputs/'+id,{method:'PUT',body:JSON.stringify({version:Number(cur.output.version),enabled:b.dataset.enabled!=='1'})});location.reload()}
@@ -1610,14 +1702,12 @@ document.getElementById('copyUrlBtn').onclick=async()=>{try{await navigator.clip
     );
 }
 
-function renderOutputEditPage(output: Row, sources: Row[], templates: Row[], allNodes: Array<{ sourceId: number; sourceName: string; name: string; country: string; nodeKey: string; proto: string }>) {
-    let selection: { sources?: number[]; mode?: string; pins?: string[]; keyword?: string; excludeKeyword?: string } = {};
-    try { selection = JSON.parse(String(output.selection_json ?? '{}')); } catch { selection = {}; }
+function renderOutputEditPage(output: Row, sources: Row[], templates: Row[], allNodes: Array<{ sourceId: number; sourceName: string; name: string; country: string; nodeKey: string; proto: string }>, rebindNodes: NormalizedNode[] = []) {
+    const selection = parseOutputSelection(output.selection_json);
     const selectedSources = new Set((selection.sources ?? []).map(Number));
     const pins = new Set(selection.pins ?? []);
     const mode = selection.mode ?? 'all';
-    const currentKeys = new Set(allNodes.map(node => node.nodeKey));
-    const stalePins = [...pins].filter(pin => !currentKeys.has(pin));
+    const stalePinList = stalePinDetails(selection, rebindNodes);
     const initialGiB = output.quota_limit_bytes ? String(Number(output.quota_limit_bytes) / 1073741824) : '';
     const gib = output.quota_limit_bytes ? initialGiB : '50';
     return (
@@ -1660,15 +1750,24 @@ function renderOutputEditPage(output: Row, sources: Row[], templates: Row[], all
                         ))}
                         {allNodes.length === 0 && <p class="sub">暂无可选节点。</p>}
                     </div>
-                    {stalePins.length > 0 && (
+                    {stalePinList.length > 0 && (
                         <div>
-                            <h3>已失效的手选节点（{stalePins.length}）</h3>
+                            <h3>已失效的手选节点（{stalePinList.length}）</h3>
                             <p class="sub">这些节点当前不在任何启用源中。默认保留选择，节点恢复后会自动重新命中；取消勾选才会移除。</p>
-                            {stalePins.map(pin => (
-                                <label style="color:var(--ink);display:block">
-                                    <input type="checkbox" class="pin-check-stale" value={pin} checked style="width:auto" />{' '}
-                                    <span class="warn">已失效</span> <span class="mono">{pin.slice(0, 12)}…</span>
-                                </label>
+                            {stalePinList.map(detail => (
+                                <div style="margin:8px 0">
+                                    <label style="color:var(--ink);display:block">
+                                        <input type="checkbox" class="pin-check-stale" value={detail.pin} checked style="width:auto" />{' '}
+                                        <span class="warn">已失效</span>{' '}
+                                        {detail.meta ? <span>{detail.meta.name} <span class="sub">· {detail.meta.proto} · {detail.meta.country}</span></span> : <span class="mono">{detail.pin.slice(0, 12)}…</span>}
+                                    </label>
+                                    {detail.suggestions.length > 0 && (
+                                        <div class="sub" style="margin:2px 0 0 24px">建议重绑（人工确认，保存后生效）：
+                                            {detail.suggestions.map(s => <button type="button" class="btn small ghost pin-rebind" data-stale={detail.pin} data-target={s.nodeKey} style="margin:4px 6px 0 0">改用 {s.name} · {s.proto}{s.reason === 'match_index' ? '（同协议/服务器/端口）' : '（同名同协议）'}</button>)}
+                                        </div>
+                                    )}
+                                    {detail.meta && detail.suggestions.length === 0 && <p class="sub" style="margin:2px 0 0 24px">未找到匹配的现有节点，可手动勾选上方节点。</p>}
+                                </div>
                             ))}
                         </div>
                     )}
@@ -1733,6 +1832,7 @@ location.href='/admin/outputs';
 const diagOutputId=Number(document.getElementById('outId').value);
 async function runDiagnosis(){const box=document.getElementById('diagBox');if(!box)return;try{const j=await api('/admin/api/outputs/'+diagOutputId+'/test-pull',{method:'POST',body:'{}'});const cls=j.status===200?'ok':j.status===403?'err':'warn';box.innerHTML='<p style="margin:10px 0 4px"><span class="'+cls+'">HTTP '+j.status+'</span> · <strong>'+esc(j.reason||'ok')+'</strong></p><p class="sub" style="margin:2px 0">'+esc(j.detail||j.publicMsg||'')+'</p>'+(j.internalReason?'<p class="sub" style="margin:2px 0">内部原因：'+esc(j.internalReason)+'</p>':'')+((j.alerts&&j.alerts.length)?'<p class="warn" style="margin:4px 0">'+esc(j.alerts.join('；'))+'</p>':'')}catch(e){box.innerHTML='<p class=err>'+esc(e.message)+'</p>'}}
 document.getElementById('diagBtn').onclick=runDiagnosis;runDiagnosis();
+document.querySelectorAll('.pin-rebind').forEach(b=>b.onclick=()=>{const stale=[...document.querySelectorAll('.pin-check-stale')].find(x=>x.value===b.dataset.stale);const target=[...document.querySelectorAll('.pin-check')].find(x=>x.value===b.dataset.target);if(!target){alert('目标节点当前不可选，请刷新页面');return}if(stale)stale.checked=false;target.checked=true;dirty=true;b.textContent='已勾选，记得保存'});
 `}} />
         </Shell>
     );

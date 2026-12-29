@@ -21,6 +21,8 @@ CREATE TABLE IF NOT EXISTS sources (
   last_fetch_at INTEGER,
   claim_id TEXT,
   claim_until INTEGER,
+  version INTEGER NOT NULL DEFAULT 1,
+  mutation_token TEXT,
   next_due_at INTEGER,
   next_retry_at INTEGER,
   retry_count INTEGER NOT NULL DEFAULT 0,
