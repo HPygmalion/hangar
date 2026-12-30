@@ -3,9 +3,9 @@
 import { Hono } from 'hono';
 import type { Context } from 'hono';
 import { CryptoBox, hmacHex, randomToken, sha256Hex, timingSafeEqual } from './crypto.js';
-import { handleSubPull, userinfoHeader } from './gateway.js';
+import { buildSubscriptionNameHeaders, handleSubPull, userinfoHeader } from './gateway.js';
 import { refreshSource, acceptPendingSource, discardPendingSource, rebuildSnapshotFieldsFromRaw, rebuildSnapshotFromCurrentContent, runScheduledRefresh, ConflictError, RefreshError } from './refresh.js';
-import { renderFromNodesAndTemplate, renderWithStats, parseClashGroups, parseSingboxGroups, parseSurgeGroups } from './render.js';
+import { classifyPreviewGroups, renderFromNodesAndTemplate, renderWithStats, parseClashGroups, parseSingboxGroups, parseSurgeGroups } from './render.js';
 import {
     assessOutputCache, buildPinMeta, deriveSourceState, diagnoseOutput, filterNodesForSelection, isSourceContentCurrent, loadNodesForSelection, parseOutputSelection,
     positiveSafeInteger, preflightOutput, selectionSourceIds, stalePinDetails,
@@ -924,7 +924,8 @@ export function createHangarApp(deps: { fetchText?: typeof safeFetchText } = {})
         const nodes = await loadNodesForSelection(db, { sources: sourceIds, mode: 'all' });
         try {
             const stats = await renderWithStats(nodes, template, format);
-            const groups = format === 'v2ray' ? [] : format === 'singbox' ? parseSingboxGroups(stats.text) : format === 'surge' ? parseSurgeGroups(stats.text) : parseClashGroups(stats.text);
+            const rawGroups = format === 'v2ray' ? [] : format === 'singbox' ? parseSingboxGroups(stats.text) : format === 'surge' ? parseSurgeGroups(stats.text) : parseClashGroups(stats.text);
+            const groups = format === 'v2ray' ? [] : classifyPreviewGroups(rawGroups, template);
             return c.json({ groups, nodeCount: nodes.length, exported: stats.exported, dropped: stats.dropped, format });
         } catch (error) {
             return jsonError(c, 400, error instanceof Error ? error.message : 'Invalid template preview');
@@ -1279,11 +1280,13 @@ export function createHangarApp(deps: { fetchText?: typeof safeFetchText } = {})
             'Content-Type': contentType,
             'Cache-Control': 'no-store',
             'X-Hangar-Cache': cachePath,
+            ...buildSubscriptionNameHeaders(String(output.name ?? ''), format),
         };
         if (userinfo) headers['subscription-userinfo'] = userinfo;
+        const rawGroups = format === 'v2ray' ? [] : format === 'clash' ? parseClashGroups(text) : format === 'singbox' ? parseSingboxGroups(text) : parseSurgeGroups(text);
         return c.json({
             format, bytes, nodeCount: nodes.length, sourceCount: selectionSourceIds(selection).length,
-            text, groups: format === 'v2ray' ? [] : format === 'clash' ? parseClashGroups(text) : format === 'singbox' ? parseSingboxGroups(text) : parseSurgeGroups(text),
+            text, groups: format === 'v2ray' ? [] : classifyPreviewGroups(rawGroups, template),
             exportedNodeCount: stats ? stats.exported : null, dropped: stats ? stats.dropped : [],
             headers, cachePath, diagnosis, textOrigin: deliveredText !== null ? 'cache' : 'rendered',
         });
@@ -1448,6 +1451,11 @@ export function createHangarApp(deps: { fetchText?: typeof safeFetchText } = {})
         c.header('Cache-Control', 'no-store');
         c.header('X-Hangar-Cache', result.cachePath);
         if (result.subscriptionUserinfo) c.header('subscription-userinfo', result.subscriptionUserinfo);
+        if (result.status === 200 && result.subscriptionName) {
+            for (const [k, v] of Object.entries(buildSubscriptionNameHeaders(result.subscriptionName, result.format ?? 'v2ray'))) {
+                c.header(k, v);
+            }
+        }
         return c.text(result.body, result.status as never);
     });
 

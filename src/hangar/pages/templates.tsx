@@ -105,10 +105,15 @@ export function renderTemplatesPage(data: TemplatesData) {
                     <section class="card dark">
                         <div class="dark-head"><h2>分组结构预览</h2></div>
                         <div class="dark-body">
-                            <div class="seg" id="previewFormatSeg" style="margin-bottom:10px">
-                                <button type="button" data-fmt="clash" class="on">Clash</button>
-                                <button type="button" data-fmt="singbox">Sing-box</button>
-                                <button type="button" data-fmt="surge">Surge</button>
+                            <div class="seg" id="previewFormatSeg" style="margin-bottom:8px;display:flex">
+                                <button type="button" data-fmt="clash" class="on" style="flex:1">Clash</button>
+                                <button type="button" data-fmt="singbox" style="flex:1">Sing-box</button>
+                                <button type="button" data-fmt="surge" style="flex:1">Surge</button>
+                            </div>
+                            <div class="seg preview-kind-seg" id="previewKindSeg" style="margin-bottom:10px;display:flex">
+                                <button type="button" data-kind="all" class="on">全部<span class="seg-cnt" id="cntAll">0</span></button>
+                                <button type="button" data-kind="policy">策略组<span class="seg-cnt" id="cntPolicy">0</span></button>
+                                <button type="button" data-kind="node">节点组<span class="seg-cnt" id="cntNode">0</span></button>
                             </div>
                             <p class="muted small-text" id="tplPreviewMeta" style="margin:0 0 6px">加载预览中…</p>
                             <div id="tplPreview"></div>
@@ -130,7 +135,7 @@ export function renderTemplatesPage(data: TemplatesData) {
 const TEMPLATE_PAGE_SCRIPT = `
 const pageData=JSON.parse(document.getElementById('tplData').textContent||'{}');
 const templates=pageData.templates||[];const allOutputs=pageData.outputs||[];const catalog=pageData.catalog||{rules:[],presets:[]};
-let tplCustomRules=[];let currentPreset='balanced';let lastPreset='balanced';let previewFormat='clash';let tplDirty=false;
+let tplCustomRules=[];let currentPreset='balanced';let lastPreset='balanced';let previewFormat='clash';let previewKind='all';let lastPreviewGroups=[];let tplDirty=false;
 const $=id=>document.getElementById(id);
 function setTplDirty(v){tplDirty=v;setDirty(v);updateVersionLabel()}
 function updateVersionLabel(){const id=$('tplId').value;const el=$('tplVersionLabel');if(el)el.textContent=id?('版本 v'+($('tplVersion').value||1)):'未保存的新模板'}
@@ -138,7 +143,7 @@ function splitRuleList(v){return String(v||'').split(/[，,]/).map(x=>x.trim()).
 function joinRuleList(v){return Array.isArray(v)?v.map(String).join(', '):''}
 function parseRulesText(text){try{const p=JSON.parse(text||'[]');return Array.isArray(p)?p:null}catch{return null}}
 function refsOf(tplId){return allOutputs.filter(o=>o.policy_template_id===Number(tplId)&&o.format!=='v2ray')}
-function selectedRuleIds(){return [...document.querySelectorAll('.rule-card input:checked')].map(x=>x.value)}
+function selectedRuleIds(){return [...document.querySelectorAll('.rule-card[data-rule-id] input:checked')].map(x=>x.value)}
 function matchedPreset(ids){
   const key=l=>[...l].sort().join('\\n');
   for(const p of catalog.presets){if(key(p.rules)===key(ids))return p.id}
@@ -155,21 +160,23 @@ function syncPresetSeg(){
 function applyPreset(id){
   const p=catalog.presets.find(x=>x.id===id);if(!p)return;
   lastPreset=id;
-  document.querySelectorAll('.rule-card').forEach(card=>{const on=p.rules.includes(card.dataset.ruleId);const cb=card.querySelector('input');if(cb)cb.checked=on;card.classList.toggle('on',on)});
+  document.querySelectorAll('.rule-card[data-rule-id]').forEach(card=>{const on=p.rules.includes(card.dataset.ruleId);const cb=card.querySelector('input');if(cb)cb.checked=on;card.classList.toggle('on',on)});
   syncPresetSeg();setTplDirty(true);schedulePreview();
 }
 function setCheckedRules(ids){
   const set=new Set(ids);
-  document.querySelectorAll('.rule-card').forEach(card=>{const on=set.has(card.dataset.ruleId);const cb=card.querySelector('input');if(cb)cb.checked=on;card.classList.toggle('on',on)});
+  document.querySelectorAll('.rule-card[data-rule-id]').forEach(card=>{const on=set.has(card.dataset.ruleId);const cb=card.querySelector('input');if(cb)cb.checked=on;card.classList.toggle('on',on)});
   syncPresetSeg();
 }
 function buildRuleGrid(){
   const grid=$('ruleGrid');if(!grid)return;
-  grid.innerHTML=catalog.rules.map(r=>{
+  const cards=catalog.rules.map(r=>{
     const d=r.default==='DIRECT'?'直连':r.default==='REJECT'?'拒绝':'节点选择';
     return '<label class="rule-card" data-rule-id="'+esc(r.id)+'"><input type="checkbox" value="'+esc(r.id)+'" /><span><span class="nm">'+esc(r.label)+'</span><span class="df">'+esc(d)+'</span></span></label>';
-  }).join('');
-  grid.querySelectorAll('.rule-card').forEach(card=>{
+  });
+  cards.push('<div class="rule-card locked" title="始终生成作为兜底规则，无法取消"><input type="checkbox" checked disabled /><span><span class="nm">漏网之鱼</span><span class="df">节点选择 · 固定兜底</span></span></div>');
+  grid.innerHTML=cards.join('');
+  grid.querySelectorAll('.rule-card[data-rule-id]').forEach(card=>{
     const cb=card.querySelector('input');
     cb.addEventListener('change',()=>{card.classList.toggle('on',cb.checked);syncPresetSeg();setTplDirty(true);schedulePreview()});
   });
@@ -238,16 +245,65 @@ function tplBody(){
   };
 }
 let previewTimer=null;
+function formatDefaultLabel(v){
+  if(!v)return '';
+  if(v==='DIRECT')return '直连';
+  if(v==='REJECT')return '拒绝';
+  return String(v).replace(/^[^\\u4e00-\\u9fffA-Za-z]+/,'').trim()||String(v);
+}
+function previewRowHtml(g){
+  const isNode=g.kind==='node';
+  const typeText=g.isFallback?'兜底':String(g.type||(isNode?'url-test':'select'));
+  const typeCls=g.isFallback?'grp-badge fb':(typeText.indexOf('url')>=0||typeText==='load-balance'?'grp-badge node':'grp-badge');
+  if(isNode){
+    return '<div class="grp-prev-row"><span class="grp-prev-left"><span class="grp-prev-nm">'+esc(g.name)+'</span></span><span class="'+typeCls+'">'+esc(typeText)+'</span></div>';
+  }
+  const def=g.showDefault===false?'':formatDefaultLabel(g.defaultMember);
+  const defCls=g.defaultMember==='DIRECT'?'grp-prev-def direct':(g.defaultMember==='REJECT'?'grp-prev-def reject':'grp-prev-def');
+  return '<div class="grp-prev-row"><span class="grp-prev-left"><span class="grp-prev-nm">'+esc(g.name)+'</span><span class="'+typeCls+'">'+esc(typeText)+'</span></span>'+(def?'<span class="grp-prev-right"><span class="'+defCls+'">→ '+esc(def)+'</span></span>':'')+'</div>';
+}
+function templateNodeGroups(){
+  const urlType=previewFormat==='singbox'?'urltest':'url-test';
+  const selType=previewFormat==='singbox'?'selector':'select';
+  const out=[];
+  if($('tplAuto').checked)out.push({name:'⚡ 自动选择',kind:'node',type:urlType});
+  if($('tplCountry').checked){
+    out.push({name:'🖐️ 手动切换',kind:'node',type:selType});
+    out.push({name:'按地区分组',kind:'node',type:urlType});
+  }
+  return out;
+}
+function renderPreviewGroups(){
+  const box=$('tplPreview');if(!box)return;
+  const groups=Array.isArray(lastPreviewGroups)?lastPreviewGroups:[];
+  const policy=groups.filter(g=>g.kind!=='node');
+  const node=templateNodeGroups();
+  const ca=$('cntAll');if(ca)ca.textContent=String(policy.length+node.length);
+  const cp=$('cntPolicy');if(cp)cp.textContent=String(policy.length);
+  const cn=$('cntNode');if(cn)cn.textContent=String(node.length);
+  if(!policy.length&&!node.length){box.innerHTML='<p class="muted">暂无分组。</p>';return}
+  if(previewKind==='policy'){
+    box.innerHTML=policy.length?policy.map(previewRowHtml).join(''):'<p class="muted small-text">暂无策略组。</p>';
+  }else if(previewKind==='node'){
+    box.innerHTML=node.length?node.map(previewRowHtml).join(''):'<p class="muted small-text">暂无节点组。</p>';
+  }else{
+    let html='';
+    if(policy.length)html+='<div class="grp-prev-head"><span>策略组</span><span>'+policy.length+'</span></div>'+policy.map(previewRowHtml).join('');
+    if(node.length)html+='<div class="grp-prev-head" style="margin-top:8px"><span>节点组</span><span>'+node.length+'</span></div>'+node.map(previewRowHtml).join('');
+    box.innerHTML=html;
+  }
+}
 async function renderTemplatePreview(){
   const box=$('tplPreview');const meta=$('tplPreviewMeta');if(!box||!meta)return;
-  const body={...tplBody(),format:previewFormat};
+  const body={...tplBody(),format:previewFormat,sourceIds:[]};
   const id=$('tplId').value;if(id)body.templateId=Number(id);
   try{
     const j=await api('/admin/api/templates/preview',{method:'POST',body:JSON.stringify(body)});
     const fmtName=previewFormat==='singbox'?'Sing-box':previewFormat==='surge'?'Surge':'Clash';
-    meta.textContent='以 '+fmtName+' 格式预览 · 导出 '+j.exported+' / '+j.nodeCount+' 个节点'+((j.dropped||[]).length?'（跳过 '+(j.dropped||[]).length+' 个不兼容节点）':'');
-    box.innerHTML=j.groups&&j.groups.length?j.groups.map(g=>'<div class="diag-row" style="border-color:var(--dark-line)"><span>'+esc(g.name)+'</span><span class="v">'+g.members.length+' 个</span></div>').join(''):'<p class="muted">暂无分组（调整规则或换格式试试）。</p>';
-  }catch(e){meta.textContent='预览失败';box.innerHTML='<p class="err-text">'+esc(e.message)+'</p>'}
+    meta.textContent=fmtName+' 格式';
+    lastPreviewGroups=(Array.isArray(j.groups)?j.groups:[]).map(g=>g.name.indexOf('节点选择')>=0?{...g,showDefault:false}:g);
+    renderPreviewGroups();
+  }catch(e){meta.textContent='预览失败';lastPreviewGroups=[];box.innerHTML='<p class="err-text">'+esc(e.message)+'</p>'}
 }
 function schedulePreview(){if(previewTimer)clearTimeout(previewTimer);previewTimer=setTimeout(renderTemplatePreview,250)}
 function renderRefs(){
@@ -324,6 +380,7 @@ $('ruleSelectAll').onclick=()=>{setCheckedRules(catalog.rules.map(r=>r.id));setT
 $('ruleClearAll').onclick=()=>{setCheckedRules([]);setTplDirty(true);schedulePreview()};
 $('ruleRestore').onclick=()=>applyPreset(lastPreset);
 document.querySelectorAll('#previewFormatSeg button').forEach(b=>b.onclick=()=>{document.querySelectorAll('#previewFormatSeg button').forEach(x=>x.classList.toggle('on',x===b));previewFormat=b.dataset.fmt;renderTemplatePreview()});
+document.querySelectorAll('#previewKindSeg button').forEach(b=>b.onclick=()=>{document.querySelectorAll('#previewKindSeg button').forEach(x=>x.classList.toggle('on',x===b));previewKind=b.dataset.kind;renderPreviewGroups()});
 ['tplName','tplAuto','tplCountry','tplDefault'].forEach(id=>{const el=$(id);if(el){el.addEventListener('input',()=>{setTplDirty(true);schedulePreview()});el.addEventListener('change',()=>{setTplDirty(true);schedulePreview()})}});
 const initial=templates.find(x=>Number(x.is_default)===1)||templates[0];
 if(initial)fillTemplate(initial,false);else newTemplate();

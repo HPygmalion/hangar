@@ -1,0 +1,146 @@
+name: Release & Production Deploy
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to build/deploy (e.g. v1.0.0)'
+        required: true
+        type: string
+      deploy:
+        description: 'Deploy to author production Worker (requires CF secrets)'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: hangar-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-release-assets:
+    name: Build single-file Worker & SQL artifacts
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      RELEASE_TAG: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.tag }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck & test
+        run: npm run typecheck && npm test
+
+      - name: Build single-file Worker, bootstrap.sql & SHA256SUMS
+        run: npm run build:release
+
+      - name: Pack incremental migrations archive
+        run: tar -czf dist/release/migrations.tar.gz -C dist/release migrations
+
+      - name: Upload assets to GitHub Release
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release upload "$RELEASE_TAG" \
+            dist/release/worker.js \
+            dist/release/bootstrap.sql \
+            dist/release/migrations.txt \
+            dist/release/migrations.tar.gz \
+            dist/release/SHA256SUMS \
+            --clobber
+
+      - name: Save artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: hangar-release-${{ env.RELEASE_TAG }}
+          path: dist/release/
+
+  deploy-production:
+    name: Deploy stable release to production Worker
+    needs: build-release-assets
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    if: >-
+      github.repository == 'HPygmalion/hangar' &&
+      (
+        (github.event_name == 'release' && !github.event.release.prerelease) ||
+        (github.event_name == 'workflow_dispatch' && inputs.deploy)
+      )
+    env:
+      RELEASE_TAG: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.tag }}
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      HANGAR_D1_DATABASE_ID: ${{ secrets.HANGAR_D1_DATABASE_ID }}
+      HANGAR_WORKER_URL: ${{ vars.HANGAR_WORKER_URL }}
+      WRANGLER_SEND_METRICS: 'false'
+    steps:
+      - name: Skip gracefully when Cloudflare secrets are not configured
+        id: check
+        run: |
+          if [ -z "$CLOUDFLARE_API_TOKEN" ] || [ -z "$CLOUDFLARE_ACCOUNT_ID" ] || [ -z "$HANGAR_D1_DATABASE_ID" ]; then
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "Cloudflare secrets not configured; skipping deploy."
+          else
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        if: steps.check.outputs.configured == 'true'
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        if: steps.check.outputs.configured == 'true'
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Install dependencies
+        if: steps.check.outputs.configured == 'true'
+        run: npm ci
+
+      - name: Inject D1 database_id into ephemeral wrangler.toml
+        if: steps.check.outputs.configured == 'true'
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const id = process.env.HANGAR_D1_DATABASE_ID;
+            const toml = fs.readFileSync("wrangler.toml", "utf8");
+            const next = toml.replace("00000000-0000-0000-0000-000000000000", id);
+            if (next === toml) throw new Error("Placeholder database_id not found in wrangler.toml");
+            fs.writeFileSync("wrangler.toml", next, "utf8");
+          '
+
+      - name: Apply D1 migrations and deploy Worker
+        if: steps.check.outputs.configured == 'true'
+        run: npm run deploy
+
+      - name: Smoke test deployed Worker
+        if: steps.check.outputs.configured == 'true' && env.HANGAR_WORKER_URL != ''
+        run: |
+          set -euo pipefail
+          for p in "/" "/login" "/favicon.svg" "/hangar-icon.svg" "/hangar-qrcode.js"; do
+            code="$(curl -sS -o /dev/null -w '%{http_code}' "${HANGAR_WORKER_URL}${p}")"
+            echo "$p -> $code"
+            test "$code" -eq 200
+          done
+          sub_code="$(curl -sS -o /dev/null -w '%{http_code}' "${HANGAR_WORKER_URL}/sub/nonexistent-smoke-check")"
+          echo "/sub/nonexistent-smoke-check -> $sub_code"
+          test "$sub_code" -eq 404

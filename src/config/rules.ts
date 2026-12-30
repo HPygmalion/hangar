@@ -102,7 +102,7 @@ export const UNIFIED_RULES: UnifiedRule[] = [
 ];
 
 // Rule names that should default to DIRECT instead of Node Select
-export const DIRECT_DEFAULT_RULES = new Set<string>(['Private', 'Location:CN', 'Microsoft', 'Apple']);
+export const DIRECT_DEFAULT_RULES = new Set<string>(['Bilibili', 'Private', 'Location:CN', 'Microsoft', 'Apple']);
 export const REJECT_ACTION_RULES = new Set<string>(['Ad Block']);
 
 export const PREDEFINED_RULE_SETS: Record<string, string[]> = {

@@ -19,8 +19,8 @@
 - **订阅源**：支持机场订阅 URL 与自建节点文本；机场默认每 6 小时刷新，自建源默认仅手动刷新。
 - **源级算子链**：排除 / 保留匹配、正则替换、地区标识、模板重命名、排序、去重、移除标识；仅用声明式算子，不执行 `eval`。
 - **快照门禁**：节点数骤降或 `node_key` 大幅变化时进入 `pending_review`，冻结旧快照并等待管理员确认。
-- **策略模板**：`minimal` / `balanced` / `comprehensive` 规则集 + 按模板勾选任意内置规则（识别为预设或自定义），支持国家分组、自动选择、自定义分组（表单/JSON 双编辑）与按目标格式的分组预览。
-- **订阅出口**：Clash（Mihomo）、Sing-box 1.14+、Surge、V2Ray 节点链接四种格式；可按全部、关键词或手动选择节点。
+- **策略模板**：`minimal` / `balanced` / `comprehensive` 规则集 + 自由勾选内置规则（`Bilibili` 默认直连，固定附带不可关闭的「漏网之鱼」兜底组）；支持国家分组、自动选择、自定义分组（表单/JSON 双编辑），预览区分 **策略组 / 节点组** 并标出组类型与默认出口。
+- **订阅出口**：Clash（Mihomo）、Sing-box 1.14+、Surge、V2Ray 节点链接四种格式；支持自动下发出口名作为客户端订阅标题（`Content-Disposition` + `profile-title`）；可按全部、关键词或手动选择节点。
 - **配额与缓存**：月度 / 总量拉取次数配额或跟随上游流量软限；原子计数、渲染前状态落盘、上一版缓存兜底。链接轮换保留最近多代旧链接的 7 天「已轮换」(410) 提示期。
 - **诊断与记录**：出口详情区分下发预检、干跑渲染、格式兼容与最近真实拉取；拉取记录支持状态/出口/时间筛选与详情抽屉。
 - **设置**：新建源与出口的默认值（格式、刷新间隔、默认模板）持久化保存。
@@ -36,71 +36,73 @@
 - D1 访问与状态迁移：`src/hangar/store.ts`
 - 抓取、算子、快照门禁：`src/hangar/refresh.ts`
 
-Hangar 只面向 Cloudflare Workers。静态资源位于 `public/`，通过 Static Assets 提供；`wrangler.toml.example` 给出完整的 D1、Cron 与资源绑定示例。
+Hangar 只面向 Cloudflare Workers。仓库根目录保持自包含，可直接用于一键部署和 CI 部署；Release 同时提供内嵌静态资源的零 `ASSETS` 单文件 `worker.js` 发行包。
 
 ## 部署
 
+> 所有命令行（`wrangler` / `cf`）部署、升级、迁移与排障步骤均已收口到仓库内置的 [`skills/hangar-deploy/SKILL.md`](skills/hangar-deploy/SKILL.md)。
+
 ### 方式 A：一键部署（推荐）
 
-点击上方的 **Deploy to Cloudflare** 按钮，登录 Cloudflare 和 GitHub 后：
+点击上方 **Deploy to Cloudflare** 按钮，登录 Cloudflare 和 GitHub 后：
 
-1. 确认 Cloudflare 为你复制出的新仓库名称和 Worker 名称。
+1. 确认 Cloudflare 为你复制出的新仓库名称和 Worker 名称（默认 `hanger`）。
 2. 在 **Select D1 数据库** 中选择已有数据库，或选择 **+ 新建** 创建（建议命名 `hangar`）。
 3. 按页面提示填写 `ADMIN_PASSWORD`、`SESSION_SECRET` 和 `ENCRYPTION_KEY`。
-4. 点击部署。Cloudflare 会把选中的 D1 写入新仓库的 `wrangler.toml`，执行 `migrations/` 中的迁移并部署 Worker。
-5. 部署后如需自定义域名，打开 Worker → **Settings → Domains & Routes → Add → Custom Domain** 添加即可。
+4. 点击部署。Cloudflare 会把选中的 D1 写入新仓库的 `wrangler.toml`，执行 `migrations/` 迁移并部署 Worker。
+5. （可选）绑定自定义域名：Worker → **Settings → Domains & Routes → Add → Custom Domain**。
 
-该方式不需要在本机安装 Node.js 或 Wrangler。
+#### 一键部署后的升级（免 Cloudflare API Token）
 
-### 方式 B：手动在 Cloudflare Dashboard 以 Fork 部署
+仓库内置可选工作流 `.github/workflows/sync-upstream.yml`：
 
-如果希望使用自己的 Fork，或想自己检查每一步配置，可以按以下步骤操作：
+- 在你复制出的部署仓 **Actions** 页启用 workflows 后，会定期（或手动点击 Run workflow）检查 `HPygmalion/hangar` 最新 **正式版 Release**（跳过 Beta 预发布）。
+- 默认行为：**自动提 PR**（保留你的 `wrangler.toml`，不覆盖 D1 ID），你在 GitHub 点 **Merge** 后 Cloudflare Workers Builds 自动迁移并部署新版。
+- 可选全自动：在部署仓 **Settings → Secrets and variables → Actions → Variables** 新增 `HANGAR_AUTO_MERGE=true`，即可自动推送到 `main`。
+- 限制说明：GitHub 默认 `GITHUB_TOKEN` 不能修改 `.github/workflows/*`；若需同步 workflow 文件变更，需自行添加含 `repo` + `workflow` 权限的 PAT Secret `UPSTREAM_SYNC_TOKEN`。
 
-1. **Fork 本项目**：在 GitHub Fork 本仓库。
-2. **创建 D1 并填写 `database_id`**：在 Cloudflare Dashboard 打开 **Workers & Pages → 存储和数据库（Storage & databases）→ D1 SQL database**，新建数据库 `hangar`（也可以使用其他名称）。复制该数据库的 Database ID，在你 Fork 的 `wrangler.toml` 中把 `[[d1_databases]]` 下的 `database_id` 改为这个 ID；如果数据库名称不是 `hangar`，同时修改 `database_name`。然后提交并推送。
-   - 如需修改 Worker 名称，同时修改 `wrangler.toml` 的 `name = "hanger"`。Cloudflare 创建的 Worker 名称必须与它完全一致。
-3. **创建 Worker 并连接 Fork**：打开 **Workers & Pages → 创建应用程序（Create application）→ Continue with GitHub**，授权后选择你的 Fork。生产分支选 `main`，根目录保持 `/`，**Build command 留空**，**Deploy command 填 `npm run deploy`**，然后确认部署。`npm run deploy` 会先执行 `migrations/` 中的数据库迁移，再部署 Worker；之后每次向 `main` 推送都会自动构建并部署。
-   - `wrangler.toml` 会带上 `DB` 绑定、Static Assets 和每小时 Cron，不需要在控制台重复添加。
-   - 如果部署命令保留默认的 `npx wrangler deploy`，首次部署前需要在 D1 的 **Console** 中按文件名顺序执行 `migrations/` 中的 SQL 文件，或在本机运行 `npx wrangler d1 migrations apply DB --remote`。
-4. **填写密钥**：部署完成后，打开这个 Worker → **Settings → Variables and Secrets → Add → Secret**，添加以下三项并保存部署：
-   - `ADMIN_PASSWORD`：管理员登录密码。
-   - `SESSION_SECRET`：会话签名密钥，可用 `openssl rand -hex 32` 或密码管理器生成 32 字节随机值。
-   - `ENCRYPTION_KEY`：订阅源加密密钥，用同样的方式生成 32 字节随机值。
-   - 这些是 **Worker 运行时密钥**，请填写在 **Variables and Secrets**，不要填到 Build variables and secrets。轮换所需的可选 `ENCRYPTION_KEY_PREV` 也在同一位置添加。
-5. **配置自定义域名（可选）**：打开 Worker → **Settings → Domains & Routes → Add → Custom Domain**，输入已托管在同一个 Cloudflare 账号下的域名（例如 `hangar.example.com`），确认添加。Cloudflare 会自动创建 DNS 记录并签发证书。暂时不绑定域名时可直接使用 `https://<Worker 名称>.<你的子域>.workers.dev`；若只想使用自定义域名，可在 `wrangler.toml` 中把 `workers_dev` 改为 `false` 后重新部署。
-6. **登录**：打开 `https://<你的域名或 workers.dev 地址>/login`，使用 `ADMIN_PASSWORD` 登录。
+### 方式 B：复制指令给 AI Agent 部署（推荐）
 
-> 仓库根目录的 `wrangler.toml` 默认使用全零占位 `database_id`，部署前必须替换为自己的 D1 ID。
->
-> Worker 名称注意：仓库名是 `hangar`，但配置中的 Worker 名是 `hanger`。在 Dashboard 创建 Worker 时请把名称设为 `hanger`；如果 Dashboard 已创建为 `hangar` 或其他名字，就把 `wrangler.toml` 的 `name` 改成相同值后再部署。
+把下面这段话直接复制给你的 AI Agent（Claude Code / Codex / Antigravity 等）：
 
-### 方式 C：Wrangler CLI（可选）
-
-前置条件：Node.js 20+、Cloudflare 账号。
-
-```bash
-npm ci
-
-# 如果尚未创建 D1，先运行下面的命令并把返回的 database_id 填入 wrangler.toml
-# npx wrangler d1 create hangar
-
-# 生成并设置三项必需密钥（不要把真实值写入仓库）
-openssl rand -base64 24 | npx wrangler secret put ADMIN_PASSWORD
-openssl rand -hex 32 | npx wrangler secret put SESSION_SECRET
-openssl rand -hex 32 | npx wrangler secret put ENCRYPTION_KEY
-
-npm run deploy
+```text
+请帮我在 Cloudflare Workers 免费版部署/升级 Hangar（https://github.com/HPygmalion/hangar）。
+请先阅读仓库内的 skills/hangar-deploy/SKILL.md，严格按其中的安全规则、流程、D1 迁移、Secret 设置和冒烟验收步骤执行。
 ```
 
-`npm run deploy` 会先执行 `migrations/` 中的数据库迁移，再部署 Worker。部署后访问 `https://<你的 Worker 域名>/login`，使用 `ADMIN_PASSWORD` 登录。也可以在部署后通过控制台配置自定义域名，步骤同方式 A。
+### 方式 C：Cloudflare Dashboard 纯网页手动部署（无需 GitHub / CLI）
 
-### 本地开发
+适合没有 GitHub 账号或不想使用命令行的用户。先从 [Releases](https://github.com/HPygmalion/hangar/releases/latest) 下载：
 
-```bash
-cp .env.example .dev.vars        # 填入本地测试用的三项密钥
-npx wrangler d1 migrations apply DB --local
-npm run dev
-```
+- `worker.js`（已内嵌图标与二维码脚本的单文件发行版，无需 `ASSETS` 绑定）
+- `bootstrap.sql`（**仅限首次新装**，已包含 `d1_migrations` 记录，后续可无缝切回 Agent/Wrangler/Workers Builds）
+- `SHA256SUMS`（可选校验）
+
+#### 首次安装步骤
+1. **创建 D1 并初始化表结构**：打开 **Workers & Pages → Storage & databases → D1 SQL database**，新建数据库 `hangar` → 进入 **Console** → 粘贴并执行 `bootstrap.sql`。
+2. **创建 Worker 并上传 `worker.js`**：打开 **Workers & Pages → Create → Create Worker**，命名 `hanger` → 部署默认模板 → 进入 **Edit code**，清空后粘贴（或上传）`worker.js` → 点击 **Deploy**。
+3. **配置运行时环境**：进入 Worker → **Settings**：
+   - **Compatibility**：Compatibility date 设为 `2024-07-24`（或更新），Compatibility flags 添加 `nodejs_compat`。
+   - **Bindings → Add → D1 database**：Variable name 填 **`DB`**，选择刚才创建的 `hangar`。
+   - **Variables and Secrets → Add → Secret**（注意是运行时 Secret，不是 Build 变量）：
+     - `ADMIN_PASSWORD`：管理台登录密码
+     - `SESSION_SECRET`：32 字节随机值（例如 64 位十六进制字符串）
+     - `ENCRYPTION_KEY`：32 字节随机值（请妥善保存，丢失后历史加密订阅源无法解密）
+   - **Trigger Events → Cron Triggers → Add**：`0 * * * *`（每小时一次）。
+4. **验收**：打开 `https://<你的域名或 workers.dev>/login` 登录测试（若返回 404，请检查三个 Secret 是否齐全）。
+
+#### 手动升级步骤
+> ⚠️ 升级时**切勿重复执行 `bootstrap.sql`**，也**不要覆盖 `ENCRYPTION_KEY`**。
+
+1. 查看目标 Release 的 `migrations.txt` / 更新说明，仅在 D1 **Console** 中按顺序执行**新增**的增量 SQL（`migrations.tar.gz` 中提供）。
+2. 在 Worker → **Edit code** 中用新版 `worker.js` 覆盖并点击 **Deploy**。
+3. 验证 `/`、`/login`、已有订阅源和 `/sub/:token` 均正常。
+
+## 发布与维护说明（作者实例）
+
+- 日常开发与验收在私有开发仓进行；验收通过后同步到公开仓 `HPygmalion/hangar` 并发布正式 Release。
+- `.github/workflows/release.yml` 在发布 Release 时自动运行类型检查与测试、构建单文件 `worker.js`、`bootstrap.sql`、`migrations.tar.gz`、`SHA256SUMS` 并上传到 Release 附件。
+- 当 `HPygmalion/hangar` 配置了 `CLOUDFLARE_API_TOKEN`、`CLOUDFLARE_ACCOUNT_ID`、`HANGAR_D1_DATABASE_ID`（及可选 `HANGAR_WORKER_URL`）且发布的是**正式版**（非 prerelease）时，自动执行 D1 迁移、部署并冒烟检查；其他人 Fork 后未配置 Secret 会自动跳过。
 
 ## 路由
 
@@ -122,7 +124,7 @@ npm run dev
 | Cron | 每小时一次，每轮最多刷新 1 个源 |
 | 输出格式 | Clash（Mihomo）、Sing-box 1.14+、Surge、V2Ray 链接列表 |
 
-这些限制集中在 `src/config/hangarLimits.ts`。实际线上计费 CPU 与 D1 行开销仍应结合真实流量观察。
+这些限制集中在 `src/config/hangarLimits.ts`。
 
 ## 密钥与轮换
 
@@ -137,15 +139,17 @@ npm run dev
 ## 开发与验证
 
 ```bash
+cp .env.example .dev.vars        # 填入本地测试用的三项密钥
+npx wrangler d1 migrations apply DB --local
+npm run dev
+
 npm run typecheck    # src 严格检查 + tests/scripts 检查
 npm test             # Vitest + Cloudflare Workers/Miniflare 测试
 npm run build        # Wrangler dry-run 打包，不上传
+npm run build:release # 构建单文件 worker.js、bootstrap.sql 与 SHA256SUMS
 npm run check:clients -- sing-box /path/to/sing-box
 npm run check:clients -- mihomo /path/to/mihomo
-npm run bench:phase0 # 可选：生成 /tmp/hangar-phase0-bench.json
 ```
-
-CI 会运行类型检查、测试、Wrangler dry-run，以及真实 Sing-box / Mihomo 客户端兼容检查。
 
 ## 参与和反馈
 

@@ -22,6 +22,33 @@ export interface GatewayResult {
     contentType: string;
     cachePath: string;
     subscriptionUserinfo?: string;
+    subscriptionName?: string;
+    format?: OutputFormat;
+}
+
+function utf8ToBase64(text: string): string {
+    const bytes = new TextEncoder().encode(text);
+    let binary = '';
+    for (const byte of bytes) binary += String.fromCharCode(byte);
+    return btoa(binary);
+}
+
+function formatExtension(format: OutputFormat): string {
+    if (format === 'clash') return 'yaml';
+    if (format === 'singbox') return 'json';
+    if (format === 'surge') return 'conf';
+    return 'txt';
+}
+
+export function buildSubscriptionNameHeaders(name: string | undefined, format: OutputFormat): Record<string, string> {
+    const cleaned = String(name ?? '').replace(/[\x00-\x1F\x7F]+/g, ' ').trim();
+    if (!cleaned) return {};
+    const ext = formatExtension(format);
+    const ascii = cleaned.replace(/[^\x20-\x7E]/g, '').replace(/["\\;]/g, '').trim() || 'subscription';
+    return {
+        'Content-Disposition': `attachment; filename="${ascii}.${ext}"; filename*=UTF-8''${encodeURIComponent(cleaned)}.${ext}`,
+        'profile-title': `base64:${utf8ToBase64(cleaned)}`,
+    };
 }
 
 function byteLength(text: string): number {
@@ -238,5 +265,6 @@ async function handleSubPullAttempt(db: D1DatabaseLike, token: string, meta: Pul
     } catch { /* quota already consumed; delivery must not depend on logging */ }
     const contentType = format === 'clash' ? 'text/yaml; charset=utf-8'
         : format === 'singbox' ? 'application/json; charset=utf-8' : 'text/plain; charset=utf-8';
-    return { status: 200, body, contentType, cachePath, subscriptionUserinfo: userinfo };
+    const subscriptionName = String(output.name ?? '').trim() || undefined;
+    return { status: 200, body, contentType, cachePath, subscriptionUserinfo: userinfo, subscriptionName, format };
 }

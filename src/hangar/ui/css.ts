@@ -242,8 +242,27 @@ table.data tbody tr.clickable:hover{background:#f7fafc}
 .rule-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(170px,1fr));gap:10px}
 .rule-card{display:flex;gap:10px;align-items:flex-start;background:#fff;border:1px solid var(--line);border-radius:10px;padding:11px 13px;cursor:pointer}
 .rule-card.on{border-color:#e3b800;background:#fff9df}
+.rule-card.locked{background:#f3f5f7;border-style:dashed;border-color:#b7c2ca;cursor:not-allowed}
 .rule-card .nm{font-weight:650;font-size:13.5px;display:block}
 .rule-card .df{font-size:12px;color:var(--muted);display:block}
+.dark .seg{background:#161d24}
+.dark .seg button{color:#aebbc7;padding:5px 8px;font-size:12.5px}
+.dark .seg button.on{background:#34414e;color:#fff;box-shadow:none}
+.preview-kind-seg button{flex:1}
+.seg-cnt{display:inline-block;margin-left:4px;padding:0 5px;border-radius:99px;font-size:11px;background:rgba(255,255,255,.12);color:#d7e1ea;font-variant-numeric:tabular-nums}
+.dark .seg button.on .seg-cnt{background:rgba(255,206,25,.22);color:var(--yellow)}
+.grp-prev-head{display:flex;justify-content:space-between;align-items:center;font-size:11.5px;font-weight:700;color:#8fa0af;padding:6px 0 4px;border-bottom:1px solid #35404b}
+.grp-prev-row{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:8px 0;border-bottom:1px solid var(--dark-line);font-size:13px}
+.grp-prev-row:last-child{border-bottom:none}
+.grp-prev-left{display:flex;align-items:center;gap:6px;min-width:0}
+.grp-prev-nm{font-weight:600;color:#f1f5f9;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.grp-prev-right{display:flex;align-items:center;gap:6px;flex:0 0 auto}
+.grp-badge{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:10.5px;padding:1px 6px;border-radius:5px;background:#313f4b;color:#cbd5e1;font-weight:600;flex:0 0 auto}
+.grp-badge.node{background:#2d4a44;color:#6ee7b7}
+.grp-badge.fb{background:#473d28;color:#fcd34d}
+.grp-prev-def{font-size:11.5px;color:#aebbc7;white-space:nowrap}
+.grp-prev-def.direct{color:#6ee7b7;font-weight:600}
+.grp-prev-def.reject{color:#fda4af;font-weight:600}
 .switch-row{display:grid;grid-template-columns:1fr 1fr;gap:12px}
 .switch-card{display:flex;gap:10px;align-items:center;background:#fff9df;border:1px solid #ecd24f;border-radius:10px;padding:12px 14px;font-weight:600;cursor:pointer}
 .group-row{display:flex;align-items:center;gap:12px;background:#fff;border:1px solid var(--line);border-radius:10px;padding:11px 14px}

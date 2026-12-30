@@ -859,6 +859,47 @@ describe('Hangar review regressions', () => {
         const preview = await res.json() as { groups: Array<{ name: string }> };
         expect(preview.groups.some(group => group.name.includes('DraftRule'))).toBe(true);
     });
+
+    it('emits custom subscription name headers, defaults Bilibili to DIRECT, and classifies preview groups', async () => {
+        await resetDb();
+        const database = db();
+        const app = createHangarApp();
+        const env = hangarEnv();
+        const cookie = await loginCookie(app);
+        const nodes = [...await makeNodes('HK', 1), ...await makeNodes('JP', 1)];
+        const sourceId = await insertSourceRow(database, { name: 'Header test', nodes });
+        const templateId = await defaultTemplateId(database);
+        const token = randomToken('hgr_');
+        const output = await createTestOutput(database, token, {
+            format: 'clash', sourceIds: [sourceId], policyTemplateId: templateId,
+        });
+        await database.prepare('UPDATE outputs SET name = ? WHERE id = ?').bind('自建优选', Number(output.id)).run();
+        const pull = await app.fetch(new Request(`http://hangar.test/sub/${token}`), env);
+        expect(pull.status).toBe(200);
+        expect(pull.headers.get('content-disposition')).toContain(`filename*=UTF-8''${encodeURIComponent('自建优选')}.yaml`);
+        expect(pull.headers.get('profile-title')).toBe(`base64:${btoa(String.fromCharCode(...new TextEncoder().encode('自建优选')))}`);
+
+        const previewRes = await app.fetch(new Request('http://hangar.test/admin/api/templates/preview', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Cookie: cookie },
+            body: JSON.stringify({
+                base_preset: 'comprehensive', group_by_country: true, auto_select: true, sourceIds: [sourceId],
+            }),
+        }), env);
+        expect(previewRes.status).toBe(200);
+        const preview = await previewRes.json() as {
+            groups: Array<{ name: string; kind?: string; defaultMember?: string | null; isFallback?: boolean }>;
+        };
+        const bilibili = preview.groups.find(g => g.name.includes('哔哩哔哩'));
+        expect(bilibili?.kind).toBe('policy');
+        expect(bilibili?.defaultMember).toBe('DIRECT');
+        expect(preview.groups.find(g => g.name.includes('自动选择'))?.kind).toBe('node');
+        expect(preview.groups.find(g => g.name.includes('手动切换'))?.kind).toBe('node');
+        expect(preview.groups.find(g => g.isFallback)?.name).toContain('漏网之鱼');
+        const tplHtml = await (await app.fetch(new Request('http://hangar.test/admin/templates', { headers: { Cookie: cookie } }), env)).text();
+        expect(tplHtml).toContain('固定兜底');
+        expect(tplHtml).toContain('previewKindSeg');
+    });
 });
 
 describe('Hangar third review regressions', () => {

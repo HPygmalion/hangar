@@ -1,7 +1,8 @@
 import { ClashConfigBuilder } from '../builders/ClashConfigBuilder.js';
 import { SingboxConfigBuilder } from '../builders/SingboxConfigBuilder.js';
 import { SurgeConfigBuilder } from '../builders/SurgeConfigBuilder.js';
-import { CLASH_CONFIG, SING_BOX_CONFIG, SURGE_CONFIG, parseCustomRules, parseStoredSelectedRules } from '../config/index.js';
+import { CLASH_CONFIG, SING_BOX_CONFIG, SURGE_CONFIG, UNIFIED_RULES, parseCustomRules, parseStoredSelectedRules } from '../config/index.js';
+import { createTranslator } from '../i18n/index.js';
 import { deepCopy, encodeBase64 } from '../utils.js';
 import yaml from 'js-yaml';
 import { proxyToShareLink } from './v2rayLinks.js';
@@ -180,27 +181,41 @@ export async function renderFromNodesAndTemplate(
     return (await renderWithStats(nodes, template, format)).text;
 }
 
-export function parseClashGroups(rendered: string): Array<{ name: string; members: string[] }> {
-    const config = yaml.load(rendered) as { 'proxy-groups'?: Array<{ name?: unknown; proxies?: unknown }> } | null;
+export interface PreviewGroup {
+    name: string;
+    members: string[];
+    type?: string;
+    kind?: 'policy' | 'node';
+    defaultMember?: string | null;
+    isFallback?: boolean;
+}
+
+export function parseClashGroups(rendered: string): PreviewGroup[] {
+    const config = yaml.load(rendered) as { 'proxy-groups'?: Array<{ name?: unknown; type?: unknown; proxies?: unknown }> } | null;
     return (config?.['proxy-groups'] ?? []).map(group => ({
         name: String(group.name ?? ''),
         members: Array.isArray(group.proxies) ? group.proxies.map(String) : [],
+        ...(typeof group.type === 'string' && group.type ? { type: group.type } : {}),
     }));
 }
 
-export function parseSingboxGroups(rendered: string): Array<{ name: string; members: string[] }> {
+export function parseSingboxGroups(rendered: string): PreviewGroup[] {
     try {
-        const config = JSON.parse(rendered) as { outbounds?: Array<{ tag?: unknown; outbounds?: unknown }> };
+        const config = JSON.parse(rendered) as { outbounds?: Array<{ tag?: unknown; type?: unknown; outbounds?: unknown }> };
         return (config.outbounds ?? [])
             .filter(o => Array.isArray(o.outbounds))
-            .map(o => ({ name: String(o.tag ?? ''), members: (o.outbounds as unknown[]).map(String) }));
+            .map(o => ({
+                name: String(o.tag ?? ''),
+                members: (o.outbounds as unknown[]).map(String),
+                ...(typeof o.type === 'string' && o.type ? { type: o.type } : {}),
+            }));
     } catch {
         return [];
     }
 }
 
-export function parseSurgeGroups(rendered: string): Array<{ name: string; members: string[] }> {
-    const groups: Array<{ name: string; members: string[] }> = [];
+export function parseSurgeGroups(rendered: string): PreviewGroup[] {
+    const groups: PreviewGroup[] = [];
     let inSection = false;
     for (const rawLine of rendered.split('\n')) {
         const line = rawLine.trim();
@@ -213,9 +228,39 @@ export function parseSurgeGroups(rendered: string): Array<{ name: string; member
         if (eq < 0) continue;
         const name = line.slice(0, eq).trim();
         const rest = line.slice(eq + 1).split(',').map(s => s.trim()).filter(Boolean);
-        groups.push({ name, members: rest.slice(1) });
+        const type = rest[0] || undefined;
+        // Strip Surge key=value options (e.g. url=..., interval=...) from member list.
+        const members = rest.slice(1).filter(token => !token.includes('='));
+        groups.push({ name, members, ...(type ? { type } : {}) });
     }
     return groups;
+}
+
+export function classifyPreviewGroups(groups: PreviewGroup[], template: RenderTemplate): PreviewGroup[] {
+    const t = createTranslator('zh-CN');
+    const nodeNames = new Set<string>([
+        t('outboundNames.Auto Select'),
+        t('outboundNames.Manual Switch'),
+    ]);
+    const policyNames = new Set<string>([
+        t('outboundNames.Node Select'),
+        t('outboundNames.Fall Back'),
+        ...UNIFIED_RULES.map(rule => t(`outboundNames.${rule.name}`)),
+    ]);
+    const fallbackName = t('outboundNames.Fall Back');
+    for (const rule of templateCustomRules(template)) {
+        if (rule.name) {
+            policyNames.add(rule.name);
+            policyNames.add(t(`outboundNames.${rule.name}`));
+        }
+    }
+    return groups.map(group => {
+        const isFallback = group.name === fallbackName;
+        const isNode = nodeNames.has(group.name) || (!policyNames.has(group.name) && (group.type === 'url-test' || group.type === 'urltest' || group.type === 'load-balance' || !policyNames.has(group.name)));
+        const kind: 'policy' | 'node' = policyNames.has(group.name) && !nodeNames.has(group.name) ? 'policy' : (isNode ? 'node' : 'policy');
+        const defaultMember = kind === 'policy' ? (group.members[0] ?? null) : null;
+        return { ...group, kind, defaultMember, ...(isFallback ? { isFallback: true } : {}) };
+    });
 }
 
 /** Groups derived from the actual render in the target format — never another format's plan. */
@@ -223,10 +268,11 @@ export async function previewGroupPlan(
     nodes: NormalizedNode[],
     template: RenderTemplate,
     format: OutputFormat = 'clash'
-): Promise<Array<{ name: string; members: string[] }>> {
+): Promise<PreviewGroup[]> {
     if (format === 'v2ray') return [];
     const rendered = await renderFromNodesAndTemplate(nodes, template, format);
-    if (format === 'singbox') return parseSingboxGroups(rendered);
-    if (format === 'surge') return parseSurgeGroups(rendered);
-    return parseClashGroups(rendered);
+    const parsed = format === 'singbox' ? parseSingboxGroups(rendered)
+        : format === 'surge' ? parseSurgeGroups(rendered)
+        : parseClashGroups(rendered);
+    return classifyPreviewGroups(parsed, template);
 }
