@@ -26,7 +26,22 @@ const OBFS_PLUGIN_ALIASES = new Set(['simple-obfs', 'obfs-local']);
 export function parsePluginString(pluginStr: string): PluginInfo | null {
     if (!pluginStr) return null;
 
-    const parts = pluginStr.split(';');
+    // Split on unescaped ';' only; exporters backslash-escape ; = and \ in values.
+    const parts: string[] = [];
+    let current = '';
+    for (let i = 0; i < pluginStr.length; i++) {
+        const ch = pluginStr[i]!;
+        if (ch === '\\' && i + 1 < pluginStr.length) {
+            current += ch + pluginStr[++i];
+        } else if (ch === ';') {
+            parts.push(current);
+            current = '';
+        } else {
+            current += ch;
+        }
+    }
+    parts.push(current);
+    const unescape = (v: string) => v.replace(/\\([;=\\])/g, '$1');
     const pluginName = parts[0];
 
     if (!pluginName) return null;
@@ -43,7 +58,7 @@ export function parsePluginString(pluginStr: string): PluginInfo | null {
             continue;
         }
         const key = parts[i].substring(0, eqIndex);
-        const value = parts[i].substring(eqIndex + 1);
+        const value = unescape(parts[i].substring(eqIndex + 1));
         if (key) {
             // Map SIP003 parameter names to Clash plugin-opts format
             // simple-obfs parameters: obfs -> mode, obfs-host -> host

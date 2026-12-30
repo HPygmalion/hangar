@@ -17,7 +17,7 @@ import { randomToken } from '../src/hangar/crypto.js';
 import type { D1DatabaseLike, D1PreparedStatement, HangarEnv, NormalizedNode } from '../src/hangar/types.js';
 
 const TEST_ENV: HangarEnv = {
-    ADMIN_PASSWORD: 'test-admin-<MASKED_SECRET_001>-only',
+    ADMIN_PASSWORD: 'test-admin-password-only',
     SESSION_SECRET: 'test-session-secret-value',
     ENCRYPTION_KEY: 'test-encryption-key-value-32chars!',
 };
@@ -356,18 +356,18 @@ describe('Hangar app + D1 gateway', () => {
         assertScriptsCompile(editHtml, '/admin/outputs/:id/edit');
         const overviewPage = await app.fetch(new Request('http://hangar.test/admin', { headers: { Cookie: cookie } }), env);
         const overviewHtml = await overviewPage.text();
-        expect(overviewHtml).toContain('flow-desktop');
+        expect(overviewHtml).toContain('flowbox');
         expect(overviewHtml).toContain('flow-path');
-        expect(overviewHtml).toContain('flow-mobile');
+        expect(overviewHtml).toContain('flow-lines');
         const outputsPage = await app.fetch(new Request('http://hangar.test/admin/outputs', { headers: { Cookie: cookie } }), env);
         const outputsHtml = await outputsPage.text();
-        expect(outputsHtml).toContain('out-item');
-        expect(outputsHtml).toContain('out-toggle');
-        expect(outputsHtml).toContain('data-version="1"');
+        expect(outputsHtml).toContain('entity-card');
+        expect(outputsHtml).toContain('查看详情');
+        expect(outputsHtml).toContain('href="/admin/outputs/');
         const templatesPage = await app.fetch(new Request('http://hangar.test/admin/templates', { headers: { Cookie: cookie } }), env);
         const templatesHtml = await templatesPage.text();
         expect(templatesHtml).toContain('tpl-card');
-        expect(templatesHtml).toContain('tplCustomForm');
+        expect(templatesHtml).toContain('tplCustomList');
         const loginPageHtml = await (await app.fetch(new Request('http://hangar.test/login'), env)).text();
         expect(loginPageHtml).toContain('auth-split');
     });
@@ -449,7 +449,7 @@ describe('Hangar app + D1 gateway', () => {
         const database = db();
         const token = randomToken('hgr_');
         const output = await createOutput(database, await sha256Hex(token), token.slice(-4), {
-            name: 'Race', format: 'clash', selection: { sources: [1], mode: 'all' }, policyTemplateId: 1,
+            name: 'Race', format: 'clash', selection: { sources: [1], mode: 'all' }, policyTemplateId: await defaultTemplateId(database),
             quotaMode: 'pulls', quotaPeriod: 'total', quotaLimit: 10, quotaLimitBytes: null,
             userinfoMode: 'none', userinfoSourceId: null,
         });
@@ -834,11 +834,8 @@ describe('Hangar review regressions', () => {
         await insertSourceRow(database, { name: 'Yesterday schedule', refreshMinutes: 60, nextDueAt: yesterdayAt, lastFetchAt: yesterdayAt });
         const sourcesPage = await app.fetch(new Request('http://hangar.test/admin/sources', { headers: { Cookie: cookie } }), env);
         const sourcesHtml = await sourcesPage.text();
-        const hourTag = (hour: number) => sourcesHtml.match(new RegExp(`<span[^>]*title="${hour}:00"[^>]*>`))?.[0] ?? '';
-        expect(hourTag(5)).toContain('#2A3137');
-        expect(hourTag(7)).not.toContain('#2A3137');
-        expect(hourTag(8)).not.toContain('#2A3137');
-        expect(hourTag(9)).not.toContain('#2A3137');
+        expect(sourcesHtml).toContain('自动刷新预算预计');
+        expect(sourcesHtml).not.toContain('#2A3137');
     });
 
     it('template preview uses the submitted draft instead of the stored template', async () => {
@@ -1454,7 +1451,8 @@ describe('Hangar fourth review regressions', () => {
         await createTestOutput(database, token, { sourceIds: [sourceId], mode: 'filter', keyword: 'HK' });
         const page = await app.fetch(new Request('http://hangar.test/admin', { headers: { Cookie: cookie } }), env);
         const html = await page.text();
-        expect(html).toContain('<span class="flow-chip">FilterSrc 2</span>');
+        expect(html).toContain('class="flow-path"');
+        expect(html).toContain(`data-flow-source="${sourceId}"`);
     });
 
     it('keeps template preview group plan identical to real rendered Clash groups', async () => {
@@ -1885,8 +1883,9 @@ describe('Hangar fifth review regressions', () => {
         expect(html).not.toContain('共 5 个可用节点');
         const outputsPage = await app.fetch(new Request('http://hangar.test/admin/outputs', { headers: { Cookie: cookie } }), env);
         const outputsHtml = await outputsPage.text();
-        expect(outputsHtml).toContain('.out-inner{min-width:0}');
-        expect(outputsHtml).toContain('.out-list{overflow-x:visible}');
+        const cssForMobile = await (await app.fetch(new Request('http://hangar.test/hangar.css'), env)).text();
+        expect(cssForMobile).toContain('.out-inner{min-width:0}');
+        expect(cssForMobile).toContain('.out-list{overflow-x:visible}');
     });
 
     it('returns stale pin rebind suggestions by matchIndex or name+proto and renders manual rebind controls', async () => {
@@ -1983,7 +1982,7 @@ describe('Hangar fifth review regressions', () => {
         const secondData = await second.json() as { cachePath: string; headers: Record<string, string> };
         expect(secondData.cachePath).toBe('hit');
         expect(secondData.headers['X-Hangar-Cache']).toBe('hit');
-        const outputsPage = await app.fetch(new Request('http://hangar.test/admin/outputs', { headers: { Cookie: cookie } }), env);
+        const outputsPage = await app.fetch(new Request(`http://hangar.test/admin/outputs/${createdData.output.id}`, { headers: { Cookie: cookie } }), env);
         const outputsHtml = await outputsPage.text();
         expect(outputsHtml).toContain('id="previewMeta"');
         expect(outputsHtml).toContain('id="previewHeaders"');
@@ -2198,13 +2197,10 @@ describe('Hangar sixth review regressions', () => {
         const page = await app.fetch(new Request('http://hangar.test/admin/sources', { headers: { Cookie: cookie } }), env);
         expect(page.status).toBe(200);
         const html = await page.text();
-        expect(html).toContain('class="t src-desktop"');
-        expect(html).toContain('class="src-mobile"');
-        expect(html).toContain('class="src-card"');
-        expect(html).toContain('class="src-actions"');
-        expect(html).toContain('data-mobile-source=');
-        expect(html).toContain('table.src-desktop{display:none}');
-        expect(html).toContain('.src-mobile{display:block}');
+        expect(html).toContain('entity-card');
+        expect(html).toContain('entity-actions');
+        expect(html).toContain('data-kind=');
+        expect(html).toContain('refresh-btn');
     });
 });
 
@@ -2501,12 +2497,12 @@ describe('Hangar seventh review regressions', () => {
         expect(html).toContain('class="rebind-info"');
         expect(html).toContain(`<strong>${longName}-VIP</strong>`);
         expect(html).toContain('>改用</button>');
-        expect(html).toContain('.rebind-info{');
-        expect(html).toContain('overflow-wrap:anywhere');
+        expect(await (await app.fetch(new Request('http://hangar.test/hangar.css'), env)).text()).toContain('.rebind-info{');
+        expect(await (await app.fetch(new Request('http://hangar.test/hangar.css'), env)).text()).toContain('overflow-wrap:anywhere');
         expect(html).toContain('function syncPinPool()');
-        const secondLabel = html.match(new RegExp(`<label[^>]*class="pin-node"[^>]*data-source-id="${secondSourceId}"[^>]*>`))?.[0] ?? '';
+        const secondLabel = html.match(new RegExp(`<label[^>]*class="[^"]*pin-node[^"]*"[^>]*data-source-id="${secondSourceId}"[^>]*>`))?.[0] ?? '';
         expect(secondLabel).toContain('display:none');
-        const firstLabel = html.match(new RegExp(`<label[^>]*class="pin-node"[^>]*data-source-id="${sourceId}"[^>]*>`))?.[0] ?? '';
+        const firstLabel = html.match(new RegExp(`<label[^>]*class="[^"]*pin-node[^"]*"[^>]*data-source-id="${sourceId}"[^>]*>`))?.[0] ?? '';
         expect(firstLabel).not.toContain('display:none');
     });
 });
@@ -3027,5 +3023,568 @@ describe('Hangar ninth review regressions', () => {
         expect(Number(row?.retry_count)).toBe(0);
         expect(row?.next_retry_at).toBeNull();
         expect(row?.claim_id).toBeNull();
+    });
+});
+
+describe('Hangar UI rebuild contracts', () => {
+    it('exposes the rule catalog and stores an explicit normalized rule selection', async () => {
+        await resetDb();
+        const database = db();
+        const app = createHangarApp();
+        const env = hangarEnv();
+        const cookie = await loginCookie(app);
+        const headers = { 'Content-Type': 'application/json', Cookie: cookie };
+
+        const list = await (await app.fetch(new Request('http://hangar.test/admin/api/templates', { headers }), env)).json() as {
+            templates: unknown[];
+            catalog: { rules: Array<{ id: string }>; presets: Array<{ id: string }> };
+        };
+        expect(list.catalog.rules).toHaveLength(18);
+        expect(list.catalog.presets.map(p => p.id)).toEqual(['minimal', 'balanced', 'comprehensive']);
+
+        const created = await app.fetch(new Request('http://hangar.test/admin/api/templates', {
+            method: 'POST', headers,
+            body: JSON.stringify({ name: 'Subset', selected_rules_json: ['Google', 'Youtube'] }),
+        }), env);
+        expect(created.status).toBe(201);
+        const createdData = await created.json() as { template: { id: number; selected_rules_json: string } };
+        expect(JSON.parse(createdData.template.selected_rules_json)).toEqual(['Youtube', 'Google']);
+
+        const empty = await app.fetch(new Request('http://hangar.test/admin/api/templates', {
+            method: 'POST', headers,
+            body: JSON.stringify({ name: 'Empty', selected_rules_json: [] }),
+        }), env);
+        expect(empty.status).toBe(400);
+
+        const bogusPreset = await app.fetch(new Request('http://hangar.test/admin/api/templates', {
+            method: 'POST', headers,
+            body: JSON.stringify({ name: 'Bogus', base_preset: 'nope' }),
+        }), env);
+        expect(bogusPreset.status).toBe(400);
+
+        const sourceId = await insertSourceRow(database, { name: 'Subset source', nodes: await makeNodes('HK', 1) });
+        const token = randomToken('hgr_');
+        await createOutput(database, await sha256Hex(token), token.slice(-4), {
+            name: 'Subset output', format: 'clash', selection: { sources: [sourceId], mode: 'all' },
+            policyTemplateId: createdData.template.id, quotaMode: 'none', quotaPeriod: 'monthly',
+            quotaLimit: null, quotaLimitBytes: null, userinfoMode: 'none', userinfoSourceId: null,
+        });
+        const pull = await handleSubPull(database, token, {});
+        expect(pull.status).toBe(200);
+        expect(pull.body).toContain('油管视频');
+        expect(pull.body).not.toContain('哔哩哔哩');
+    });
+
+    it('keeps every rotated token in its 7-day 410 window, not just the latest', async () => {
+        await resetDb();
+        const database = db();
+        const app = createHangarApp();
+        const env = hangarEnv();
+        const cookie = await loginCookie(app);
+        const headers = { 'Content-Type': 'application/json', Cookie: cookie };
+        const sourceId = await insertSourceRow(database, { name: 'Rotate source', nodes: await makeNodes('JP', 1) });
+        const createRes = await app.fetch(new Request('http://hangar.test/admin/api/outputs', {
+            method: 'POST', headers,
+            body: JSON.stringify({
+                name: 'Rotate output', format: 'clash', selection: { sources: [sourceId], mode: 'all' },
+                policyTemplateId: await defaultTemplateId(database), quotaMode: 'none', userinfoMode: 'none',
+            }),
+        }), env);
+        const created = await createRes.json() as { output: { id: number; version: number }; url: string };
+        const rotate = async (version: number) => {
+            const res = await app.fetch(new Request(`http://hangar.test/admin/api/outputs/${created.output.id}/regenerate-token`, {
+                method: 'POST', headers, body: JSON.stringify({ version }),
+            }), env);
+            return res.json() as Promise<{ url: string; version: number }>;
+        };
+        const second = await rotate(created.output.version);
+        const third = await rotate(second.version);
+        expect((await handleSubPull(database, created.url.split('/sub/')[1]!, {})).status).toBe(410);
+        expect((await handleSubPull(database, second.url.split('/sub/')[1]!, {})).status).toBe(410);
+        expect((await handleSubPull(database, third.url.split('/sub/')[1]!, {})).status).toBe(200);
+    });
+
+    it('dry-run reports format-specific exported and dropped counts', async () => {
+        await resetDb();
+        const database = db();
+        const app = createHangarApp();
+        const env = hangarEnv();
+        const cookie = await loginCookie(app);
+        const good = await makeNodes('HK', 1);
+        const legacy: NormalizedNode = {
+            name: 'Legacy-001', country: 'HK', nodeKey: 'f'.repeat(64), matchIndex: 'e'.repeat(64),
+            proxy: { type: 'made-up-protocol', tag: 'Legacy-001', server: 'legacy.example.com', server_port: 443 } as NormalizedNode['proxy'],
+        };
+        const sourceId = await insertSourceRow(database, { name: 'Dry source', nodes: [...good, legacy] });
+        const headers = { 'Content-Type': 'application/json', Cookie: cookie };
+        const dry = await app.fetch(new Request('http://hangar.test/admin/api/outputs/dry-run', {
+            method: 'POST', headers,
+            body: JSON.stringify({ format: 'v2ray', selection: { sources: [sourceId], mode: 'all' } }),
+        }), env);
+        expect(dry.status).toBe(200);
+        const data = await dry.json() as { nodeCount: number; exported: number; droppedCount: number };
+        expect(data).toMatchObject({ nodeCount: 2, exported: 1, droppedCount: 1 });
+    });
+
+    it('persists creation defaults via settings API and rejects invalid values', async () => {
+        await resetDb();
+        const app = createHangarApp();
+        const env = hangarEnv();
+        const cookie = await loginCookie(app);
+        const headers = { 'Content-Type': 'application/json', Cookie: cookie };
+        const put = await app.fetch(new Request('http://hangar.test/admin/api/settings', {
+            method: 'PUT', headers,
+            body: JSON.stringify({ default_format: 'surge', default_refresh_minutes: 120 }),
+        }), env);
+        expect(put.status).toBe(200);
+        const got = await (await app.fetch(new Request('http://hangar.test/admin/api/settings', { headers }), env)).json() as {
+            settings: { default_format: string; default_refresh_minutes: number };
+        };
+        expect(got.settings.default_format).toBe('surge');
+        expect(got.settings.default_refresh_minutes).toBe(120);
+        const bad = await app.fetch(new Request('http://hangar.test/admin/api/settings', {
+            method: 'PUT', headers, body: JSON.stringify({ default_format: 'nope' }),
+        }), env);
+        expect(bad.status).toBe(400);
+    });
+
+    it('overview health excludes refresh-failed sources and soft limit fails open on them', async () => {
+        await resetDb();
+        const database = db();
+        const app = createHangarApp();
+        const env = hangarEnv();
+        const cookie = await loginCookie(app);
+        const headers = { 'Content-Type': 'application/json', Cookie: cookie };
+        await insertSourceRow(database, { name: 'Healthy', nodes: await makeNodes('HK', 1) });
+        const airportId = await insertSourceRow(database, { name: 'Failed airport', kind: 'airport', nodes: await makeNodes('JP', 1) });
+        await database.prepare("UPDATE sources SET last_status = 'error', traffic_json = ?, traffic_at = 1, traffic_stale_at = NULL WHERE id = ?")
+            .bind(JSON.stringify({ upload: 9999999999, download: 0, total: 1073741824, expire: 9999999999 }), airportId).run();
+
+        const overview = await (await app.fetch(new Request('http://hangar.test/admin/api/overview', { headers }), env)).json() as {
+            sources: number; healthySources: number;
+        };
+        expect(overview).toMatchObject({ sources: 2, healthySources: 1 });
+
+        const nodeSourceId = await insertSourceRow(database, { name: 'Node source', nodes: await makeNodes('SG', 1) });
+        const token = randomToken('hgr_');
+        await createOutput(database, await sha256Hex(token), token.slice(-4), {
+            name: 'Soft limit output', format: 'clash',
+            selection: { sources: [nodeSourceId, airportId], mode: 'all' },
+            policyTemplateId: await defaultTemplateId(database),
+            quotaMode: 'upstream', quotaPeriod: 'monthly', quotaLimit: null, quotaLimitBytes: 1024,
+            userinfoMode: 'pinned', userinfoSourceId: airportId,
+        });
+        const pull = await handleSubPull(database, token, {});
+        expect(pull.status).toBe(200);
+        const row = await database.prepare('SELECT internal_reason FROM pulls ORDER BY id DESC LIMIT 1').first<{ internal_reason: string }>();
+        expect(row?.internal_reason).toContain('soft_limit_fail_open:refresh_failed');
+    });
+});
+
+describe('Hangar clone config and pull time filter', () => {
+    it('prefills the creation wizard from a cloned output without reusing its token', async () => {
+        await resetDb();
+        const database = db();
+        const app = createHangarApp();
+        const env = hangarEnv();
+        const cookie = await loginCookie(app);
+        const sourceId = await insertSourceRow(database, { name: 'Clone source', nodes: await makeNodes('HK', 1) });
+        const token = randomToken('hgr_');
+        const original = await createOutput(database, await sha256Hex(token), token.slice(-4), {
+            name: 'Original output', format: 'singbox', selection: { sources: [sourceId], mode: 'all' },
+            policyTemplateId: await defaultTemplateId(database), quotaMode: 'pulls', quotaPeriod: 'total',
+            quotaLimit: 9, quotaLimitBytes: null, userinfoMode: 'none', userinfoSourceId: null,
+        });
+        const res = await app.fetch(new Request(`http://hangar.test/admin/outputs/new?clone=${original.id}`, { headers: { Cookie: cookie } }), env);
+        expect(res.status).toBe(200);
+        const html = await res.text();
+        expect(html).toContain('Original output 副本');
+        expect(html).toContain('&quot;format&quot;:&quot;singbox&quot;'.replaceAll('&quot;', '"'));
+        expect(html).not.toContain(token);
+    });
+
+    it('listPulls honors the since timestamp bound', async () => {
+        await resetDb();
+        const database = db();
+        const { listPulls } = await import('../src/hangar/store.js');
+        const now = Math.floor(Date.now() / 1000);
+        for (const ts of [now, now - 8 * 86400]) {
+            await database.prepare('INSERT INTO pulls (output_id, ts, status) VALUES (?, ?, ?)').bind(1, ts, 'ok').run();
+        }
+        const hour = await listPulls(database, undefined, 100, undefined, now - 3600);
+        expect(hour).toHaveLength(1);
+        const week = await listPulls(database, undefined, 100, undefined, now - 7 * 86400);
+        expect(week).toHaveLength(1);
+        const all = await listPulls(database, undefined, 100, undefined, 0);
+        expect(all).toHaveLength(2);
+    });
+});
+
+describe('Astra review round 1 regressions', () => {
+    it('v2ray test-pull dry-runs instead of always reporting render failure', async () => {
+        await resetDb();
+        const database = db();
+        const app = createHangarApp();
+        const env = hangarEnv();
+        const cookie = await loginCookie(app);
+        const headers = { 'Content-Type': 'application/json', Cookie: cookie };
+        const sourceId = await insertSourceRow(database, { name: 'V2 source', nodes: await makeNodes('HK', 1) });
+        const created = await (await app.fetch(new Request('http://hangar.test/admin/api/outputs', {
+            method: 'POST', headers,
+            body: JSON.stringify({ name: 'V2 out', format: 'v2ray', selection: { sources: [sourceId], mode: 'all' }, quotaMode: 'none', userinfoMode: 'none' }),
+        }), env)).json() as { output: { id: number } };
+        const diag = await (await app.fetch(new Request(`http://hangar.test/admin/api/outputs/${created.output.id}/test-pull`, {
+            method: 'POST', headers, body: '{}',
+        }), env)).json() as { status: number; render: { ok: boolean; exported: number } };
+        expect(diag.status).toBe(200);
+        expect(diag.render).toMatchObject({ ok: true, exported: 1 });
+    });
+
+    it('dry-run rejects renders over the size limit with 413', async () => {
+        await resetDb();
+        const database = db();
+        const app = createHangarApp();
+        const env = hangarEnv();
+        const cookie = await loginCookie(app);
+        const longPath = '/' + 'a'.repeat(16000);
+        const nodes = await normalizeProxies(Array.from({ length: 100 }, (_, i) => ({
+            tag: `VL-${i}`, type: 'vless', server: 'vl.example.com', server_port: 443,
+            uuid: '11111111-1111-1111-1111-111111111111', tls: { enabled: true },
+            transport: { type: 'ws', path: longPath },
+        })));
+        const sourceId = await insertSourceRow(database, { name: 'Big source', nodes });
+        const res = await app.fetch(new Request('http://hangar.test/admin/api/outputs/dry-run', {
+            method: 'POST', headers: { 'Content-Type': 'application/json', Cookie: cookie },
+            body: JSON.stringify({ format: 'clash', selection: { sources: [sourceId], mode: 'all' }, policyTemplateId: await defaultTemplateId(database) }),
+        }), env);
+        expect(res.status).toBe(413);
+    });
+
+    it('keyword filter splits on commas as any-match, shared by server and dry-run', async () => {
+        await resetDb();
+        const database = db();
+        const app = createHangarApp();
+        const env = hangarEnv();
+        const cookie = await loginCookie(app);
+        const nodes = [...await makeNodes('HK', 1), ...await makeNodes('JP', 1)];
+        const sourceId = await insertSourceRow(database, { name: 'Kw source', nodes });
+        const res = await app.fetch(new Request('http://hangar.test/admin/api/outputs/dry-run', {
+            method: 'POST', headers: { 'Content-Type': 'application/json', Cookie: cookie },
+            body: JSON.stringify({ format: 'clash', selection: { sources: [sourceId], mode: 'filter', keyword: 'HK,JP' }, policyTemplateId: await defaultTemplateId(database) }),
+        }), env);
+        const data = await res.json() as { nodeCount: number };
+        expect(data.nodeCount).toBe(2);
+    });
+
+    it('stats do not false-drop Surge nodes whose names contain separators, and drop unknown protocols', async () => {
+        await resetDb();
+        const database = db();
+        const app = createHangarApp();
+        const env = hangarEnv();
+        const cookie = await loginCookie(app);
+        const headers = { 'Content-Type': 'application/json', Cookie: cookie };
+        const comma = await normalizeProxies([{ tag: 'HK,01', type: 'shadowsocks', server: 'hk.example.com', server_port: 8388, method: 'aes-128-gcm', password: 'pw' }]);
+        const legacy: NormalizedNode = {
+            name: 'Legacy-001', country: 'HK', nodeKey: 'f'.repeat(64), matchIndex: 'e'.repeat(64),
+            proxy: { type: 'made-up-protocol', tag: 'Legacy-001', server: 'legacy.example.com', server_port: 443 } as NormalizedNode['proxy'],
+        };
+        const sourceId = await insertSourceRow(database, { name: 'Stats source', nodes: [...comma, legacy] });
+        const dry = async (format: string) => (await (await app.fetch(new Request('http://hangar.test/admin/api/outputs/dry-run', {
+            method: 'POST', headers,
+            body: JSON.stringify({ format, selection: { sources: [sourceId], mode: 'all' }, policyTemplateId: await defaultTemplateId(database) }),
+        }), env)).json()) as { exported: number; dropped: Array<{ name: string }> };
+        const surge = await dry('surge');
+        expect(surge.exported).toBe(1);
+        expect(surge.dropped.map(d => d.name)).toEqual(['Legacy-001']);
+        const clash = await dry('clash');
+        expect(clash.exported).toBe(1);
+        expect(clash.dropped.map(d => d.name)).toEqual(['Legacy-001']);
+    });
+
+    it('shadowsocks obfs plugin exports as valid SIP002', async () => {
+        const { proxyToShareLink } = await import('../src/hangar/v2rayLinks.js');
+        const link = proxyToShareLink({
+            type: 'shadowsocks', tag: 'SS-obfs', server: '1.2.3.4', server_port: 8388,
+            method: 'aes-128-gcm', password: 'pw', plugin: 'obfs', plugin_opts: { mode: 'http', host: 'a.com' },
+        } as never);
+        expect(link).toContain('plugin=obfs-local%3Bobfs%3Dhttp%3Bobfs-host%3Da.com');
+    });
+
+    it('a losing template update does not clear output caches', async () => {
+        await resetDb();
+        const database = db();
+        const app = createHangarApp();
+        const env = hangarEnv();
+        const cookie = await loginCookie(app);
+        const headers = { 'Content-Type': 'application/json', Cookie: cookie };
+        const sourceId = await insertSourceRow(database, { name: 'Cas source', nodes: await makeNodes('HK', 1) });
+        const tplRes = await app.fetch(new Request('http://hangar.test/admin/api/templates', {
+            method: 'POST', headers, body: JSON.stringify({ name: 'CasTpl' }),
+        }), env);
+        const tpl = (await tplRes.json() as { template: { id: number; version: number } }).template;
+        const token = randomToken('hgr_');
+        await createOutput(database, await sha256Hex(token), token.slice(-4), {
+            name: 'Cas out', format: 'clash', selection: { sources: [sourceId], mode: 'all' },
+            policyTemplateId: tpl.id, quotaMode: 'none', quotaPeriod: 'monthly',
+            quotaLimit: null, quotaLimitBytes: null, userinfoMode: 'none', userinfoSourceId: null,
+        });
+        expect((await handleSubPull(database, token, {})).status).toBe(200);
+        const body = { name: 'CasTpl', version: tpl.version, base_preset: 'balanced', custom_rules_json: JSON.stringify([{ name: 'G1', domain_suffix: ['example.com'] }]) };
+        const put1 = await app.fetch(new Request(`http://hangar.test/admin/api/templates/${tpl.id}`, { method: 'PUT', headers, body: JSON.stringify(body) }), env);
+        expect(put1.status).toBe(200);
+        expect((await handleSubPull(database, token, {})).status).toBe(200);
+        const before = await database.prepare('SELECT rendered_cache, cache_state FROM outputs LIMIT 1').first<{ rendered_cache: string | null; cache_state: string }>();
+        expect(before?.cache_state).toBe('clean');
+        const put2 = await app.fetch(new Request(`http://hangar.test/admin/api/templates/${tpl.id}`, { method: 'PUT', headers, body: JSON.stringify(body) }), env);
+        expect(put2.status).toBe(409);
+        const after = await database.prepare('SELECT rendered_cache, cache_state FROM outputs LIMIT 1').first<{ rendered_cache: string | null; cache_state: string }>();
+        expect(after?.rendered_cache).toBe(before?.rendered_cache);
+        expect(after?.cache_state).toBe('clean');
+    });
+
+    it('first rotation after upgrade preserves the legacy prev token window', async () => {
+        await resetDb();
+        const database = db();
+        const app = createHangarApp();
+        const env = hangarEnv();
+        const cookie = await loginCookie(app);
+        const headers = { 'Content-Type': 'application/json', Cookie: cookie };
+        const sourceId = await insertSourceRow(database, { name: 'Legacy source', nodes: await makeNodes('HK', 1) });
+        const created = await (await app.fetch(new Request('http://hangar.test/admin/api/outputs', {
+            method: 'POST', headers,
+            body: JSON.stringify({ name: 'Legacy out', format: 'clash', selection: { sources: [sourceId], mode: 'all' }, policyTemplateId: await defaultTemplateId(database), quotaMode: 'none', userinfoMode: 'none' }),
+        }), env)).json() as { output: { id: number; version: number }; url: string };
+        const rotate = async (version: number) => (await (await app.fetch(new Request(`http://hangar.test/admin/api/outputs/${created.output.id}/regenerate-token`, {
+            method: 'POST', headers, body: JSON.stringify({ version }),
+        }), env)).json()) as { url: string; version: number };
+        const second = await rotate(created.output.version);
+        await database.prepare('DELETE FROM output_token_history').run();
+        await rotate(second.version);
+        expect((await handleSubPull(database, created.url.split('/sub/')[1]!, {})).status).toBe(410);
+    });
+
+    it('settings zero refresh is preserved into the sources page and deleting the default template clears the setting', async () => {
+        await resetDb();
+        const database = db();
+        const app = createHangarApp();
+        const env = hangarEnv();
+        const cookie = await loginCookie(app);
+        const headers = { 'Content-Type': 'application/json', Cookie: cookie };
+        const put = await app.fetch(new Request('http://hangar.test/admin/api/settings', {
+            method: 'PUT', headers, body: JSON.stringify({ default_refresh_minutes: 0 }),
+        }), env);
+        expect(put.status).toBe(200);
+        const page = await (await app.fetch(new Request('http://hangar.test/admin/sources', { headers: { Cookie: cookie } }), env)).text();
+        expect(page).toContain('const defMin=0');
+        const tpl = await createTemplate(database, { name: 'SettingTpl', is_default: false });
+        await app.fetch(new Request('http://hangar.test/admin/api/settings', {
+            method: 'PUT', headers, body: JSON.stringify({ default_template_id: tpl.id }),
+        }), env);
+        const del = await app.fetch(new Request(`http://hangar.test/admin/api/templates/${tpl.id}`, { method: 'DELETE', headers: { Cookie: cookie } }), env);
+        expect(del.status).toBe(200);
+        const settings = await (await app.fetch(new Request('http://hangar.test/admin/api/settings', { headers }), env)).json() as { settings: { default_template_id: number | null } };
+        expect(settings.settings.default_template_id).toBeNull();
+    });
+
+    it('edit page renders the bound userinfo airport as selected', async () => {
+        await resetDb();
+        const database = db();
+        const app = createHangarApp();
+        const env = hangarEnv();
+        const cookie = await loginCookie(app);
+        const nodeSourceId = await insertSourceRow(database, { name: 'Bind nodes', nodes: await makeNodes('HK', 1) });
+        const airportA = await insertSourceRow(database, { name: 'Airport A', kind: 'airport', nodes: await makeNodes('JP', 1) });
+        const airportB = await insertSourceRow(database, { name: 'Airport B', kind: 'airport', nodes: await makeNodes('SG', 1) });
+        const token = randomToken('hgr_');
+        await createOutput(database, await sha256Hex(token), token.slice(-4), {
+            name: 'Bound out', format: 'clash', selection: { sources: [nodeSourceId, airportA, airportB], mode: 'all' },
+            policyTemplateId: await defaultTemplateId(database), quotaMode: 'none', quotaPeriod: 'monthly',
+            quotaLimit: null, quotaLimitBytes: null, userinfoMode: 'pinned', userinfoSourceId: airportB,
+        });
+        const outRow = await database.prepare('SELECT id FROM outputs LIMIT 1').first<{ id: number }>();
+        const html = await (await app.fetch(new Request(`http://hangar.test/admin/outputs/${outRow!.id}/edit`, { headers: { Cookie: cookie } }), env)).text();
+        expect(html).toContain(`value="${airportB}" selected`);
+    });
+});
+
+describe('Astra review round 2 regressions', () => {
+    it('unknown protocols are excluded from rendered clash/singbox text, not just stats', async () => {
+        await resetDb();
+        const good = await makeNodes('HK', 1);
+        const legacy: NormalizedNode = {
+            name: 'Legacy-001', country: 'HK', nodeKey: 'f'.repeat(64), matchIndex: 'e'.repeat(64),
+            proxy: { type: 'made-up-protocol', tag: 'Legacy-001', server: 'legacy.example.com', server_port: 443 } as NormalizedNode['proxy'],
+        };
+        const template = { base_preset: 'balanced', selected_rules_json: null, group_by_country: true, auto_select: true, custom_rules_json: '[]' };
+        for (const format of ['clash', 'singbox'] as const) {
+            const { renderWithStats } = await import('../src/hangar/render.js');
+            const stats = await renderWithStats([...good, legacy], template, format);
+            expect(stats.text).not.toContain('made-up-protocol');
+            expect(stats.text).not.toContain('Legacy-001');
+            expect(stats.exported).toBe(1);
+            expect(stats.dropped.map(d => d.name)).toEqual(['Legacy-001']);
+        }
+    });
+
+    it('plugin values with separators round-trip through export and reparse', async () => {
+        const { proxyToShareLink } = await import('../src/hangar/v2rayLinks.js');
+        const { parseSubscriptionText } = await import('../src/hangar/refresh.js');
+        const link = proxyToShareLink({
+            type: 'shadowsocks', tag: 'SS-obfs', server: '1.2.3.4', server_port: 8388,
+            method: 'aes-128-gcm', password: 'pw', plugin: 'obfs', plugin_opts: { mode: 'http', host: 'a;b.com' },
+        } as never);
+        expect(link).toBeTruthy();
+        const proxies = await parseSubscriptionText(link!);
+        const ss = proxies.find(p => p.type === 'shadowsocks');
+        expect(ss?.plugin).toBe('obfs');
+        expect((ss?.plugin_opts as Record<string, unknown>)?.host).toBe('a;b.com');
+    });
+
+    it('source detail escapes inline JSON against script breakout', async () => {
+        await resetDb();
+        const database = db();
+        const app = createHangarApp();
+        const env = hangarEnv();
+        const cookie = await loginCookie(app);
+        const evil = 'X</script><script>window.__xss=42</script>';
+        const sourceId = await insertSourceRow(database, { name: evil, nodes: await makeNodes('HK', 1) });
+        const html = await (await app.fetch(new Request(`http://hangar.test/admin/sources/${sourceId}`, { headers: { Cookie: cookie } }), env)).text();
+        expect(html).not.toContain('<script>window.__xss=42');
+        expect(html).toContain('\\u003c');
+    });
+
+    it('update preserves an unchanged binding to a since-disabled airport', async () => {
+        await resetDb();
+        const database = db();
+        const app = createHangarApp();
+        const env = hangarEnv();
+        const cookie = await loginCookie(app);
+        const headers = { 'Content-Type': 'application/json', Cookie: cookie };
+        const nodeSourceId = await insertSourceRow(database, { name: 'GF nodes', nodes: await makeNodes('HK', 1) });
+        const airportId = await insertSourceRow(database, { name: 'GF airport', kind: 'airport', nodes: await makeNodes('JP', 1) });
+        const created = await (await app.fetch(new Request('http://hangar.test/admin/api/outputs', {
+            method: 'POST', headers,
+            body: JSON.stringify({ name: 'GF out', format: 'clash', selection: { sources: [nodeSourceId, airportId], mode: 'all' }, policyTemplateId: await defaultTemplateId(database), quotaMode: 'none', userinfoMode: 'pinned', userinfoSourceId: airportId }),
+        }), env)).json() as { output: { id: number; version: number } };
+        await database.prepare('UPDATE sources SET enabled = 0 WHERE id = ?').bind(airportId).run();
+        const put = await app.fetch(new Request(`http://hangar.test/admin/api/outputs/${created.output.id}`, {
+            method: 'PUT', headers,
+            body: JSON.stringify({ version: created.output.version, name: 'GF out renamed', userinfoMode: 'pinned', userinfoSourceId: airportId }),
+        }), env);
+        expect(put.status).toBe(200);
+        const saved = await (await app.fetch(new Request(`http://hangar.test/admin/api/outputs/${created.output.id}`, { headers }), env)).json() as { output: { name: string; userinfo_source_id: number } };
+        expect(saved.output.name).toBe('GF out renamed');
+        expect(Number(saved.output.userinfo_source_id)).toBe(airportId);
+    });
+});
+
+describe('Astra review round 3 regressions', () => {
+    it('v2ray-plugin boolean false options are omitted instead of exported as strings', async () => {
+        const { proxyToShareLink } = await import('../src/hangar/v2rayLinks.js');
+        const { parseSubscriptionText } = await import('../src/hangar/refresh.js');
+        const link = proxyToShareLink({
+            type: 'shadowsocks', tag: 'SS-vp', server: '1.2.3.4', server_port: 8389,
+            method: 'aes-128-gcm', password: 'pw', plugin: 'v2ray-plugin',
+            plugin_opts: { mode: 'websocket', host: 'a.com', path: '/ws', tls: false, mux: false },
+        } as never);
+        expect(link).toBeTruthy();
+        expect(link).not.toContain('tls%3Dfalse');
+        expect(link).not.toContain('mux%3Dfalse');
+        const proxies = await parseSubscriptionText(link!);
+        const ss = proxies.find(p => p.type === 'shadowsocks');
+        const opts = (ss?.plugin_opts ?? {}) as Record<string, unknown>;
+        expect(opts.host).toBe('a.com');
+        expect(opts.tls).toBeUndefined();
+        expect(opts.mux).toBe('0');
+    });
+
+    it('edit page embeds node JSON literally when names contain dollar patterns', async () => {
+        await resetDb();
+        const database = db();
+        const app = createHangarApp();
+        const env = hangarEnv();
+        const cookie = await loginCookie(app);
+        const nodes = (await makeNodes('HK', 1)).map(n => ({ ...n, name: 'HK $& $$ X' }));
+        const sourceId = await insertSourceRow(database, { name: 'Dollar source', nodes });
+        const token = randomToken('hgr_');
+        const output = await createOutput(database, await sha256Hex(token), token.slice(-4), {
+            name: 'Dollar out', format: 'clash', selection: { sources: [sourceId], mode: 'all' },
+            policyTemplateId: await defaultTemplateId(database), quotaMode: 'none', quotaPeriod: 'monthly',
+            quotaLimit: null, quotaLimitBytes: null, userinfoMode: 'none', userinfoSourceId: null,
+        });
+        const html = await (await app.fetch(new Request(`http://hangar.test/admin/outputs/${output.id}/edit`, { headers: { Cookie: cookie } }), env)).text();
+        expect(html).not.toContain('HK __EDIT_NODES__ X');
+        expect(html).not.toContain('HK $ X');
+        expect(html).toContain('$&');
+    });
+
+    it('newly enabling upstream soft limit on a disabled bound airport is rejected', async () => {
+        await resetDb();
+        const database = db();
+        const app = createHangarApp();
+        const env = hangarEnv();
+        const cookie = await loginCookie(app);
+        const headers = { 'Content-Type': 'application/json', Cookie: cookie };
+        const nodeSourceId = await insertSourceRow(database, { name: 'Up nodes', nodes: await makeNodes('HK', 1) });
+        const airportId = await insertSourceRow(database, { name: 'Up airport', kind: 'airport', nodes: await makeNodes('JP', 1) });
+        const created = await (await app.fetch(new Request('http://hangar.test/admin/api/outputs', {
+            method: 'POST', headers,
+            body: JSON.stringify({ name: 'Up out', format: 'clash', selection: { sources: [nodeSourceId, airportId], mode: 'all' }, policyTemplateId: await defaultTemplateId(database), quotaMode: 'none', userinfoMode: 'pinned', userinfoSourceId: airportId }),
+        }), env)).json() as { output: { id: number; version: number } };
+        await database.prepare('UPDATE sources SET enabled = 0 WHERE id = ?').bind(airportId).run();
+        const put = await app.fetch(new Request(`http://hangar.test/admin/api/outputs/${created.output.id}`, {
+            method: 'PUT', headers,
+            body: JSON.stringify({ version: created.output.version, quotaMode: 'upstream', quotaLimitBytes: 1073741824, userinfoMode: 'pinned', userinfoSourceId: airportId }),
+        }), env);
+        expect(put.status).toBe(400);
+    });
+});
+
+describe('Astra/Antigravity round 4 regressions', () => {
+    it('v2ray-plugin mux=false exports as mux=0, other false flags omitted', async () => {
+        const { proxyToShareLink } = await import('../src/hangar/v2rayLinks.js');
+        const link = proxyToShareLink({
+            type: 'shadowsocks', tag: 'SS-vp', server: '1.2.3.4', server_port: 8389,
+            method: 'aes-128-gcm', password: 'pw', plugin: 'v2ray-plugin',
+            plugin_opts: { mode: 'websocket', host: 'a.com', tls: false, mux: false },
+        } as never);
+        expect(link).toContain('mux%3D0');
+        expect(link).not.toContain('tls%3Dfalse');
+        expect(link).not.toContain('mux%3Dfalse');
+    });
+
+    it('sing-box stats drop types the builder cannot emit validly (shadowtls/wireguard/https)', async () => {
+        const { renderWithStats } = await import('../src/hangar/render.js');
+        const mk = (type: string, tag: string): NormalizedNode => ({
+            name: tag, country: 'HK', nodeKey: tag.repeat(8), matchIndex: tag.repeat(8),
+            proxy: { type, tag, server: 'x.example.com', server_port: 443 } as NormalizedNode['proxy'],
+        });
+        const template = { base_preset: 'balanced', selected_rules_json: null, group_by_country: true, auto_select: true, custom_rules_json: '[]' };
+        const nodes = [...await makeNodes('HK', 1), mk('shadowtls', 'ST-1'), mk('wireguard', 'WG-1'), mk('https', 'HS-1')];
+        const stats = await renderWithStats(nodes, template, 'singbox');
+        expect(stats.exported).toBe(1);
+        expect(stats.dropped.map(d => d.name).sort()).toEqual(['HS-1', 'ST-1', 'WG-1']);
+        expect(stats.text).not.toContain('WG-1');
+    });
+
+    it('closing upstream soft limit with a disabled bound airport is not blocked', async () => {
+        await resetDb();
+        const database = db();
+        const app = createHangarApp();
+        const env = hangarEnv();
+        const cookie = await loginCookie(app);
+        const headers = { 'Content-Type': 'application/json', Cookie: cookie };
+        const nodeSourceId = await insertSourceRow(database, { name: 'Down nodes', nodes: await makeNodes('HK', 1) });
+        const airportId = await insertSourceRow(database, { name: 'Down airport', kind: 'airport', nodes: await makeNodes('JP', 1) });
+        const created = await (await app.fetch(new Request('http://hangar.test/admin/api/outputs', {
+            method: 'POST', headers,
+            body: JSON.stringify({ name: 'Down out', format: 'clash', selection: { sources: [nodeSourceId, airportId], mode: 'all' }, policyTemplateId: await defaultTemplateId(database), quotaMode: 'upstream', quotaLimitBytes: 1073741824, userinfoMode: 'pinned', userinfoSourceId: airportId }),
+        }), env)).json() as { output: { id: number; version: number } };
+        await database.prepare('UPDATE sources SET enabled = 0 WHERE id = ?').bind(airportId).run();
+        const put = await app.fetch(new Request(`http://hangar.test/admin/api/outputs/${created.output.id}`, {
+            method: 'PUT', headers,
+            body: JSON.stringify({ version: created.output.version, quotaMode: 'none', quotaLimitBytes: null, userinfoMode: 'pinned', userinfoSourceId: airportId }),
+        }), env);
+        expect(put.status).toBe(200);
     });
 });

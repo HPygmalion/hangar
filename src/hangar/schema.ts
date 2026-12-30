@@ -44,9 +44,11 @@ CREATE TABLE IF NOT EXISTS policy_templates (
   desc TEXT,
   is_default INTEGER NOT NULL DEFAULT 0,
   base_preset TEXT NOT NULL DEFAULT 'balanced',
+  selected_rules_json TEXT,
   group_by_country INTEGER NOT NULL DEFAULT 1,
   auto_select INTEGER NOT NULL DEFAULT 1,
   custom_rules_json TEXT NOT NULL DEFAULT '[]',
+  mutation_token TEXT,
   version INTEGER NOT NULL DEFAULT 1,
   updated_at INTEGER NOT NULL
 );
@@ -109,6 +111,18 @@ CREATE TABLE IF NOT EXISTS pulls (
 );
 CREATE INDEX IF NOT EXISTS idx_pulls_ts ON pulls(ts);
 CREATE INDEX IF NOT EXISTS idx_pulls_output_ts ON pulls(output_id, ts);
+CREATE TABLE IF NOT EXISTS output_token_history (
+  output_id INTEGER NOT NULL,
+  token_hash TEXT NOT NULL,
+  expires_at INTEGER NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_token_history_hash ON output_token_history(token_hash);
+CREATE TABLE IF NOT EXISTS app_settings (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL,
+  updated_at INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS login_rate_limits (
   ip_hash TEXT PRIMARY KEY,
   window_start INTEGER NOT NULL,

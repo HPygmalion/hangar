@@ -304,10 +304,10 @@ export async function getTemplate(db: D1DatabaseLike, id: number): Promise<Row |
 export async function createTemplate(db: D1DatabaseLike, input: PolicyTemplateInput): Promise<Row> {
     const now = nowSeconds();
     const insert = db.prepare(
-        'INSERT INTO policy_templates (name, desc, is_default, base_preset, group_by_country, auto_select, custom_rules_json, version, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?) RETURNING *'
+        'INSERT INTO policy_templates (name, desc, is_default, base_preset, selected_rules_json, group_by_country, auto_select, custom_rules_json, version, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?) RETURNING *'
     ).bind(
         input.name, input.desc ?? null, input.is_default ? 1 : 0,
-        input.base_preset ?? 'balanced', input.group_by_country === false ? 0 : 1,
+        input.base_preset ?? 'balanced', input.selected_rules_json ?? null, input.group_by_country === false ? 0 : 1,
         input.auto_select === false ? 0 : 1, input.custom_rules_json ?? '[]', now
     );
     if (!input.is_default) {
@@ -340,13 +340,15 @@ export async function updateTemplate(
     const groupByCountry = input.group_by_country === false ? 0 : 1;
     const autoSelect = input.auto_select === false ? 0 : 1;
     const customRulesJson = input.custom_rules_json ?? '[]';
+    const selectedRulesJson = input.selected_rules_json === undefined ? null : input.selected_rules_json;
+    const mutationToken = randomId();
     const update = db.prepare(
-        `UPDATE policy_templates SET name = ?, desc = ?, is_default = ?, base_preset = ?, group_by_country = ?, auto_select = ?,
-         custom_rules_json = ?, version = version + 1, updated_at = ?
+        `UPDATE policy_templates SET name = ?, desc = ?, is_default = ?, base_preset = ?, selected_rules_json = ?, group_by_country = ?, auto_select = ?,
+         custom_rules_json = ?, mutation_token = ?, version = version + 1, updated_at = ?
          WHERE id = ? AND version = ? RETURNING *`
     ).bind(
         input.name, input.desc ?? null, input.is_default ? 1 : 0,
-        basePreset, groupByCountry, autoSelect, customRulesJson, now, id, expectedVersion
+        basePreset, selectedRulesJson, groupByCountry, autoSelect, customRulesJson, mutationToken, now, id, expectedVersion
     );
     const statements: D1PreparedStatement[] = [update];
     if (input.is_default) {
@@ -357,8 +359,11 @@ export async function updateTemplate(
         ).bind(now, id, id, expectedVersion + 1));
     }
     if (options.invalidateOutputs) {
-        const guard = 'EXISTS (SELECT 1 FROM policy_templates WHERE id = ? AND version = ? AND base_preset = ? AND group_by_country = ? AND auto_select = ? AND custom_rules_json = ?)';
-        const guardParams = [id, expectedVersion + 1, basePreset, groupByCountry, autoSelect, customRulesJson];
+        // Bind invalidation to THIS request's mutation token: an identical
+        // concurrent update that won the version race must not let a losing
+        // request (0 rows updated) clear caches it does not own.
+        const guard = 'EXISTS (SELECT 1 FROM policy_templates WHERE id = ? AND version = ? AND base_preset = ? AND selected_rules_json IS ? AND group_by_country = ? AND auto_select = ? AND custom_rules_json = ? AND mutation_token = ?)';
+        const guardParams = [id, expectedVersion + 1, basePreset, selectedRulesJson, groupByCountry, autoSelect, customRulesJson, mutationToken];
         statements.push(...templateInvalidationStatements(db, id, {
             clearCaches: options.clearCaches === true, now, guard, guardParams,
         }));
@@ -372,6 +377,25 @@ export async function updateTemplate(
 export async function deleteTemplate(db: D1DatabaseLike, id: number): Promise<boolean> {
     const row = await db.prepare('DELETE FROM policy_templates WHERE id = ? RETURNING id').bind(id).first<Row>();
     return Boolean(row);
+}
+
+export async function deleteTemplateIfUnreferenced(
+    db: D1DatabaseLike,
+    id: number,
+): Promise<'deleted' | 'referenced' | 'missing'> {
+    const row = await db.prepare(
+        `DELETE FROM policy_templates
+         WHERE id = ? AND NOT EXISTS (SELECT 1 FROM outputs WHERE policy_template_id = ? AND format != 'v2ray')
+         RETURNING id`
+    ).bind(id, id).first<Row>();
+    if (!row) {
+        return (await getTemplate(db, id)) ? 'referenced' : 'missing';
+    }
+    // Clear a dangling settings default pointing at the deleted template.
+    try {
+        await db.prepare("DELETE FROM app_settings WHERE key = 'default_template_id' AND value = ?").bind(String(id)).run();
+    } catch { /* app_settings may not exist on pre-0011 databases */ }
+    return 'deleted';
 }
 
 export async function templateReferenceCount(db: D1DatabaseLike, id: number): Promise<number> {
@@ -411,16 +435,22 @@ export interface OutputCreateInput {
 
 export async function createOutput(db: D1DatabaseLike, tokenHash: string, tokenHint: string, input: OutputCreateInput): Promise<Row> {
     const now = nowSeconds();
+    // Conditional insert: the referenced template must still exist at
+    // insert time, closing the check-then-insert race with template
+    // deletion (single statement, no separate existence read).
     const row = await db.prepare(
         `INSERT INTO outputs (name, token_hash, token_hint, format, selection_json, policy_template_id, enabled, quota_mode, quota_period,
          quota_limit, quota_limit_bytes, userinfo_mode, userinfo_source_id, cache_state, version, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, 'dirty', 1, ?, ?) RETURNING *`
+         SELECT ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, 'dirty', 1, ?, ?
+         WHERE ? IS NULL OR EXISTS (SELECT 1 FROM policy_templates WHERE id = ?)
+         RETURNING *`
     ).bind(
         input.name, tokenHash, tokenHint, input.format, JSON.stringify(input.selection), input.policyTemplateId,
         input.quotaMode, input.quotaPeriod, input.quotaLimit, input.quotaLimitBytes,
-        input.userinfoMode, input.userinfoSourceId, now, now
+        input.userinfoMode, input.userinfoSourceId, now, now,
+        input.policyTemplateId, input.policyTemplateId,
     ).first<Row>();
-    if (!row) throw new Error('Failed to create output');
+    if (!row) throw new Error(input.policyTemplateId ? 'Policy template not found' : 'Failed to create output');
     return row;
 }
 
@@ -433,7 +463,18 @@ export async function getOutputByTokenHash(db: D1DatabaseLike, tokenHash: string
 }
 
 export async function getOutputByPrevTokenHash(db: D1DatabaseLike, tokenHash: string): Promise<Row | null> {
-    return one(db, 'SELECT * FROM outputs WHERE prev_token_hash = ? AND prev_token_expires_at IS NOT NULL AND prev_token_expires_at > ?', tokenHash, nowSeconds());
+    const now = nowSeconds();
+    const legacy = await one(db, 'SELECT * FROM outputs WHERE prev_token_hash = ? AND prev_token_expires_at IS NOT NULL AND prev_token_expires_at > ?', tokenHash, now);
+    if (legacy) return legacy;
+    return one(db, `SELECT o.* FROM output_token_history h JOIN outputs o ON o.id = h.output_id
+        WHERE h.token_hash = ? AND h.expires_at > ? ORDER BY h.expires_at DESC LIMIT 1`, tokenHash, now);
+}
+
+export async function recordRotatedTokenHistory(db: D1DatabaseLike, outputId: number, tokenHash: string, expiresAt: number): Promise<void> {
+    await db.prepare(
+        'INSERT INTO output_token_history (output_id, token_hash, expires_at, created_at) VALUES (?, ?, ?, ?)'
+    ).bind(outputId, tokenHash, expiresAt, nowSeconds()).run();
+    await db.prepare('DELETE FROM output_token_history WHERE output_id = ? AND expires_at <= ?').bind(outputId, nowSeconds()).run();
 }
 
 export async function listOutputs(db: D1DatabaseLike): Promise<Row[]> {
@@ -478,8 +519,12 @@ export async function updateOutputCas(
     const entries = Object.entries(fields);
     if (entries.length === 0) return getOutputById(db, id);
     const assignments = entries.map(([key]) => `${key} = ?`).join(', ');
-    const statement = db.prepare(`UPDATE outputs SET ${assignments}, updated_at = ? WHERE id = ? AND version = ? RETURNING *`)
-        .bind(...entries.map(([, value]) => value), nowSeconds(), id, expectedVersion);
+    const bindTemplateId = Object.prototype.hasOwnProperty.call(fields, 'policy_template_id') && fields.policy_template_id !== null && fields.policy_template_id !== undefined
+        ? Number(fields.policy_template_id) : null;
+    const templateGuardSql = bindTemplateId !== null && Number.isFinite(bindTemplateId)
+        ? ' AND EXISTS (SELECT 1 FROM policy_templates WHERE id = ?)' : '';
+    const statement = db.prepare(`UPDATE outputs SET ${assignments}, updated_at = ? WHERE id = ? AND version = ?${templateGuardSql} RETURNING *`)
+        .bind(...entries.map(([, value]) => value), nowSeconds(), id, expectedVersion, ...(templateGuardSql ? [bindTemplateId] : []));
     if (!clearPrevCache) return statement.first<Row>();
     const resultingVersion = fields.version !== undefined ? Number(fields.version) : expectedVersion;
     const results = await db.batch([
@@ -654,11 +699,12 @@ export async function recordPull(db: D1DatabaseLike, input: {
         .run();
 }
 
-export async function listPulls(db: D1DatabaseLike, outputId?: number, limit = 100, status?: string): Promise<Row[]> {
+export async function listPulls(db: D1DatabaseLike, outputId?: number, limit = 100, status?: string, sinceTs = 0): Promise<Row[]> {
     const conditions: string[] = [];
     const params: unknown[] = [];
     if (outputId) { conditions.push('output_id = ?'); params.push(outputId); }
     if (status && status !== 'all') { conditions.push('status = ?'); params.push(status); }
+    if (sinceTs > 0) { conditions.push('ts >= ?'); params.push(sinceTs); }
     const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
     return all(db, `SELECT * FROM pulls ${where} ORDER BY ts DESC, id DESC LIMIT ?`, ...params, limit);
 }
@@ -688,4 +734,22 @@ export async function reserveLoginAttempt(db: D1DatabaseLike, ipHash: string, wi
 
 export async function resetLoginFailures(db: D1DatabaseLike, ipHash: string): Promise<void> {
     await db.prepare('DELETE FROM login_rate_limits WHERE ip_hash = ?').bind(ipHash).run();
+}
+
+// ---------- app settings ----------
+
+export async function getAppSettings(db: D1DatabaseLike): Promise<Record<string, string>> {
+    const rows = await all(db, 'SELECT key, value FROM app_settings');
+    const out: Record<string, string> = {};
+    for (const row of rows) out[String(row.key)] = String(row.value ?? '');
+    return out;
+}
+
+export async function setAppSettings(db: D1DatabaseLike, values: Record<string, string>): Promise<void> {
+    const now = nowSeconds();
+    const statements = Object.entries(values).map(([key, value]) => db.prepare(
+        `INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
+    ).bind(key, value, now));
+    if (statements.length > 0) await db.batch(statements);
 }

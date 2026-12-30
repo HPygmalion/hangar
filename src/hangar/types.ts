@@ -25,6 +25,7 @@ export interface PolicyTemplateRecord {
     desc: string | null;
     is_default: number;
     base_preset: string;
+    selected_rules_json: string | null;
     group_by_country: number;
     auto_select: number;
     custom_rules_json: string;
@@ -32,11 +33,18 @@ export interface PolicyTemplateRecord {
     updated_at: number;
 }
 
+export interface AppSettings {
+    default_format: OutputFormat;
+    default_refresh_minutes: number;
+    default_template_id: number | null;
+}
+
 export interface PolicyTemplateInput {
     name: string;
     desc?: string | null;
     is_default?: boolean;
     base_preset?: string;
+    selected_rules_json?: string | null;
     group_by_country?: boolean;
     auto_select?: boolean;
     custom_rules_json?: string;

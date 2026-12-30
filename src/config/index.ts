@@ -23,7 +23,13 @@ export {
 	SITE_RULE_SETS,
 	IP_RULE_SETS,
 	CLASH_SITE_RULE_SETS,
-	CLASH_IP_RULE_SETS
+	CLASH_IP_RULE_SETS,
+	getRuleCatalog,
+	isKnownPreset,
+	matchPreset,
+	parseSelectedRules,
+	parseStoredSelectedRules,
+	type RuleCatalog
 } from './rules.js';
 
 // Rule Generators

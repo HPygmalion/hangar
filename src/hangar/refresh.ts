@@ -223,7 +223,7 @@ export async function rebuildSnapshotFromCurrentContent(
     const rawNodesJson = JSON.stringify(normalized);
     const trafficFields = traffic
         ? { traffic_json: JSON.stringify(traffic), traffic_at: nowSeconds(), traffic_stale_at: null }
-        : {};
+        : { traffic_stale_at: nowSeconds() };
     const contentVersion = overrides.contentVersion ?? Number(source.content_version ?? 1);
     return buildRecomputedSnapshot(source, rawNodesJson, normalized, contentVersion, trafficFields);
 }
@@ -250,6 +250,10 @@ export async function refreshSource(
             last_status: 'error',
             last_error: redactSecrets(message).slice(0, 500),
             last_fetch_at: now,
+            // A failed refresh leaves traffic data unverifiable: mark it
+            // stale so upstream soft limits fail open instead of silently
+            // enforcing the last known usage forever.
+            traffic_stale_at: now,
             next_retry_at: now + backoffSeconds,
             retry_count: retryCount,
         }, claimId, { expectedContentVersion });
