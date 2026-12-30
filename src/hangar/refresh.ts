@@ -205,7 +205,7 @@ export async function rebuildSnapshotFromCurrentContent(
     let traffic: TrafficInfo | null = null;
     if (kind === 'airport') {
         try {
-            const fetched = await (fetchText ?? safeFetchText)(payload.trim(), { userAgent: 'Hangar/1.0' });
+            const fetched = await (fetchText ?? safeFetchText)(payload.trim(), { userAgent: 'clash-verge/v2.6.0' });
             text = fetched.text;
             traffic = parseSubscriptionUserinfo(fetched.subscriptionUserinfo);
         } catch (error) {
@@ -276,7 +276,7 @@ export async function refreshSource(
         if (kind === 'airport') {
             const fetchText = options.fetchText ?? safeFetchText;
             try {
-                const fetched = await fetchText(payload.trim(), { userAgent: 'Hangar/1.0' });
+                const fetched = await fetchText(payload.trim(), { userAgent: 'clash-verge/v2.6.0' });
                 text = fetched.text;
                 traffic = parseSubscriptionUserinfo(fetched.subscriptionUserinfo);
             } catch (error) {

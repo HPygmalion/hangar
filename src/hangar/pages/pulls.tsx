@@ -71,7 +71,7 @@ export function renderPullsPage(data: PullsData) {
                         });
                         return (
                             <tr class="clickable pull-row" data-pull={rowData} tabindex={0}>
-                                <td class="num">{fmtTime(p.ts)}</td>
+                                <td class="num"><time data-ts={String(p.ts)}>{fmtTime(p.ts)}</time></td>
                                 <td>{outName ? <a href={`/admin/outputs/${p.output_id}`}>{outName}</a> : <span class="muted">#{String(p.output_id)}（已删除）</span>}</td>
                                 <td>{statusTag(String(p.status))}</td>
                                 <td>{String(p.public_msg ?? '')}<div class="muted small-text">{String(p.internal_reason ?? '')}</div></td>

@@ -68,7 +68,7 @@ export function renderOutputDetailPage(data: OutputDetailData) {
                             <div class="diag-row"><span>{sourceNames.get(c.sourceId) ?? `#${c.sourceId}`}</span><span class="v num">{c.count} 个节点</span></div>
                         ))}
                         <div class="diag-row"><span class="k muted">策略模板</span><span class="v">{String(output.format) === 'v2ray' ? '跳过（仅节点）' : String(output.template_name ?? '未绑定')}</span></div>
-                        <div class="diag-row"><span class="k muted">最近成功拉取</span><span class="v">{lastOkPull ? fmtTime(lastOkPull.ts) : output.last_pull_at ? fmtTime(output.last_pull_at) : '暂无'}</span></div>
+                        <div class="diag-row"><span class="k muted">最近成功拉取</span><span class="v">{lastOkPull ? <time data-ts={String(lastOkPull.ts)}>{fmtTime(lastOkPull.ts)}</time> : output.last_pull_at ? <time data-ts={String(output.last_pull_at)}>{fmtTime(output.last_pull_at)}</time> : '暂无'}</span></div>
                         <div class="diag-row"><span class="k muted">配额</span><span class="v">{quotaInfo.text}</span></div>
                         {quotaInfo.pct !== null && (
                             <div class="pbar" style="margin-top:8px"><span class={quotaInfo.pct >= 100 ? 'bad' : quotaInfo.pct >= 80 ? 'warn' : ''} style={`width:${quotaInfo.pct}%`}></span></div>
@@ -94,7 +94,7 @@ export function renderOutputDetailPage(data: OutputDetailData) {
                     <div class="sec-body">
                         {pulls.length === 0 && <p class="muted small-text" style="margin:0">暂无拉取记录。</p>}
                         {pulls.slice(0, 3).map(p => (
-                            <div class="diag-row"><span class="muted">{fmtTime(p.ts)}</span><span class="v">{p.status === 'ok' ? <span class="tag good">成功</span> : p.status === 'blocked' ? <span class="tag warning">被拦截</span> : <span class="tag bad">出错</span>} <span class="muted small-text">{String(p.public_msg ?? '')} · {fmtBytes(p.bytes)}</span></span></div>
+                            <div class="diag-row"><span class="muted"><time data-ts={String(p.ts)}>{fmtTime(p.ts)}</time></span><span class="v">{p.status === 'ok' ? <span class="tag good">成功</span> : p.status === 'blocked' ? <span class="tag warning">被拦截</span> : <span class="tag bad">出错</span>} <span class="muted small-text">{String(p.public_msg ?? '')} · {fmtBytes(p.bytes)}</span></span></div>
                         ))}
                     </div>
                 </div>
@@ -119,7 +119,7 @@ export function renderOutputDetailPage(data: OutputDetailData) {
                     <tbody>
                         {pulls.map(p => (
                             <tr class="clickable pull-row" data-pull={JSON.stringify({ ts: Number(p.ts), status: String(p.status), public_msg: p.public_msg ? String(p.public_msg) : '', internal_reason: p.internal_reason ? String(p.internal_reason) : '', cache_path: String(p.cache_path ?? 'none'), bytes: Number(p.bytes ?? 0), ua: p.ua ? String(p.ua) : '' })} tabindex={0}>
-                                <td class="num">{fmtTime(p.ts)}</td>
+                                <td class="num"><time data-ts={String(p.ts)}>{fmtTime(p.ts)}</time></td>
                                 <td>{p.status === 'ok' ? <span class="tag good">成功</span> : p.status === 'blocked' ? <span class="tag warning">被拦截</span> : <span class="tag bad">出错</span>}</td>
                                 <td>{String(p.public_msg ?? '')}<div class="muted small-text">{String(p.internal_reason ?? '')}</div></td>
                                 <td>{String(p.cache_path ?? '')}</td>

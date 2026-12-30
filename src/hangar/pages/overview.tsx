@@ -199,7 +199,7 @@ export function renderOverviewPage(data: OverviewData) {
                             {pulls.length === 0 && <p class="muted" style="margin:6px 0">暂无拉取记录。客户端拉取后会在这里显示。</p>}
                             {pulls.slice(0, 3).map(p => (
                                 <div class="diag-row">
-                                    <span>{String(outputName(p.output_id) ?? `#${p.output_id}`)} <span class="muted">· {fmtTime(p.ts)}</span></span>
+                                    <span>{String(outputName(p.output_id) ?? `#${p.output_id}`)} <span class="muted">· <time data-ts={String(p.ts)}>{fmtTime(p.ts)}</time></span></span>
                                     <span class="v">{p.status === 'ok' ? <span class="tag good">成功</span> : p.status === 'blocked' ? <span class="tag warning">被拦截</span> : <span class="tag bad">出错</span>} <span class="muted small-text">{fmtBytes(p.bytes)} · {String(p.cache_path ?? '')}</span></span>
                                 </div>
                             ))}

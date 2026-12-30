@@ -60,4 +60,5 @@ document.addEventListener('click',async e=>{
   if(HG_dirty){e.preventDefault();if(await guardLeave())location.href=a.getAttribute('href')}
 });
 window.addEventListener('beforeunload',e=>{if(HG_dirty){e.preventDefault();e.returnValue=''}});
+document.querySelectorAll('time[data-ts]').forEach(el=>{const t=Number(el.getAttribute('data-ts'));if(t)el.textContent=fmtTime(t)});
 `;

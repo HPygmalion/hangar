@@ -150,7 +150,7 @@ export function renderSourcesPage(data: SourcesData) {
                                 <div class="meta-stack">
                                     {state === 'refresh_failed'
                                         ? <span>上次刷新失败{s.last_error ? ` · ${String(s.last_error)}` : ''}</span>
-                                        : <span>上次刷新 <strong>{s.last_fetch_at ? fmtTime(s.last_fetch_at) : '尚未刷新'}</strong></span>}
+                                        : <span>上次刷新 <strong>{s.last_fetch_at ? <time data-ts={String(s.last_fetch_at)}>{fmtTime(s.last_fetch_at)}</time> : '尚未刷新'}</strong></span>}
                                     <span>{refreshIntervalLabel(s.refresh_minutes)}</span>
                                 </div>
                                 <a class="link-btn" href={`/admin/outputs/new?sourceId=${s.id}`}>用此源新建出口</a>

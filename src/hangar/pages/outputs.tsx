@@ -81,7 +81,7 @@ export function renderOutputsPage(data: OutputListData) {
                             <div class="entity-grid">
                                 <div class="meta-stack">
                                     <span>来源：<strong>{sourceText}</strong></span>
-                                    <span>最近成功拉取：{o.last_pull_at ? fmtTime(o.last_pull_at) : '暂无'}</span>
+                                    <span>最近成功拉取：{o.last_pull_at ? <time data-ts={String(o.last_pull_at)}>{fmtTime(o.last_pull_at)}</time> : '暂无'}</span>
                                     {st.kind === 'todo' && d?.detail ? <span class="err-text">{d.detail}</span> : null}
                                 </div>
                                 <div>

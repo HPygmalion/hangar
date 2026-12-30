@@ -5,7 +5,7 @@ import type { OutputFormat, TrafficInfo } from '../types.js';
 export function fmtTime(ts: unknown): string {
     const n = Number(ts ?? 0);
     if (!n) return '—';
-    return new Date(n * 1000).toLocaleString('zh-CN', { hour12: false });
+    return `${new Date(n * 1000).toLocaleString('zh-CN', { hour12: false, timeZone: 'UTC' })} UTC`;
 }
 
 export function fmtDate(ts: unknown): string {
