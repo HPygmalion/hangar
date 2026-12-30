@@ -13,10 +13,11 @@ export interface OverviewData {
     statuses: Map<number, OutputDiagnosis>;
     contributions: Map<number, Array<{ sourceId: number; count: number }>>;
     budget: number;
+    budgetLimit: number;
 }
 
 export function renderOverviewPage(data: OverviewData) {
-    const { sources, outputs, pulls, statuses, contributions, budget } = data;
+    const { sources, outputs, pulls, statuses, contributions, budget, budgetLimit } = data;
     const now = nowSeconds();
     const stateOf = (s: Row) => deriveSourceState(s);
     const healthy = sources.filter(s => stateOf(s) === 'ok');
@@ -82,7 +83,7 @@ export function renderOverviewPage(data: OverviewData) {
     return (
         <Shell title="总览" active="overview">
             <div class="page-head">
-                <div><h1>总览</h1><p class="lead">{healthy.length} 个订阅源正常，共 {totalNodes} 个可用节点。今日预计自动刷新 {Math.round(budget * 10) / 10} 次（预算 24 次）。</p></div>
+                <div><h1>总览</h1><p class="lead">{healthy.length} 个订阅源正常，共 {totalNodes} 个可用节点。今日预计自动刷新 {Math.round(budget * 10) / 10} 次（预算 {budgetLimit} 次）。</p></div>
                 <div class="page-actions">
                     <a class="btn desktop-only" href="/admin/sources">添加订阅源</a>
                     <a class="btn primary" href="/admin/outputs/new">{ICONS.plus} 新建出口</a>
@@ -184,8 +185,8 @@ export function renderOverviewPage(data: OverviewData) {
                                         );
                                     })}
                                     <div class="rowline" style="margin:0 -22px -18px;padding-left:22px;padding-right:22px">
-                                        <span class="muted small-text">自动刷新预算 <strong style="color:var(--ink)">{Math.round(budget * 10) / 10} / 24 次（每日）</strong></span>
-                                        {budget > 24 && <span class="tag warning">已超预算</span>}
+                                        <span class="muted small-text">自动刷新预算 <strong style="color:var(--ink)">{Math.round(budget * 10) / 10} / {budgetLimit} 次（每日）</strong></span>
+                                        {budget > budgetLimit && <span class="tag warning">已超预算</span>}
                                     </div>
                                 </div>
                             </section>

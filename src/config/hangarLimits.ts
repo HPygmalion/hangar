@@ -16,6 +16,8 @@ export const HANGAR_LIMITS = {
     maxRenderedCacheBytes: 1_500_000,
     maxFetchBytes: 5_000_000,
     maxPendingNodesJsonBytes: 1_500_000,
+    cronHeartbeatMinutes: 5,
+    cronDailyRuns: 288,
 } as const;
 
 export type HangarLimits = typeof HANGAR_LIMITS;

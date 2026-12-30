@@ -101,6 +101,12 @@ function dailyBudget(sources: Row[]): number {
     }, 0);
 }
 
+function dailyBudgetLimit(env: HangarEnv): number {
+    const raw = Number(env.CRON_BATCH_LIMIT ?? 1);
+    const batch = Number.isFinite(raw) && raw > 0 ? Math.min(Math.floor(raw), 10) : 1;
+    return HANGAR_LIMITS.cronDailyRuns * batch;
+}
+
 async function validatePinnedUserinfoSource(
     db: D1DatabaseLike,
     mode: string,
@@ -357,7 +363,7 @@ export function createHangarApp(deps: { fetchText?: typeof safeFetchText } = {})
             }
             contributions.set(Number(output.id), entries);
         }
-        return c.html(renderOverviewPage({ sources, outputs, pulls, statuses, contributions, budget: dailyBudget(sources) }));
+        return c.html(renderOverviewPage({ sources, outputs, pulls, statuses, contributions, budget: dailyBudget(sources), budgetLimit: dailyBudgetLimit(c.env as HangarEnv) }));
     });
 
     app.get('/admin/sources', async (c) => {
@@ -373,7 +379,7 @@ export function createHangarApp(deps: { fetchText?: typeof safeFetchText } = {})
             }
         }
         const settings = await readSettings(db);
-        return c.html(renderSourcesPage({ sources, budget: dailyBudget(sources), supply, defaultRefreshMinutes: settings.default_refresh_minutes }));
+        return c.html(renderSourcesPage({ sources, budget: dailyBudget(sources), budgetLimit: dailyBudgetLimit(c.env as HangarEnv), supply, defaultRefreshMinutes: settings.default_refresh_minutes }));
     });
 
     app.get('/admin/sources/:id', async (c) => {
@@ -557,7 +563,7 @@ export function createHangarApp(deps: { fetchText?: typeof safeFetchText } = {})
             outputAlerts,
             staleTraffic: sources.filter(s => s.traffic_stale_at).length,
             dailyBudget: Math.round(dailyBudget(sources) * 10) / 10,
-            dailyBudgetLimit: 24,
+            dailyBudgetLimit: dailyBudgetLimit(c.env as HangarEnv),
         });
     });
 
@@ -595,7 +601,8 @@ export function createHangarApp(deps: { fetchText?: typeof safeFetchText } = {})
         }
         const source = await getSource(db, id);
         const budget = dailyBudget(await listSources(db));
-        return c.json({ source, refresh, dailyBudget: Math.round(budget * 10) / 10, overBudget: budget > 24 }, 201 as never);
+        const budgetLimit = dailyBudgetLimit(env);
+        return c.json({ source, refresh, dailyBudget: Math.round(budget * 10) / 10, dailyBudgetLimit: budgetLimit, overBudget: budget > budgetLimit }, 201 as never);
     });
 
     app.get('/admin/api/sources/:id', async (c) => {

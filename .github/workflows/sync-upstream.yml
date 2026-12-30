@@ -9,8 +9,8 @@ name: Sync Upstream Release
 #   HANGAR_AUTO_MERGE = "true"   # Commit/push directly to main instead of opening a PR
 #
 # Note: GitHub's default GITHUB_TOKEN cannot modify .github/workflows/* files.
-# Workflow changes are skipped and reported; add a PAT secret named
-# UPSTREAM_SYNC_TOKEN (with repo + workflow scopes) if you want those synced too.
+# Workflow changes are skipped for safety and should be updated manually when
+# release notes mention them (avoid storing a broad repo+workflow PAT).
 
 on:
   schedule:
@@ -35,14 +35,13 @@ jobs:
     env:
       UPSTREAM_REPO: HPygmalion/hangar
       AUTO_MERGE: ${{ vars.HANGAR_AUTO_MERGE || 'false' }}
-      GH_TOKEN: ${{ secrets.UPSTREAM_SYNC_TOKEN || secrets.GITHUB_TOKEN }}
-      CAN_EDIT_WORKFLOWS: ${{ secrets.UPSTREAM_SYNC_TOKEN != '' && 'true' || 'false' }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       TARGET_TAG: ${{ inputs.tag }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
-          token: ${{ secrets.UPSTREAM_SYNC_TOKEN || secrets.GITHUB_TOKEN }}
+          token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Resolve target stable release tag
         id: rel
@@ -90,12 +89,8 @@ jobs:
           mkdir -p "$WORK"
           git archive "$TAG" | tar -x -C "$WORK"
 
-          EXCLUDES=(--exclude='.git' --exclude='wrangler.toml' --exclude='.hangar-release')
-          WORKFLOWS_SKIPPED=false
-          if [ "$CAN_EDIT_WORKFLOWS" != "true" ]; then
-            EXCLUDES+=(--exclude='.github/workflows')
-            WORKFLOWS_SKIPPED=true
-          fi
+          EXCLUDES=(--exclude='.git' --exclude='wrangler.toml' --exclude='.hangar-release' --exclude='.github/workflows')
+          WORKFLOWS_SKIPPED=true
 
           rsync -a --delete "${EXCLUDES[@]}" "$WORK/" ./
           mv /tmp/wrangler.toml.user wrangler.toml
@@ -128,7 +123,7 @@ jobs:
           BRANCH="${{ steps.apply.outputs.branch }}"
           BODY="Syncs Hangar to upstream release **${TAG}** while preserving your \`wrangler.toml\`.\n\nMerging this PR into \`main\` triggers Cloudflare Workers Builds automatically.\n\nRelease notes: https://github.com/${UPSTREAM_REPO}/releases/tag/${TAG}"
           if [ "${{ steps.apply.outputs.workflows_skipped }}" = "true" ]; then
-            BODY="${BODY}\n\n> Note: \`.github/workflows/\` updates were skipped because \`UPSTREAM_SYNC_TOKEN\` is not set."
+            BODY="${BODY}\n\n> Note: \`.github/workflows/\` updates were skipped by default for least-privilege safety; review and copy any workflow changes from the release manually."
           fi
           EXISTING="$(gh pr list --head "$BRANCH" --state open --json number --jq '.[0].number // empty')"
           if [ -n "$EXISTING" ]; then

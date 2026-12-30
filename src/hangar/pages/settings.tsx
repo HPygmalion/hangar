@@ -66,10 +66,10 @@ export function renderSettingsPage(data: SettingsData) {
                     <div class="card"><div class="sec-head"><h2>运行信息</h2></div><div class="sec-body">
                         <div class="info-row"><span class="k">单源 / 单出口节点上限</span><span class="v num">{HANGAR_LIMITS.maxSourceNodes} 个</span></div>
                         <div class="info-row"><span class="k">单份渲染缓存上限</span><span class="v num">{HANGAR_LIMITS.maxRenderedCacheBytes.toLocaleString('en-US')} 字节</span></div>
-                        <div class="info-row"><span class="k">自动刷新预算</span><span class="v num">24 次 / 天</span></div>
+                        <div class="info-row"><span class="k">自动刷新预算</span><span class="v num">{HANGAR_LIMITS.cronDailyRuns} 次 / 天</span></div>
                         <div class="info-row"><span class="k">拉取记录保留</span><span class="v num">90 天</span></div>
                         <div class="info-row"><span class="k">链接轮换提示期</span><span class="v num">7 天（410）</span></div>
-                        <div class="info-row"><span class="k">定时任务</span><span class="v">每小时（Cron）</span></div>
+                        <div class="info-row"><span class="k">定时任务</span><span class="v">每 {HANGAR_LIMITS.cronHeartbeatMinutes} 分钟（Cron）</span></div>
                         <p class="hint">这些限制由部署代码固定，修改需重新发布 Worker。</p>
                     </div></div>
                     <div class="card"><div class="sec-head"><h2>安全</h2></div><div class="sec-body">

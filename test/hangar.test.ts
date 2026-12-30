@@ -835,6 +835,8 @@ describe('Hangar review regressions', () => {
         const sourcesPage = await app.fetch(new Request('http://hangar.test/admin/sources', { headers: { Cookie: cookie } }), env);
         const sourcesHtml = await sourcesPage.text();
         expect(sourcesHtml).toContain('自动刷新预算预计');
+        expect(sourcesHtml).toContain('288 次');
+        expect(sourcesHtml).not.toContain('24 次');
         expect(sourcesHtml).not.toContain('#2A3137');
     });
 

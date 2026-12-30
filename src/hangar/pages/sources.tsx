@@ -9,6 +9,7 @@ import { nowSeconds, type Row } from '../store.js';
 export interface SourcesData {
     sources: Row[];
     budget: number;
+    budgetLimit: number;
     supply: Map<number, string[]>;
     defaultRefreshMinutes: number;
 }
@@ -72,7 +73,7 @@ function showSourceAdded(j){
   const root=document.getElementById('modalRoot');if(!root){location.reload();return}
   const s=j.source||{};const r=j.refresh||{};
   const detail=r.status==='error'?'刷新失败：'+(r.error||'请检查地址'):('已获取 '+(r.nodeCount!==undefined?r.nodeCount:'?')+' 个节点');
-  root.innerHTML='<div class="overlay"><div class="modal" role="dialog" aria-modal="true"><div class="modal-head"><h2>订阅源已添加</h2><button type="button" class="x-btn" data-x aria-label="关闭">✕</button></div><div class="modal-body"><p style="margin:0"><strong>'+esc(String(s.name||''))+'</strong> · '+esc(detail)+'</p>'+(j.overBudget?'<div class="notice warn" style="margin-top:12px"><div class="grow">今日预计自动刷新 '+esc(String(j.dailyBudget))+' 次，已超出 24 次预算，部分刷新将顺延。</div></div>':'')+'</div><div class="modal-foot"><button type="button" class="btn" data-x>查看节点</button><a class="btn primary" href="/admin/outputs/new?sourceId='+esc(String(s.id||''))+'">创建订阅出口</a></div></div></div>';
+  root.innerHTML='<div class="overlay"><div class="modal" role="dialog" aria-modal="true"><div class="modal-head"><h2>订阅源已添加</h2><button type="button" class="x-btn" data-x aria-label="关闭">✕</button></div><div class="modal-body"><p style="margin:0"><strong>'+esc(String(s.name||''))+'</strong> · '+esc(detail)+'</p>'+(j.overBudget?'<div class="notice warn" style="margin-top:12px"><div class="grow">今日预计自动刷新 '+esc(String(j.dailyBudget))+' 次，已超出 '+esc(String(j.dailyBudgetLimit||288))+' 次预算，部分刷新将顺延。</div></div>':'')+'</div><div class="modal-foot"><button type="button" class="btn" data-x>查看节点</button><a class="btn primary" href="/admin/outputs/new?sourceId='+esc(String(s.id||''))+'">创建订阅出口</a></div></div></div>';
   const done=()=>{root.innerHTML='';location.reload()};
   root.querySelectorAll('[data-x]').forEach(el=>el.onclick=done);
   root.querySelector('.overlay').addEventListener('click',e=>{if(e.target.classList.contains('overlay'))done()});
@@ -80,7 +81,7 @@ function showSourceAdded(j){
 `;
 
 export function renderSourcesPage(data: SourcesData) {
-    const { sources, budget, supply, defaultRefreshMinutes } = data;
+    const { sources, budget, budgetLimit, supply, defaultRefreshMinutes } = data;
     const now = nowSeconds();
     const gb = (v: number) => `${(v / 1073741824).toFixed(1)} GiB`;
     return (
@@ -88,7 +89,7 @@ export function renderSourcesPage(data: SourcesData) {
             <div class="page-head">
                 <div>
                     <h1>订阅源</h1>
-                    <p class="lead">自动刷新预算预计 {Math.round(budget * 10) / 10} / 24 次（每日）{budget > 24 ? ' · 已超预算，部分刷新将顺延' : budget > 20 ? ' · 已接近预算上限' : ''}</p>
+                    <p class="lead">自动刷新预算预计 {Math.round(budget * 10) / 10} / {budgetLimit} 次（每日）{budget > budgetLimit ? ' · 已超预算，部分刷新将顺延' : budget > budgetLimit * 0.85 ? ' · 已接近预算上限' : ''}</p>
                 </div>
                 <div class="page-actions"><button type="button" class="btn primary" id="addSourceBtn">{ICONS.plus} 添加订阅源</button></div>
             </div>
