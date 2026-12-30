@@ -146,7 +146,7 @@ export function renderOutputDetailPage(data: OutputDetailData) {
             </section>
 
             <script src="/hangar-qrcode.js"></script>
-            <script dangerouslySetInnerHTML={{ __html: CLIENT_SCRIPT + DETAIL_SCRIPT.replace('__OUT_ID__', String(id)) }} />
+            <script dangerouslySetInnerHTML={{ __html: CLIENT_SCRIPT + DETAIL_SCRIPT.replace('__OUT_ID__', () => String(id)) }} />
         </Shell>
     );
 }

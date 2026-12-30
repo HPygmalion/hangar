@@ -35,7 +35,7 @@ export function renderOutputEditPage(data: OutputEditData) {
     const selectedEnabledNodes = rebindNodes.filter(n => n.sourceId !== undefined && selectedSources.has(n.sourceId));
     const stalePinList: StalePinDetail[] = stalePinDetails(selection, selectedEnabledNodes);
     const nodeSourceIds = new Map(allNodes.map(n => [n.nodeKey, n.sourceId]));
-    const safeJson = (v: unknown) => JSON.stringify(v).replace(/</g, '\\u003c');
+    const safeJson = (v: unknown) => JSON.stringify(v).replace(/</g, '\\u003c').replace(/>/g, '\\u003e').replace(/&/g, '\\u0026').replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
     const editNodesJson = safeJson(allNodes);
     const pinMetaJson = safeJson(selection.pinMeta ?? {});
     const pinsJson = safeJson([...pins]);
@@ -208,14 +208,14 @@ export function renderOutputEditPage(data: OutputEditData) {
             </div>
 
             <script dangerouslySetInnerHTML={{ __html: CLIENT_SCRIPT + EDIT_SCRIPT
-                .replace('__AIRPORT_IDS__', safeJson(airportEnabledIds))
-                .replace('__EDIT_NODES__', editNodesJson)
-                .replace('__PIN_META__', pinMetaJson)
-                .replace('__PINS__', pinsJson)
-                .replace('__INIT_UI_MODE__', safeJson(String(output.userinfo_mode)))
-                .replace('__INIT_UI_SRC__', safeJson(output.userinfo_source_id ? String(output.userinfo_source_id) : ''))
-                .replace('__INIT_QM__', safeJson(String(output.quota_mode)))
-                .replace('__INIT_GIB__', safeJson(initialGiB))
+                .replace('__AIRPORT_IDS__', () => safeJson(airportEnabledIds))
+                .replace('__EDIT_NODES__', () => editNodesJson)
+                .replace('__PIN_META__', () => pinMetaJson)
+                .replace('__PINS__', () => pinsJson)
+                .replace('__INIT_UI_MODE__', () => safeJson(String(output.userinfo_mode)))
+                .replace('__INIT_UI_SRC__', () => safeJson(output.userinfo_source_id ? String(output.userinfo_source_id) : ''))
+                .replace('__INIT_QM__', () => safeJson(String(output.quota_mode)))
+                .replace('__INIT_GIB__', () => safeJson(initialGiB))
             }} />
         </Shell>
     );
@@ -283,7 +283,7 @@ if(stalePinsBox){
   stalePinsBox.addEventListener('click',e=>{const b=e.target.closest('.pin-rebind');if(!b)return;const target=availableEditNodes().find(n=>n.nodeKey===b.dataset.target);if(!target){toast('目标节点当前不可选，请刷新页面');return}selectedPins.delete(b.dataset.stale);selectedPins.add(b.dataset.target);setDirty(true);refreshEditCandidates()});
 }
 const pinSearch=document.getElementById('pinSearch');
-if(pinSearch)pinSearch.addEventListener('input',()=>{const q=pinSearch.value;document.querySelectorAll('.pin-node').forEach(l=>{l.style.opacity=(!q||String(l.dataset.search||'').includes(q))?'1':'0.35'})});
+if(pinSearch)pinSearch.addEventListener('input',()=>{const q=pinSearch.value.toLowerCase();document.querySelectorAll('.pin-node').forEach(l=>{l.style.opacity=(!q||String(l.dataset.search||'').includes(q))?'1':'0.35'})});
 document.querySelectorAll('#selModeSeg button').forEach(b=>b.onclick=()=>{
   document.querySelectorAll('#selModeSeg button').forEach(x=>x.classList.toggle('on',x===b));
   selModeSegValue=b.dataset.mode;
@@ -335,7 +335,7 @@ function syncQuotaUI(){
 }
 document.querySelectorAll('#userinfoSeg button').forEach(b=>b.onclick=()=>{uiMode=b.dataset.ui;setDirty(true);syncQuotaUI()});
 document.querySelectorAll('#quotaSeg button').forEach(b=>b.onclick=()=>{quotaModeVal=b.dataset.qm;setDirty(true);syncQuotaUI()});
-document.getElementById('userinfoSource').addEventListener('change',e=>{uiSource=e.target.value;setDirty(true)});
+document.getElementById('userinfoSource').addEventListener('change',e=>{uiSource=e.target.value;setDirty(true);syncQuotaUI()});
 document.querySelectorAll('.src-check').forEach(x=>x.onchange=()=>{setDirty(true);syncQuotaUI();refreshEditCandidates()});
 document.querySelectorAll('main input, main select, main textarea').forEach(el=>{
   el.addEventListener('input',()=>setDirty(true));

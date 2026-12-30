@@ -121,7 +121,7 @@ export function renderTemplatesPage(data: TemplatesData) {
                 </div>
             </div>
 
-            <script type="application/json" id="tplData" dangerouslySetInnerHTML={{ __html: JSON.stringify({ templates, outputs, catalog }).replace(/</g, '\\u003c') }} />
+            <script type="application/json" id="tplData" dangerouslySetInnerHTML={{ __html: JSON.stringify({ templates, outputs, catalog }).replace(/</g, '\\u003c').replace(/>/g, '\\u003e').replace(/&/g, '\\u0026').replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029') }} />
             <script dangerouslySetInnerHTML={{ __html: CLIENT_SCRIPT + TEMPLATE_PAGE_SCRIPT }} />
         </Shell>
     );

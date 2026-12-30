@@ -208,7 +208,7 @@ export function renderNewOutputPage(data: OutputNewData) {
             </div>
 
             <script src="/hangar-qrcode.js"></script>
-            <script type="application/json" id="wizData" dangerouslySetInnerHTML={{ __html: JSON.stringify({ sources: srcLite, templates: tplLite, catalog, defaults, clone }).replace(/</g, '\\u003c') }} />
+            <script type="application/json" id="wizData" dangerouslySetInnerHTML={{ __html: JSON.stringify({ sources: srcLite, templates: tplLite, catalog, defaults, clone }).replace(/</g, '\\u003c').replace(/>/g, '\\u003e').replace(/&/g, '\\u0026').replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029') }} />
             <script dangerouslySetInnerHTML={{ __html: CLIENT_SCRIPT + SOURCE_DRAWER_SCRIPT + WIZARD_SCRIPT }} />
         </Shell>
     );
@@ -220,7 +220,7 @@ const sourcesState=W.sources||[];const templatesState=W.templates||[];const cata
 const airportEnabledIds=new Set(sourcesState.filter(s=>s.kind==='airport'&&s.enabled).map(s=>s.id));
 const FORMAT_NAMES={clash:'Clash / Mihomo',singbox:'Sing-box',surge:'Surge',v2ray:'V2Ray Base64'};
 let step=1;let format=defaults.default_format||'clash';let selMode='all';
-let uiMode='none';let quotaModeVal='none';let nodesPool=[];let pinsChecked=new Set();
+let uiMode='none';let uiSource='';let quotaModeVal='none';let nodesPool=[];let pinsChecked=new Set();
 let dryResult=null;let dryTimer=null;let poolLoaded=false;
 const $=id=>document.getElementById(id);
 function checkedSourceIds(){return [...document.querySelectorAll('.src-check:checked')].map(x=>Number(x.value))}
@@ -286,11 +286,19 @@ function syncUserinfoOptions(){
     if(s.kind!=='airport'||!s.enabled||!selected.has(String(s.id)))continue;
     const o=document.createElement('option');o.value=String(s.id);o.textContent=s.name;sel.appendChild(o);
   }
+  // Retain an existing/cloned binding even when its airport is disabled
+  // or currently unselected; never silently substitute another airport.
+  if(uiSource&&![...sel.options].some(o=>o.value===String(uiSource))){
+    const b=sourceById(uiSource);
+    if(b){const o=document.createElement('option');o.value=String(b.id);o.textContent=b.name+(b.enabled?'':'（已停用）');sel.appendChild(o)}
+  }
+  if(sel.value)uiSource=sel.value;
+  else if(uiSource&&[...sel.options].some(o=>o.value===String(uiSource)))sel.value=String(uiSource);
   if(quotaModeVal==='upstream'){
     uiMode='pinned';
-    if(!sel.value||![...sel.options].some(o=>o.value===sel.value)){const first=sel.options[1];if(first)sel.value=first.value}
+    if(!sel.value&&!uiSource){const first=sel.options[1];if(first)sel.value=first.value}
+    if(sel.value)uiSource=sel.value;
   }
-  if(sel.value&&![...sel.options].some(o=>o.value===sel.value))sel.value='';
 }
 function syncQuotaUI(){
   document.querySelectorAll('#userinfoSeg button').forEach(b=>b.classList.toggle('on',b.dataset.ui===uiMode));
@@ -424,10 +432,14 @@ $('addSourceInWiz').onclick=()=>openAddSourceDrawer({
   defaultRefreshMinutes:defaults.default_refresh_minutes!=null?defaults.default_refresh_minutes:360,
   onDone(j){
     const s=j.source||{};const id=Number(s.id||0);
-    const entry={id,name:String(s.name||'新订阅源'),kind:String(s.kind||'airport'),enabled:true,node_count:Number(s.node_count!==undefined?s.node_count:(j.refresh?j.refresh.nodeCount||0:0)),state:'ok'};
-    sourcesState.push(entry);airportEnabledIds.add(id);
+    const rst=j.refresh&&j.refresh.status?j.refresh.status:'ok';
+    const entryState=rst==='error'?'refresh_failed':rst==='pending_review'?'pending_review':'ok';
+    const stateLabels={ok:'正常',refresh_failed:'刷新失败',pending_review:'快照待确认'};
+    const entry={id,name:String(s.name||'新订阅源'),kind:String(s.kind||'airport'),enabled:s.enabled!==0,node_count:Number(s.node_count!==undefined?s.node_count:(j.refresh?j.refresh.nodeCount||0:0)),state:entryState};
+    sourcesState.push(entry);
+    if(entry.kind==='airport'&&entry.enabled&&entryState==='ok')airportEnabledIds.add(id);
     const label=document.createElement('label');label.className='sp on';label.dataset.srcCard=String(id);
-    label.innerHTML='<input type="checkbox" class="src-check" value="'+id+'" checked><span style="flex:1"><strong>'+esc(entry.name)+'</strong><span class="muted small-text" style="display:block">正常 · '+entry.node_count+' 个节点</span></span>';
+    label.innerHTML='<input type="checkbox" class="src-check" value="'+id+'" checked><span style="flex:1"><strong>'+esc(entry.name)+'</strong><span class="muted small-text" style="display:block">'+esc(stateLabels[entryState]||entryState)+' · '+entry.node_count+' 个节点</span></span>';
     const list=$('srcPickList');const empty=list.querySelector('p');if(empty)empty.remove();
     list.appendChild(label);
     label.querySelector('.src-check').onchange=()=>{setDirty(true);syncSrcCardsWiz();syncQuotaUI();renderPinPool();updateSummary();scheduleDryRun()};
@@ -508,7 +520,7 @@ $('tplAdjustBtn').onclick=()=>{
 // quota / userinfo
 document.querySelectorAll('#userinfoSeg button').forEach(b=>b.onclick=()=>{uiMode=b.dataset.ui;setDirty(true);syncQuotaUI()});
 document.querySelectorAll('#quotaSeg button').forEach(b=>b.onclick=()=>{quotaModeVal=b.dataset.qm;setDirty(true);syncQuotaUI()});
-$('userinfoSource').addEventListener('change',()=>{setDirty(true);updateSummary()});
+$('userinfoSource').addEventListener('change',e=>{uiSource=e.target.value;setDirty(true);updateSummary()});
 ['quotaLimit','quotaPeriod','quotaGiB','outName'].forEach(id=>{const el=$(id);if(el)el.addEventListener('input',()=>{setDirty(true);updateSummary()})});
 $('nodeDetailBtn').onclick=()=>{
   const nodes=matchedNodes();
@@ -538,7 +550,7 @@ $('nodeDetailBtn').onclick=()=>{
     if(sel.keyword!==undefined)$('kwInclude').value=sel.keyword||'';
     if(sel.excludeKeyword!==undefined)$('kwExclude').value=sel.excludeKeyword||'';
     if(Array.isArray(sel.pins))sel.pins.forEach(p=>pinsChecked.add(p));
-    quotaModeVal=clone.quotaMode||'none';uiMode=clone.userinfoMode||'none';
+    quotaModeVal=clone.quotaMode||'none';uiMode=clone.userinfoMode||'none';uiSource=clone.userinfoSourceId?String(clone.userinfoSourceId):'';
     if(clone.quotaLimit!==null&&clone.quotaLimit!==undefined)$('quotaLimit').value=String(clone.quotaLimit);
     if(clone.quotaPeriod)$('quotaPeriod').value=clone.quotaPeriod;
     if(clone.quotaLimitBytes)$('quotaGiB').value=String(clone.quotaLimitBytes/1073741824);

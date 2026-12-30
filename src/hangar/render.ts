@@ -78,8 +78,8 @@ function droppedFrom(
 // Types each client format can actually load. Builders pass unknown types
 // through (Clash) or keep them in outbounds (Sing-box), which would make
 // stats claim success for configs the client rejects wholesale.
-const CLASH_SUPPORTED = new Set(['shadowsocks', 'ssr', 'vmess', 'vless', 'trojan', 'anytls', 'hysteria', 'hysteria2', 'tuic', 'socks5', 'socks', 'http', 'https', 'snell', 'ssh']);
-const SINGBOX_SUPPORTED = new Set(['shadowsocks', 'vmess', 'vless', 'trojan', 'anytls', 'hysteria', 'hysteria2', 'tuic', 'socks', 'http', 'shadowtls']);
+const CLASH_SUPPORTED = new Set(['shadowsocks', 'vmess', 'vless', 'trojan', 'hysteria2', 'tuic', 'anytls']);
+const SINGBOX_SUPPORTED = new Set(['shadowsocks', 'vmess', 'vless', 'trojan', 'anytls', 'hysteria2', 'tuic', 'socks', 'http', 'https', 'hysteria', 'wireguard', 'tor', 'ssh', 'naive']);
 
 function supportedExportedNames(
     input: Array<Record<string, unknown>>,

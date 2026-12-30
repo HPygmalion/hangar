@@ -188,7 +188,7 @@ export function renderSourceDetailPage(data: SourceDetailData) {
             </div>
 
             {isPending && (
-                <script type="application/json" id="diffData" dangerouslySetInnerHTML={{ __html: diffJson.replace(/</g, '\\u003c') }} />
+                <script type="application/json" id="diffData" dangerouslySetInnerHTML={{ __html: diffJson.replace(/</g, '\\u003c').replace(/>/g, '\\u003e').replace(/&/g, '\\u0026').replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029') }} />
             )}
             <script dangerouslySetInnerHTML={{ __html: CLIENT_SCRIPT + `
 const srcId=${Number(source.id)};
@@ -317,7 +317,7 @@ async function openSnapshot(){
   const affected=${safeJson(affectedOutputs.map(o => o.name))};
   const d=openDrawer('确认节点变化',\`
     <div class="notice warn"><div class="grow">当前 \${oldCount} 个节点，候选快照 \${newCount} 个。确认前继续使用原节点，机场用量独立更新。</div></div>
-    <div class="diag-row"><span class="k">受影响出口</span><span class="v">\${affected.length ? affected.join('、') : '暂无'}</span></div>
+    <div class="diag-row"><span class="k">受影响出口</span><span class="v">\${affected.length ? affected.map(x => esc(x)).join('、') : '暂无'}</span></div>
     <div class="diag-row"><span class="k">将移除节点</span><span class="v">\${dropped} 个</span></div>
   \`, '<button type="button" class="btn" id="snapDiscard">丢弃，保留旧节点</button><button type="button" class="btn primary" id="snapAccept">接受新快照</button>');
   if(!d)return;

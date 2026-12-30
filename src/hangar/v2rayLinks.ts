@@ -79,7 +79,7 @@ function pluginParam(node: AnyNode): string | undefined {
         if (uri) parts.push(`obfs-uri=${escapeSip003(uri)}`);
         return parts.join(';');
     }
-    const opts = entries.map(([k, v]) => (v === true ? k : `${k}=${escapeSip003(v)}`)).join(';');
+    const opts = entries.filter(([, v]) => v !== false).map(([k, v]) => (v === true ? k : `${k}=${escapeSip003(v)}`)).join(';');
     return opts ? `${plugin};${opts}` : plugin;
 }
 

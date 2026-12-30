@@ -3477,3 +3477,65 @@ describe('Astra review round 2 regressions', () => {
         expect(Number(saved.output.userinfo_source_id)).toBe(airportId);
     });
 });
+
+describe('Astra review round 3 regressions', () => {
+    it('v2ray-plugin boolean false options are omitted instead of exported as strings', async () => {
+        const { proxyToShareLink } = await import('../src/hangar/v2rayLinks.js');
+        const { parseSubscriptionText } = await import('../src/hangar/refresh.js');
+        const link = proxyToShareLink({
+            type: 'shadowsocks', tag: 'SS-vp', server: '1.2.3.4', server_port: 8389,
+            method: 'aes-128-gcm', password: 'pw', plugin: 'v2ray-plugin',
+            plugin_opts: { mode: 'websocket', host: 'a.com', path: '/ws', tls: false, mux: false },
+        } as never);
+        expect(link).toBeTruthy();
+        expect(link).not.toContain('tls%3Dfalse');
+        expect(link).not.toContain('mux%3Dfalse');
+        const proxies = await parseSubscriptionText(link!);
+        const ss = proxies.find(p => p.type === 'shadowsocks');
+        const opts = (ss?.plugin_opts ?? {}) as Record<string, unknown>;
+        expect(opts.host).toBe('a.com');
+        expect(opts.tls).toBeUndefined();
+        expect(opts.mux).toBeUndefined();
+    });
+
+    it('edit page embeds node JSON literally when names contain dollar patterns', async () => {
+        await resetDb();
+        const database = db();
+        const app = createHangarApp();
+        const env = hangarEnv();
+        const cookie = await loginCookie(app);
+        const nodes = (await makeNodes('HK', 1)).map(n => ({ ...n, name: 'HK $& $$ X' }));
+        const sourceId = await insertSourceRow(database, { name: 'Dollar source', nodes });
+        const token = randomToken('hgr_');
+        const output = await createOutput(database, await sha256Hex(token), token.slice(-4), {
+            name: 'Dollar out', format: 'clash', selection: { sources: [sourceId], mode: 'all' },
+            policyTemplateId: await defaultTemplateId(database), quotaMode: 'none', quotaPeriod: 'monthly',
+            quotaLimit: null, quotaLimitBytes: null, userinfoMode: 'none', userinfoSourceId: null,
+        });
+        const html = await (await app.fetch(new Request(`http://hangar.test/admin/outputs/${output.id}/edit`, { headers: { Cookie: cookie } }), env)).text();
+        expect(html).not.toContain('HK __EDIT_NODES__ X');
+        expect(html).not.toContain('HK $ X');
+        expect(html).toContain('$&');
+    });
+
+    it('newly enabling upstream soft limit on a disabled bound airport is rejected', async () => {
+        await resetDb();
+        const database = db();
+        const app = createHangarApp();
+        const env = hangarEnv();
+        const cookie = await loginCookie(app);
+        const headers = { 'Content-Type': 'application/json', Cookie: cookie };
+        const nodeSourceId = await insertSourceRow(database, { name: 'Up nodes', nodes: await makeNodes('HK', 1) });
+        const airportId = await insertSourceRow(database, { name: 'Up airport', kind: 'airport', nodes: await makeNodes('JP', 1) });
+        const created = await (await app.fetch(new Request('http://hangar.test/admin/api/outputs', {
+            method: 'POST', headers,
+            body: JSON.stringify({ name: 'Up out', format: 'clash', selection: { sources: [nodeSourceId, airportId], mode: 'all' }, policyTemplateId: await defaultTemplateId(database), quotaMode: 'none', userinfoMode: 'pinned', userinfoSourceId: airportId }),
+        }), env)).json() as { output: { id: number; version: number } };
+        await database.prepare('UPDATE sources SET enabled = 0 WHERE id = ?').bind(airportId).run();
+        const put = await app.fetch(new Request(`http://hangar.test/admin/api/outputs/${created.output.id}`, {
+            method: 'PUT', headers,
+            body: JSON.stringify({ version: created.output.version, quotaMode: 'upstream', quotaLimitBytes: 1073741824, userinfoMode: 'pinned', userinfoSourceId: airportId }),
+        }), env);
+        expect(put.status).toBe(400);
+    });
+});
