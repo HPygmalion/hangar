@@ -1286,7 +1286,7 @@ export function createHangarApp(deps: { fetchText?: typeof safeFetchText } = {})
             'Content-Type': contentType,
             'Cache-Control': 'no-store',
             'X-Hangar-Cache': cachePath,
-            ...buildSubscriptionNameHeaders(String(output.name ?? ''), format),
+            ...buildSubscriptionNameHeaders(String(output.name ?? '')),
         };
         if (userinfo) headers['subscription-userinfo'] = userinfo;
         const rawGroups = format === 'v2ray' ? [] : format === 'clash' ? parseClashGroups(text) : format === 'singbox' ? parseSingboxGroups(text) : parseSurgeGroups(text);
@@ -1458,7 +1458,7 @@ export function createHangarApp(deps: { fetchText?: typeof safeFetchText } = {})
         c.header('X-Hangar-Cache', result.cachePath);
         if (result.subscriptionUserinfo) c.header('subscription-userinfo', result.subscriptionUserinfo);
         if (result.status === 200 && result.subscriptionName) {
-            for (const [k, v] of Object.entries(buildSubscriptionNameHeaders(result.subscriptionName, result.format ?? 'v2ray'))) {
+            for (const [k, v] of Object.entries(buildSubscriptionNameHeaders(result.subscriptionName))) {
                 c.header(k, v);
             }
         }

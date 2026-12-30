@@ -33,20 +33,12 @@ function utf8ToBase64(text: string): string {
     return btoa(binary);
 }
 
-function formatExtension(format: OutputFormat): string {
-    if (format === 'clash') return 'yaml';
-    if (format === 'singbox') return 'json';
-    if (format === 'surge') return 'conf';
-    return 'txt';
-}
-
-export function buildSubscriptionNameHeaders(name: string | undefined, format: OutputFormat): Record<string, string> {
+export function buildSubscriptionNameHeaders(name: string | undefined): Record<string, string> {
     const cleaned = String(name ?? '').replace(/[\x00-\x1F\x7F]+/g, ' ').trim();
     if (!cleaned) return {};
-    const ext = formatExtension(format);
     const ascii = cleaned.replace(/[^\x20-\x7E]/g, '').replace(/["\\;]/g, '').trim() || 'subscription';
     return {
-        'Content-Disposition': `attachment; filename="${ascii}.${ext}"; filename*=UTF-8''${encodeURIComponent(cleaned)}.${ext}`,
+        'Content-Disposition': `attachment; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(cleaned)}`,
         'profile-title': `base64:${utf8ToBase64(cleaned)}`,
     };
 }

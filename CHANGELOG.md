@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.1.1
+
+- 补齐 `COUNTRY_DATA` 缺失的两位国家代码，`DE` 等节点可正确归入国家分组。
+- 订阅响应头 `Content-Disposition` 仅下发出口名称，不再附加 `.yaml` 等格式后缀，避免 Clash Verge 卡片标题带扩展名。
+
 ## 1.1.0
 
 - 独立重写协议解析、订阅导入、规则生成和 Clash / sing-box / Surge 配置构建层。

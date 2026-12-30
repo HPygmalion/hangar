@@ -11,7 +11,7 @@ import {
     claimRenderAndRotatePrev, createOutput, createTemplate, getPrevCache, listSources, quotaCount,
     tryConsumeQuota, updateOutputRenderCas, updateSourceWithClaimAndInvalidateOutputs, updateTemplate, type Row,
 } from '../src/hangar/store.js';
-import { handleSubPull } from '../src/hangar/gateway.js';
+import { buildSubscriptionNameHeaders, handleSubPull } from '../src/hangar/gateway.js';
 import { acceptPendingSource, refreshSource, runScheduledRefresh } from '../src/hangar/refresh.js';
 import { randomToken } from '../src/hangar/crypto.js';
 import type { D1DatabaseLike, D1PreparedStatement, HangarEnv, NormalizedNode } from '../src/hangar/types.js';
@@ -878,8 +878,13 @@ describe('Hangar review regressions', () => {
         await database.prepare('UPDATE outputs SET name = ? WHERE id = ?').bind('自建优选', Number(output.id)).run();
         const pull = await app.fetch(new Request(`http://hangar.test/sub/${token}`), env);
         expect(pull.status).toBe(200);
-        expect(pull.headers.get('content-disposition')).toContain(`filename*=UTF-8''${encodeURIComponent('自建优选')}.yaml`);
+        expect(pull.headers.get('content-disposition')).toBe(`attachment; filename="subscription"; filename*=UTF-8''${encodeURIComponent('自建优选')}`);
+        expect(pull.headers.get('content-disposition')).not.toContain('.yaml');
         expect(pull.headers.get('profile-title')).toBe(`base64:${btoa(String.fromCharCode(...new TextEncoder().encode('自建优选')))}`);
+        expect(buildSubscriptionNameHeaders('Cloudflare')).toEqual({
+            'Content-Disposition': `attachment; filename="Cloudflare"; filename*=UTF-8''Cloudflare`,
+            'profile-title': `base64:${btoa('Cloudflare')}`,
+        });
 
         const previewRes = await app.fetch(new Request('http://hangar.test/admin/api/templates/preview', {
             method: 'POST',

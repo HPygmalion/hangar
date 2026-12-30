@@ -13,7 +13,7 @@ import { parseVless } from '../src/parsers/protocols/vlessParser.js';
 import { parseVmess } from '../src/parsers/protocols/vmessParser.js';
 import { parseShadowsocks } from '../src/parsers/protocols/shadowsocksParser.js';
 import { parseClashYaml, parseSingboxJson, parseSurgeIni } from '../src/parsers/subscription/subscriptionContentParser.js';
-import { decodeBase64, encodeBase64, parseCountryFromNodeName, tryDecodeSubscriptionLines } from '../src/utils.js';
+import { COUNTRY_DATA, decodeBase64, encodeBase64, groupProxiesByCountry, parseCountryFromNodeName, tryDecodeSubscriptionLines } from '../src/utils.js';
 
 const decode = (text: string): Record<string, any> => yaml.load(text) as Record<string, any>;
 const ss = 'ss://YWVzLTI1Ni1nY206cGFzcw@hk.example.com:8388#HK-01';
@@ -31,6 +31,26 @@ describe('clean implementation primitives', () => {
         expect(parseCountryFromNodeName('印度尼西亚节点')?.code).toBe('ID');
         expect(parseCountryFromNodeName('plus-node')).toBeNull();
         expect(parseCountryFromNodeName('VJP123')).toBeNull();
+    });
+
+    it('recognizes two-letter country codes and groups DE nodes under Germany', () => {
+        for (const [code, info] of Object.entries(COUNTRY_DATA)) {
+            expect(info.aliases).toContain(code);
+        }
+        expect(parseCountryFromNodeName('优选2 | DE | 3.78.97.64:443')).toMatchObject({ code: 'DE', name: 'Germany', emoji: '🇩🇪' });
+        expect(parseCountryFromNodeName('DE-01')?.code).toBe('DE');
+        expect(parseCountryFromNodeName('FR-01')?.code).toBe('FR');
+        expect(parseCountryFromNodeName('node')).toBeNull();
+        expect(parseCountryFromNodeName('mode')).toBeNull();
+        const grouped = groupProxiesByCountry(['优选2 | DE | 3.78.97.64:443']);
+        expect(grouped.Germany).toMatchObject({ emoji: '🇩🇪', proxies: ['优选2 | DE | 3.78.97.64:443'] });
+    });
+
+    it('groups renamed DE nodes into the Germany group when building Clash config', async () => {
+        const link = 'ss://YWVzLTI1Ni1nY206cGFzcw@de.example.com:8388#' + encodeURIComponent('优选2 | DE | 3.78.97.64:443');
+        const text = await new ClashConfigBuilder(link, 'minimal', [], null, 'zh-CN', 'clash.meta', true).build();
+        const config = decode(text);
+        expect(config['proxy-groups'].find((g: any) => g.name === '🇩🇪 Germany')?.proxies).toEqual(['优选2 | DE | 3.78.97.64:443']);
     });
 
     it('round-trips a SIP003 plugin into Clash option keys', () => {
