@@ -79,7 +79,12 @@ function pluginParam(node: AnyNode): string | undefined {
         if (uri) parts.push(`obfs-uri=${escapeSip003(uri)}`);
         return parts.join(';');
     }
-    const opts = entries.filter(([, v]) => v !== false).map(([k, v]) => (v === true ? k : `${k}=${escapeSip003(v)}`)).join(';');
+    // Boolean false omits the flag generally, except mux: sing-box treats
+    // an omitted mux as mux=1 (on), so false must be spelled mux=0.
+    const opts = entries
+        .filter(([k, v]) => !(v === false && k !== 'mux'))
+        .map(([k, v]) => (k === 'mux' && v === false ? 'mux=0' : v === true ? k : `${k}=${escapeSip003(v)}`))
+        .join(';');
     return opts ? `${plugin};${opts}` : plugin;
 }
 

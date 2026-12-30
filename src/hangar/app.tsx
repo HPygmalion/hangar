@@ -1072,7 +1072,7 @@ export function createHangarApp(deps: { fetchText?: typeof safeFetchText } = {})
         }
         const bindingUnchanged = nextUserinfoMode === String(existing.userinfo_mode)
             && String(nextSource ?? '') === String(existing.userinfo_source_id ?? '')
-            && nextQuotaMode === String(existing.quota_mode);
+            && !(nextQuotaMode === 'upstream' && String(existing.quota_mode) !== 'upstream');
         const boundStillSelected = !nextSource || nextSourceIds.includes(nextSource);
         if (selectionChanged || userinfoChanged || body.quotaMode !== undefined) {
             // An unchanged binding to a since-disabled airport is valid

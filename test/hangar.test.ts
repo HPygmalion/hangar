@@ -3495,7 +3495,7 @@ describe('Astra review round 3 regressions', () => {
         const opts = (ss?.plugin_opts ?? {}) as Record<string, unknown>;
         expect(opts.host).toBe('a.com');
         expect(opts.tls).toBeUndefined();
-        expect(opts.mux).toBeUndefined();
+        expect(opts.mux).toBe('0');
     });
 
     it('edit page embeds node JSON literally when names contain dollar patterns', async () => {
@@ -3537,5 +3537,54 @@ describe('Astra review round 3 regressions', () => {
             body: JSON.stringify({ version: created.output.version, quotaMode: 'upstream', quotaLimitBytes: 1073741824, userinfoMode: 'pinned', userinfoSourceId: airportId }),
         }), env);
         expect(put.status).toBe(400);
+    });
+});
+
+describe('Astra/Antigravity round 4 regressions', () => {
+    it('v2ray-plugin mux=false exports as mux=0, other false flags omitted', async () => {
+        const { proxyToShareLink } = await import('../src/hangar/v2rayLinks.js');
+        const link = proxyToShareLink({
+            type: 'shadowsocks', tag: 'SS-vp', server: '1.2.3.4', server_port: 8389,
+            method: 'aes-128-gcm', password: 'pw', plugin: 'v2ray-plugin',
+            plugin_opts: { mode: 'websocket', host: 'a.com', tls: false, mux: false },
+        } as never);
+        expect(link).toContain('mux%3D0');
+        expect(link).not.toContain('tls%3Dfalse');
+        expect(link).not.toContain('mux%3Dfalse');
+    });
+
+    it('sing-box stats drop types the builder cannot emit validly (shadowtls/wireguard/https)', async () => {
+        const { renderWithStats } = await import('../src/hangar/render.js');
+        const mk = (type: string, tag: string): NormalizedNode => ({
+            name: tag, country: 'HK', nodeKey: tag.repeat(8), matchIndex: tag.repeat(8),
+            proxy: { type, tag, server: 'x.example.com', server_port: 443 } as NormalizedNode['proxy'],
+        });
+        const template = { base_preset: 'balanced', selected_rules_json: null, group_by_country: true, auto_select: true, custom_rules_json: '[]' };
+        const nodes = [...await makeNodes('HK', 1), mk('shadowtls', 'ST-1'), mk('wireguard', 'WG-1'), mk('https', 'HS-1')];
+        const stats = await renderWithStats(nodes, template, 'singbox');
+        expect(stats.exported).toBe(1);
+        expect(stats.dropped.map(d => d.name).sort()).toEqual(['HS-1', 'ST-1', 'WG-1']);
+        expect(stats.text).not.toContain('WG-1');
+    });
+
+    it('closing upstream soft limit with a disabled bound airport is not blocked', async () => {
+        await resetDb();
+        const database = db();
+        const app = createHangarApp();
+        const env = hangarEnv();
+        const cookie = await loginCookie(app);
+        const headers = { 'Content-Type': 'application/json', Cookie: cookie };
+        const nodeSourceId = await insertSourceRow(database, { name: 'Down nodes', nodes: await makeNodes('HK', 1) });
+        const airportId = await insertSourceRow(database, { name: 'Down airport', kind: 'airport', nodes: await makeNodes('JP', 1) });
+        const created = await (await app.fetch(new Request('http://hangar.test/admin/api/outputs', {
+            method: 'POST', headers,
+            body: JSON.stringify({ name: 'Down out', format: 'clash', selection: { sources: [nodeSourceId, airportId], mode: 'all' }, policyTemplateId: await defaultTemplateId(database), quotaMode: 'upstream', quotaLimitBytes: 1073741824, userinfoMode: 'pinned', userinfoSourceId: airportId }),
+        }), env)).json() as { output: { id: number; version: number } };
+        await database.prepare('UPDATE sources SET enabled = 0 WHERE id = ?').bind(airportId).run();
+        const put = await app.fetch(new Request(`http://hangar.test/admin/api/outputs/${created.output.id}`, {
+            method: 'PUT', headers,
+            body: JSON.stringify({ version: created.output.version, quotaMode: 'none', quotaLimitBytes: null, userinfoMode: 'pinned', userinfoSourceId: airportId }),
+        }), env);
+        expect(put.status).toBe(200);
     });
 });

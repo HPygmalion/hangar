@@ -168,7 +168,7 @@ const b2=document.getElementById('addSourceBtnEmpty');if(b2)b2.onclick=openAdd;
 const seg=document.getElementById('srcFilterSeg');const search=document.getElementById('srcSearch');
 function applySrcFilter(){
   const f=seg?seg.querySelector('button.on').dataset.filter:'all';
-  const q=(search?search.value:'').replace();
+  const q=(search?search.value:'').toLowerCase();
   let visible=0;
   document.querySelectorAll('#srcList .entity-card').forEach(card=>{
     const okF=f==='all'||(f==='todo'?card.dataset.todo==='1':card.dataset.kind===f);

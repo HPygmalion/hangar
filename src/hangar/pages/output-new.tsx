@@ -258,7 +258,7 @@ function matchedNodes(){
 function renderPinPool(){
   const box=$('pinPool');const pool=poolNodes();const prevChecked=new Set(pinsChecked);
   const q=($('pinSearch')?$('pinSearch').value:'');
-  if(!pool.length){box.innerHTML='<p class="muted" style="padding:14px">所选来源暂无可选节点。</p>';return}
+  if(!pool.length){box.innerHTML='<p class="muted" style="padding:14px">所选来源暂无可选节点。</p>';renderWizStalePins();return}
   box.innerHTML=pool.map(n=>{
     const dim=q&&!String(n.name+' '+n.proto+' '+n.sourceName+' '+n.country).toLowerCase().includes(q.toLowerCase())?' style="opacity:.35"':'';
     return '<label class="node-row" data-nodekey="'+esc(n.nodeKey)+'"'+dim+'><input type="checkbox" class="pin-check" value="'+esc(n.nodeKey)+'"'+(prevChecked.has(n.nodeKey)?' checked':'')+' /><span class="grow">'+esc(n.name)+'</span><span class="muted small-text">'+esc(n.sourceName)+' · '+esc(n.proto)+'</span></label>';
