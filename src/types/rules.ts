@@ -36,12 +36,10 @@ export interface GeneratedRule {
 
 export type RuleInput = Partial<GeneratedRule> & { outbound: string };
 export type GroupCustomRule = Pick<CustomRule, 'name'> & Partial<CustomRule>;
-
 export interface RuleSetDefinition {
     tag: string;
     type: 'remote';
     format: 'binary';
     url: string;
 }
-
 export type SelectedRules = string | string[] | null | undefined;

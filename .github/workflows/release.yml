@@ -65,6 +65,7 @@ jobs:
             dist/release/migrations.txt \
             dist/release/migrations.tar.gz \
             dist/release/SHA256SUMS \
+            dist/release/THIRD_PARTY_NOTICES.md \
             --clobber
 
       - name: Save artifacts

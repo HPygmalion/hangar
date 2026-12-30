@@ -1,11 +1,8 @@
-name: Client Compatibility
+name: Generated Client Configs
 
-# Loads Hangar's generated configs in real clients. Unit tests cannot catch a
-# config that a client refuses to load, which is how most regressions shipped.
 on:
   push:
-    branches:
-      - main
+    branches: [main]
   pull_request:
   schedule:
     - cron: '0 3 * * 1'
@@ -13,8 +10,12 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: client-compat-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  check:
+  validate:
     name: ${{ matrix.client }} ${{ matrix.version }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -23,46 +24,52 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { client: sing-box, version: 1.14.4, experimental: false }
-          - { client: mihomo, version: 1.19.34, experimental: false }
-          - { client: sing-box, version: latest, experimental: true }
+          - client: sing-box
+            version: 1.14.4
+            experimental: false
+          - client: mihomo
+            version: 1.19.34
+            experimental: false
+          - client: sing-box
+            version: latest
+            experimental: true
     env:
       CLIENT: ${{ matrix.client }}
       VERSION: ${{ matrix.version }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
 
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: '22'
           cache: npm
 
-      - name: Install locked dependencies
+      - name: Install dependencies
         run: npm ci
 
-      - name: Download ${{ matrix.client }} ${{ matrix.version }}
+      - name: Fetch client binary
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          BIN="$RUNNER_TEMP/client"
-          case "$CLIENT" in
-            sing-box)
-              if [ "$VERSION" = latest ]; then
-                VERSION=$(gh release list -R SagerNet/sing-box --limit 1 --json tagName -q '.[0].tagName')
-                VERSION=${VERSION#v}
-              fi
-              gh release download "v$VERSION" -R SagerNet/sing-box -p "sing-box-$VERSION-linux-amd64.tar.gz" -O - \
-                | tar xz -O "sing-box-$VERSION-linux-amd64/sing-box" > "$BIN"
-              ;;
-            mihomo)
-              gh release download "v$VERSION" -R MetaCubeX/mihomo -p "mihomo-linux-amd64-v$VERSION.gz" -O - \
-                | gunzip > "$BIN"
-              ;;
-          esac
-          chmod +x "$BIN"
+          binary="$RUNNER_TEMP/client"
+          if [ "$CLIENT" = 'sing-box' ]; then
+            if [ "$VERSION" = 'latest' ]; then
+              VERSION="$(gh api repos/SagerNet/sing-box/releases/latest --jq '.tag_name' | sed 's/^v//')"
+            fi
+            archive="$RUNNER_TEMP/sing-box.tar.gz"
+            gh release download "v$VERSION" -R SagerNet/sing-box -p "sing-box-$VERSION-linux-amd64.tar.gz" -O "$archive"
+            tar -xzf "$archive" -O "sing-box-$VERSION-linux-amd64/sing-box" > "$binary"
+          else
+            archive="$RUNNER_TEMP/mihomo.gz"
+            gh release download "v$VERSION" -R MetaCubeX/mihomo -p "mihomo-linux-amd64-v$VERSION.gz" -O "$archive"
+            gunzip -c "$archive" > "$binary"
+          fi
+          chmod +x "$binary"
 
-      - name: Check generated configs
+      - name: Validate generated configurations
         run: npm run check:clients -- "$CLIENT" "$RUNNER_TEMP/client"

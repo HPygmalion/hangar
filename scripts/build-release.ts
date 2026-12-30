@@ -7,6 +7,7 @@ import { MIGRATION_SQL } from '../src/hangar/schema.js';
 const ROOT = process.cwd();
 const OUT_DIR = path.join(ROOT, 'dist', 'release');
 const MIGRATIONS_DIR = path.join(ROOT, 'migrations');
+const THIRD_PARTY_NOTICES = path.join(ROOT, 'THIRD_PARTY_NOTICES.md');
 
 rmSync(OUT_DIR, { recursive: true, force: true });
 mkdirSync(path.join(OUT_DIR, 'migrations'), { recursive: true });
@@ -65,6 +66,12 @@ await build({
     logLevel: 'warning',
 });
 
+// Embed third-party license notices in the standalone production bundle.
+const workerPath = path.join(OUT_DIR, 'worker.js');
+const noticeText = readFileSync(THIRD_PARTY_NOTICES, 'utf8').replace(/\*\//g, '* /');
+writeFileSync(workerPath, `/*!\n${noticeText}\n*/\n${readFileSync(workerPath, 'utf8')}`, 'utf8');
+copyFileSync(THIRD_PARTY_NOTICES, path.join(OUT_DIR, 'THIRD_PARTY_NOTICES.md'));
+
 // 2. Build bootstrap.sql from canonical schema + seed templates + d1_migrations records.
 const migrationFiles = readdirSync(MIGRATIONS_DIR)
     .filter(name => name.endsWith('.sql'))
@@ -105,6 +112,7 @@ const sumTargets = [
     'worker.js',
     'bootstrap.sql',
     'migrations.txt',
+    'THIRD_PARTY_NOTICES.md',
     ...migrationFiles.map(name => `migrations/${name}`),
 ];
 const sums = sumTargets.map(rel => {

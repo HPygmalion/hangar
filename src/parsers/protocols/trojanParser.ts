@@ -1,27 +1,19 @@
-import { parseServerInfo, parseUrlParams, createTlsConfig, createTransportConfig, createUtlsConfig } from '../../utils.js';
+import { createTransportConfig, createTlsConfig, createUtlsConfig, parseServerInfo, parseUrlParams } from '../../utils.js';
 import type { ProxyNode } from '../../types/index.js';
 
 export function parseTrojan(url: string): ProxyNode {
     const { addressPart, params, name } = parseUrlParams(url);
-    const [password, serverInfo] = addressPart.split('@');
-    const { host, port } = parseServerInfo(serverInfo);
-
-    const parsedURL = parseServerInfo(addressPart);
-    // Trojan requires TLS by protocol design
-    if (!params.security) params.security = 'tls';
-    const tls = createTlsConfig(params);
+    const at = addressPart.lastIndexOf('@');
+    const rawUser = addressPart.slice(0, at);
+    let password: string;
+    try { password = decodeURIComponent(rawUser); } catch { password = rawUser; }
+    const { host, port } = parseServerInfo(addressPart.slice(at + 1));
+    const tls = createTlsConfig(params.security ? params : { ...params, security: 'tls' });
     const utls = tls.enabled ? createUtlsConfig(params.fp) : undefined;
     if (utls) tls.utls = utls;
-    const transport = createTransportConfig(params);
     return {
-        type: 'trojan',
-        tag: name,
-        server: host,
-        server_port: port,
-        password: decodeURIComponent(password) || parsedURL.username,
-        tcp_fast_open: false,
-        tls,
-        transport,
-        flow: params.flow ?? undefined
+        type: 'trojan', tag: name, server: host, server_port: port, password, tcp_fast_open: false, tls,
+        transport: createTransportConfig(params), flow: params.flow || undefined,
+        ...(params.alpn ? { alpn: params.alpn.split(',').map(v => v.trim()).filter(Boolean) } : {}),
     };
 }

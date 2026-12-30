@@ -160,7 +160,7 @@ export function renderSourceDetailPage(data: SourceDetailData) {
                             <div class="summary-row"><span class="k">节点</span><span class="v num">{Number(source.node_count ?? 0)} 个</span></div>
                             <div class="summary-row"><span class="k">用量</span><span class="v">{trafficText(source)}</span></div>
                             <div class="summary-row"><span class="k">自动刷新</span><span class="v">{refreshIntervalLabel(source.refresh_minutes)}</span></div>
-                            <div class="summary-row"><span class="k">最近刷新</span><span class="v">{source.last_fetch_at ? fmtTime(source.last_fetch_at) : '尚未刷新'}</span></div>
+                            <div class="summary-row"><span class="k">最近刷新</span><span class="v">{source.last_fetch_at ? <time data-ts={String(source.last_fetch_at)}>{fmtTime(source.last_fetch_at)}</time> : '尚未刷新'}</span></div>
                             {source.last_error ? <div class="summary-row"><span class="k">失败原因</span><span class="v">{String(source.last_error)}</span></div> : null}
                         </div>
                     </section>

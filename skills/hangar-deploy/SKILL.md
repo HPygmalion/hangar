@@ -18,7 +18,7 @@ Use this skill whenever the user asks to deploy, upgrade, migrate, or verify **H
 
 ## Prerequisites
 
-1. Verify Node.js >= 20 and authentication:
+1. Verify Node.js >= 22 and authentication:
    - Check which CLI is available: `which wrangler cf`
    - Verify auth: `npx wrangler whoami` (or `cf auth whoami`)
    - Confirm the target Cloudflare **Account ID** with the user if multiple accounts exist.

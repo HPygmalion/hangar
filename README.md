@@ -96,6 +96,8 @@
 
 ## 本地开发
 
+需要 Node.js 22+。
+
 ```bash
 cp .env.example .dev.vars
 npx wrangler d1 migrations apply DB --local
@@ -109,4 +111,4 @@ npm run build:release  # 构建单文件 worker.js、bootstrap.sql 与 SHA256SUM
 
 ## 许可
 
-MIT License，见 [LICENSE](LICENSE) 与 [NOTICE](NOTICE)。
+MIT License，见 [LICENSE](LICENSE) 与 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。

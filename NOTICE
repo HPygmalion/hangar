@@ -1,11 +1,5 @@
 Hangar
+Copyright (c) 2026 HPygmalion
 
-Hangar is built on top of the subscription parser and config builder layer from
-Sublink Worker (https://github.com/7Sageer/sublink-worker), Copyright (c) 2024
-7Sageer, licensed under the MIT License (see LICENSE).
-
-The Hangar control tower (src/hangar/), D1 migrations (migrations/), release
-pipeline, deployment skill, and management UI are Copyright (c) 2026 HPygmalion,
-also licensed under the MIT License.
-
-This NOTICE records attribution and adds no additional restrictions.
+Hangar is licensed under the MIT License. See LICENSE.
+Third-party components keep their own licenses. See THIRD_PARTY_NOTICES.md.

@@ -1,51 +1,27 @@
-import { parseServerInfo, parseUrlParams, createTlsConfig, parseMaybeNumber, parseArray, parseBool } from '../../utils.js';
+import { createTlsConfig, parseArray, parseBool, parseMaybeNumber, parseServerInfo, parseUrlParams } from '../../utils.js';
 import type { ProxyNode } from '../../types/index.js';
 
 export function parseHysteria2(url: string): ProxyNode {
     const { addressPart, params, name } = parseUrlParams(url);
-    let host: string | null;
-    let port: number | null;
-    let password = null;
-
-    if (addressPart.includes('@')) {
-        const [uuid, serverInfo] = addressPart.split('@');
-        const parsed = parseServerInfo(serverInfo);
-        host = parsed.host;
-        port = parsed.port;
-        password = decodeURIComponent(uuid);
+    let host: string | null; let port: number | null; let password: string | undefined;
+    const at = addressPart.lastIndexOf('@');
+    if (at >= 0) {
+        try { password = decodeURIComponent(addressPart.slice(0, at)); } catch { password = addressPart.slice(0, at); }
+        ({ host, port } = parseServerInfo(addressPart.slice(at + 1)));
     } else {
-        const parsed = parseServerInfo(addressPart);
-        host = parsed.host;
-        port = parsed.port;
+        ({ host, port } = parseServerInfo(addressPart));
         password = params.auth;
     }
-
-    // Hysteria2 requires TLS by protocol design
-    if (!params.security) params.security = 'tls';
-    const tls = createTlsConfig(params);
-    const obfs: Record<string, any> = {};
-    if (params['obfs-password']) {
-        obfs.type = params.obfs;
-        obfs.password = params['obfs-password'];
-    }
-
-    const hopInterval = parseMaybeNumber(params['hop-interval'] ?? params['hop_interval']);
-
+    const tls = createTlsConfig(params.security ? params : { ...params, security: 'tls' });
+    const obfs = params['obfs-password'] ? { type: params.obfs || 'salamander', password: params['obfs-password'] } : undefined;
+    const hop = parseMaybeNumber(params['hop-interval'] ?? params.hop_interval);
     return {
-        tag: name,
-        type: 'hysteria2',
-        server: host,
-        server_port: port,
-        password: password,
-        tls,
-        obfs: Object.keys(obfs).length > 0 ? obfs : undefined,
-        auth: params.auth,
-        recv_window_conn: params.recv_window_conn,
-        up: params.up ?? (params.upmbps ? parseMaybeNumber(params.upmbps) : undefined),
-        down: params.down ?? (params.downmbps ? parseMaybeNumber(params.downmbps) : undefined),
-        ports: params.mport || params.ports,
-        hop_interval: hopInterval,
-        alpn: parseArray(params.alpn),
-        fast_open: parseBool(params['fast-open'])
+        tag: name, type: 'hysteria2', server: host, server_port: port, password, tls,
+        ...(obfs ? { obfs } : {}), auth: params.auth, recv_window_conn: params.recv_window_conn,
+        ...(params.up ?? params.upmbps ? { up: params.up ?? parseMaybeNumber(params.upmbps) } : {}),
+        ...(params.down ?? params.downmbps ? { down: params.down ?? parseMaybeNumber(params.downmbps) } : {}),
+        ...(params.mport || params.ports ? { ports: params.mport || params.ports } : {}),
+        ...(hop !== undefined ? { hop_interval: hop } : {}), ...(parseArray(params.alpn) ? { alpn: parseArray(params.alpn) } : {}),
+        ...(parseBool(params['fast-open']) !== undefined ? { fast_open: parseBool(params['fast-open']) } : {}),
     };
 }

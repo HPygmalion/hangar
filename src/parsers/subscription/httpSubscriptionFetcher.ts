@@ -1,188 +1,69 @@
 import { decodeBase64 } from '../../utils.js';
 import { parseSubscriptionContent } from './subscriptionContentParser.js';
-import type {
-    FetchSubscriptionResult,
-    ParsedSubscriptionContent,
-    SubscriptionFormat
-} from '../../types/index.js';
+import type { FetchSubscriptionResult, ParsedSubscriptionContent, SubscriptionFormat } from '../../types/index.js';
 
-const SUBSCRIPTION_URI_PATTERN = /^(ss|vmess|vless|hysteria|hysteria2|hy2|trojan|tuic|anytls|http|https):\/\//i;
+const URI_LINE = /^(ss|vmess|vless|hysteria|hysteria2|hy2|trojan|tuic|anytls|http|https):\/\//i;
 
-function hasSubscriptionUriLine(content: string): boolean {
-    return content
-        .split(/\r?\n/)
-        .map(line => line.trim())
-        .filter(Boolean)
-        .some(line => SUBSCRIPTION_URI_PATTERN.test(line));
-}
-
-function isLikelyTomlConfig(content: string): boolean {
-    return /^\s*\[[^\]]+\]\s*$/m.test(content) && /^\s*[A-Za-z0-9_.-]+\s*=/.test(content);
-}
-
-function isPlainSubscriptionContent(content: unknown): content is string {
-    if (!content || typeof content !== 'string') {
-        return false;
-    }
-    return detectFormat(content) !== 'unknown' ||
-        hasSubscriptionUriLine(content) ||
-        isLikelyTomlConfig(content);
-}
-
-function decodeUriComponentIfNeeded(text: string): string {
+function looksLikeContent(text: string): boolean {
     const trimmed = text.trim();
-    // A decoded URI list still contains escaped credentials. Let the protocol
-    // parser split the URI before decoding its individual components.
-    if (!trimmed.includes('%') || isPlainSubscriptionContent(trimmed)) {
-        return trimmed;
-    }
-
-    try {
-        return decodeURIComponent(trimmed).trim();
-    } catch (urlError) {
-        console.warn('Failed to URL decode the text:', urlError);
-        return trimmed;
-    }
-}
-
-function normalizeBase64Candidate(text: string): string | null {
-    const compact = text.replace(/\s+/g, '');
-    if (!compact || !/^[A-Za-z0-9+/_-]*={0,2}$/.test(compact)) {
-        return null;
-    }
-    if (/=/.test(compact.replace(/={0,2}$/, ''))) {
-        return null;
-    }
-
-    const withoutPadding = compact.replace(/=+$/, '');
-    if (withoutPadding.length % 4 === 1) {
-        return null;
-    }
-
-    const normalized = withoutPadding.replace(/-/g, '+').replace(/_/g, '/');
-    return normalized + '='.repeat((4 - normalized.length % 4) % 4);
-}
-
-/**
- * Decode content only when the payload proves it is an encoded subscription.
- * @param {string} text - Raw text content
- * @returns {string} - Decoded content
- */
-function decodeContent(text: string): string {
-    const urlDecodedText = decodeUriComponentIfNeeded(text);
-    if (isPlainSubscriptionContent(urlDecodedText)) {
-        return urlDecodedText;
-    }
-
-    const base64Candidate = normalizeBase64Candidate(urlDecodedText);
-    if (!base64Candidate) {
-        return urlDecodedText;
-    }
-
-    try {
-        const decodedText = decodeUriComponentIfNeeded(decodeBase64(base64Candidate));
-        if (isPlainSubscriptionContent(decodedText)) {
-            return decodedText;
-        }
-    } catch (e) {
-        return urlDecodedText;
-    }
-
-    return urlDecodedText;
-}
-
-/**
- * Detect the format of subscription content
- * @param {string} content - Decoded subscription content
- * @returns {'clash'|'singbox'|'surge'|'unknown'} - Detected format
- */
-function detectFormat(content: string): SubscriptionFormat {
-    const trimmed = content.trim();
-
-    // Try JSON (Sing-Box format)
+    if (!trimmed) return false;
+    if (trimmed.split(/\r?\n/).some(line => URI_LINE.test(line.trim()))) return true;
+    if (/%/.test(trimmed) === false && false) return false;
+    if (trimmed.includes('proxies:') || /\[(General|Proxy|Rule|Proxy Group)\]/i.test(trimmed)) return true;
     if (trimmed.startsWith('{')) {
-        try {
-            const parsed = JSON.parse(trimmed);
-            if (parsed.outbounds || parsed.inbounds || parsed.route) {
-                return 'singbox';
-            }
-        } catch {
-            // Not valid JSON
-        }
+        try { const parsed = JSON.parse(trimmed); return !!(parsed.outbounds || parsed.inbounds || parsed.route); } catch { return false; }
     }
+    if (/^\s*\[[^\]]+\]\s*$/m.test(trimmed) && /^\s*[A-Za-z0-9_.-]+\s*=/m.test(trimmed)) return true;
+    return false;
+}
 
-    // Try YAML (Clash format) - check for proxies: key
-    if (trimmed.includes('proxies:')) {
-        return 'clash';
+function maybeDecodeUrl(text: string): string {
+    const trimmed = text.trim();
+    if (!trimmed.includes('%') || looksLikeContent(trimmed)) return trimmed;
+    try { return decodeURIComponent(trimmed).trim(); } catch { return trimmed; }
+}
+
+function decodeContent(text: string): string {
+    const urlDecoded = maybeDecodeUrl(text);
+    if (looksLikeContent(urlDecoded)) return urlDecoded;
+    const compact = urlDecoded.replace(/\s+/g, '');
+    if (!compact || !/^[A-Za-z0-9+/_-]+={0,2}$/.test(compact)) return urlDecoded;
+    const raw = compact.replace(/=+$/, '');
+    if (raw.length % 4 === 1 || /=/.test(raw)) return urlDecoded;
+    try {
+        const decoded = maybeDecodeUrl(decodeBase64(raw.replace(/-/g, '+').replace(/_/g, '/')));
+        return looksLikeContent(decoded) ? decoded : urlDecoded;
+    } catch { return urlDecoded; }
+}
+
+function detectFormat(content: string): SubscriptionFormat {
+    const text = content.trim();
+    if (text.startsWith('{')) {
+        try { const parsed = JSON.parse(text); if (parsed.outbounds || parsed.inbounds || parsed.route) return 'singbox'; } catch { /* ignore */ }
     }
-
-    if (/\[(General|Proxy|Rule|Proxy Group)\]/i.test(trimmed)) {
-        return 'surge';
-    }
-
+    if (text.includes('proxies:')) return 'clash';
+    if (/\[(General|Proxy|Rule|Proxy Group)\]/i.test(text)) return 'surge';
     return 'unknown';
 }
 
-/**
- * Fetch subscription content from a URL and parse it
- * @param {string} url - The subscription URL to fetch
- * @param {string} userAgent - Optional User-Agent header
- * @returns {Promise<object|string[]|null>} - Parsed subscription content
- */
-export async function fetchSubscription(url: string, userAgent?: string): Promise<ParsedSubscriptionContent> {
+async function requestText(url: string, userAgent?: string): Promise<{ text: string; userinfo?: string } | null> {
     try {
         const headers = new Headers();
-        if (userAgent) {
-            headers.set('User-Agent', userAgent);
-        }
-        const response = await fetch(url, {
-            method: 'GET',
-            headers: headers
-        });
-        if (!response.ok) {
-            throw new Error(`HTTP error! status: ${response.status}`);
-        }
-        const text = await response.text();
-        const decodedText = decodeContent(text);
-
-        return parseSubscriptionContent(decodedText);
-    } catch (error) {
-        console.error('Error fetching or parsing HTTP(S) content:', error);
-        return null;
-    }
+        if (userAgent) headers.set('User-Agent', userAgent);
+        const response = await fetch(url, { method: 'GET', headers });
+        if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
+        return { text: await response.text(), userinfo: response.headers.get('subscription-userinfo') || undefined };
+    } catch (error) { console.error('Error fetching subscription:', error); return null; }
 }
 
-/**
- * Fetch subscription content and detect its format without parsing
- * @param {string} url - The subscription URL to fetch
- * @param {string} userAgent - Optional User-Agent header
- * @returns {Promise<{content: string, format: 'clash'|'singbox'|'surge'|'unknown', url: string, subscriptionUserinfo?: string}|null>}
- */
-export async function fetchSubscriptionWithFormat(
-    url: string,
-    userAgent?: string
-): Promise<FetchSubscriptionResult | null> {
-    try {
-        const headers = new Headers();
-        if (userAgent) {
-            headers.set('User-Agent', userAgent);
-        }
-        const response = await fetch(url, {
-            method: 'GET',
-            headers: headers
-        });
-        if (!response.ok) {
-            throw new Error(`HTTP error! status: ${response.status}`);
-        }
-        const text = await response.text();
-        const content = decodeContent(text);
-        const format = detectFormat(content);
+export async function fetchSubscription(url: string, userAgent?: string): Promise<ParsedSubscriptionContent> {
+    const result = await requestText(url, userAgent);
+    return result ? parseSubscriptionContent(decodeContent(result.text)) : null;
+}
 
-        const subscriptionUserinfo = response.headers.get('subscription-userinfo') || undefined;
-
-        return { content, format, url, subscriptionUserinfo };
-    } catch (error) {
-        console.error('Error fetching subscription:', error);
-        return null;
-    }
+export async function fetchSubscriptionWithFormat(url: string, userAgent?: string): Promise<FetchSubscriptionResult | null> {
+    const result = await requestText(url, userAgent);
+    if (!result) return null;
+    const content = decodeContent(result.text);
+    return { content, format: detectFormat(content), url, ...(result.userinfo ? { subscriptionUserinfo: result.userinfo } : {}) };
 }

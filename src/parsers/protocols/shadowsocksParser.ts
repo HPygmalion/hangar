@@ -1,169 +1,74 @@
-import { base64ToBinary } from '../../utils.js';
+import { base64ToBinary, parseServerInfo } from '../../utils.js';
 import { decodeEscapedBase64 } from './decodeEscapedBase64.js';
 import type { ProxyNode } from '../../types/index.js';
 
-interface PluginInfo {
-    plugin: string;
-    plugin_opts?: Record<string, any>;
-}
-
-function parseServer(serverPart: string): string[] {
-    const match = serverPart.match(/\[([^\]]+)\]:(\d+)/);
-    if (match) {
-        return [match[1], match[2]];
+export function parsePluginString(input: string): { plugin: string; plugin_opts?: Record<string, any> } | null {
+    if (!input) return null;
+    const fields: string[] = [];
+    let buffer = '';
+    for (let i = 0; i < input.length; i++) {
+        const ch = input[i];
+        if (ch === '\\' && i + 1 < input.length) buffer += ch + input[++i];
+        else if (ch === ';') { fields.push(buffer); buffer = ''; }
+        else buffer += ch;
     }
-    return serverPart.split(':');
-}
-
-const OBFS_PLUGIN_ALIASES = new Set(['simple-obfs', 'obfs-local']);
-
-/**
- * Parse plugin string from URL query parameter
- * Format: "simple-obfs;obfs=http;obfs-host=example.com" or "v2ray-plugin;mode=websocket;host=example.com"
- * @param {string} pluginStr - The plugin parameter value (URL decoded)
- * @returns {{plugin: string, plugin_opts: object}|null} - Parsed plugin info or null
- */
-export function parsePluginString(pluginStr: string): PluginInfo | null {
-    if (!pluginStr) return null;
-
-    // Split on unescaped ';' only; exporters backslash-escape ; = and \ in values.
-    const parts: string[] = [];
-    let current = '';
-    for (let i = 0; i < pluginStr.length; i++) {
-        const ch = pluginStr[i]!;
-        if (ch === '\\' && i + 1 < pluginStr.length) {
-            current += ch + pluginStr[++i];
-        } else if (ch === ';') {
-            parts.push(current);
-            current = '';
-        } else {
-            current += ch;
-        }
-    }
-    parts.push(current);
-    const unescape = (v: string) => v.replace(/\\([;=\\])/g, '$1');
-    const pluginName = parts[0];
-
-    if (!pluginName) return null;
-
+    fields.push(buffer);
+    const plugin = fields.shift()?.trim();
+    if (!plugin) return null;
     const opts: Record<string, any> = {};
-    for (let i = 1; i < parts.length; i++) {
-        const eqIndex = parts[i].indexOf('=');
-        if (eqIndex === -1) {
-            // Boolean flag without value (e.g., "tls")
-            const key = parts[i].trim();
-            if (key) {
-                opts[key] = true;
-            }
-            continue;
-        }
-        const key = parts[i].substring(0, eqIndex);
-        const value = unescape(parts[i].substring(eqIndex + 1));
-        if (key) {
-            // Map SIP003 parameter names to Clash plugin-opts format
-            // simple-obfs parameters: obfs -> mode, obfs-host -> host
-            // v2ray-plugin parameters: mode, host, path, tls, etc.
-            if (key === 'obfs') {
-                opts.mode = value;
-            } else if (key === 'obfs-host') {
-                opts.host = value;
-            } else if (key === 'obfs-uri') {
-                opts.path = value;
-            } else {
-                opts[key] = value;
-            }
-        }
+    const unescape = (value: string) => value.replace(/\\([;=\\])/g, '$1');
+    for (const field of fields) {
+        const eq = field.indexOf('=');
+        if (eq < 0) { const key = field.trim(); if (key) opts[key] = true; continue; }
+        const key = field.slice(0, eq).trim();
+        if (!key) continue;
+        const value = unescape(field.slice(eq + 1));
+        opts[key === 'obfs' ? 'mode' : key === 'obfs-host' ? 'host' : key === 'obfs-uri' ? 'path' : key] = value;
     }
-
-    // The IR uses Clash's plugin names; Mihomo silently ignores the SIP003
-    // spellings and would connect without obfuscation.
-    const normalizedPlugin = OBFS_PLUGIN_ALIASES.has(pluginName) ? 'obfs' : pluginName;
-
     return {
-        plugin: normalizedPlugin,
-        plugin_opts: Object.keys(opts).length > 0 ? opts : undefined
+        plugin: plugin === 'simple-obfs' || plugin === 'obfs-local' ? 'obfs' : plugin,
+        ...(Object.keys(opts).length ? { plugin_opts: opts } : {}),
     };
-}
-
-function createConfig(
-    tag: string | undefined,
-    server: string,
-    server_port: string,
-    method: string,
-    password: string | undefined,
-    pluginInfo: PluginInfo | null
-): ProxyNode {
-    const config: ProxyNode = {
-        tag: tag || 'Shadowsocks',
-        type: 'shadowsocks',
-        server,
-        server_port: parseInt(server_port),
-        method,
-        password,
-        tcp_fast_open: false
-    };
-
-    // Add plugin fields if present
-    if (pluginInfo) {
-        config.plugin = pluginInfo.plugin;
-        if (pluginInfo.plugin_opts) {
-            config.plugin_opts = pluginInfo.plugin_opts;
-        }
-    }
-
-    return config;
 }
 
 export function parseShadowsocks(url: string): ProxyNode | null {
-    let parts = url.replace('ss://', '').split('#');
-    let mainPart = parts[0];
-    let tag = parts[1];
-    if (tag && tag.includes('%')) {
-        tag = decodeURIComponent(tag);
-    }
-
-    // Extract query parameters (for plugin support)
-    let queryString = '';
-    const queryIndex = mainPart.indexOf('?');
-    if (queryIndex !== -1) {
-        queryString = mainPart.substring(queryIndex + 1);
-        mainPart = mainPart.substring(0, queryIndex);
-    }
-
-    // Parse plugin from query string
-    let pluginInfo: PluginInfo | null = null;
-    if (queryString) {
-        const params = new URLSearchParams(queryString);
-        const pluginParam = params.get('plugin');
-        if (pluginParam) {
-            pluginInfo = parsePluginString(pluginParam);
-        }
-    }
-
     try {
-        let [base64, serverPart] = mainPart.split('@');
-        if (!serverPart) {
-            if (serverPart !== undefined) return null;
-            const decodedLegacy = decodeEscapedBase64(mainPart);
-            const separator = decodedLegacy.lastIndexOf('@');
-            const methodEnd = decodedLegacy.indexOf(':');
-            if (methodEnd < 1 || methodEnd >= separator || separator === decodedLegacy.length - 1) {
-                return null;
-            }
-            const method = decodedLegacy.slice(0, methodEnd);
-            const password = decodedLegacy.slice(methodEnd + 1, separator);
-            const [server, server_port] = parseServer(decodedLegacy.slice(separator + 1));
-            return createConfig(tag, server, server_port, method, password, pluginInfo);
+        const body = url.replace(/^ss:\/\//i, '');
+        const hash = body.indexOf('#');
+        let rawTag = hash >= 0 ? body.slice(hash + 1) : '';
+        try { rawTag = decodeURIComponent(rawTag); } catch { /* keep */ }
+        let main = hash >= 0 ? body.slice(0, hash) : body;
+        let plugin: { plugin: string; plugin_opts?: Record<string, any> } | null = null;
+        const queryAt = main.indexOf('?');
+        if (queryAt >= 0) {
+            const query = new URLSearchParams(main.slice(queryAt + 1));
+            const rawPlugin = query.get('plugin');
+            if (rawPlugin) plugin = parsePluginString(rawPlugin);
+            main = main.slice(0, queryAt);
         }
-
-        let decodedParts = base64ToBinary(decodeURIComponent(base64)).split(':');
-        let method = decodedParts[0];
-        let password = decodedParts.slice(1).join(':');
-        let [server, server_port] = parseServer(serverPart);
-
-        return createConfig(tag, server, server_port, method, password, pluginInfo);
-    } catch (e) {
-        console.error('Failed to parse shadowsocks URL:', e);
-        return null;
-    }
+        main = main.replace(/\/$/, '');
+        let method: string; let password: string; let server: string | null; let port: number | null;
+        const at = main.lastIndexOf('@');
+        if (at < 0) {
+            const decoded = decodeEscapedBase64(main);
+            const sep = decoded.lastIndexOf('@');
+            const colon = decoded.indexOf(':');
+            if (colon < 1 || sep <= colon) return null;
+            method = decoded.slice(0, colon);
+            password = decoded.slice(colon + 1, sep);
+            ({ host: server, port } = parseServerInfo(decoded.slice(sep + 1)));
+        } else {
+            const decodedAuth = base64ToBinary(decodeURIComponent(main.slice(0, at)));
+            const colon = decodedAuth.indexOf(':');
+            if (colon < 1) return null;
+            method = decodedAuth.slice(0, colon);
+            password = decodedAuth.slice(colon + 1);
+            ({ host: server, port } = parseServerInfo(main.slice(at + 1)));
+        }
+        if (!server || !Number.isFinite(port)) return null;
+        return {
+            tag: rawTag || 'Shadowsocks', type: 'shadowsocks', server, server_port: port, method, password,
+            tcp_fast_open: false, ...(plugin ? { plugin: plugin.plugin, ...(plugin.plugin_opts ? { plugin_opts: plugin.plugin_opts } : {}) } : {}),
+        };
+    } catch { return null; }
 }

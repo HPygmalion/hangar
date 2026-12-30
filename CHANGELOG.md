@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.1.0
+
+- 独立重写协议解析、订阅导入、规则生成和 Clash / sing-box / Surge 配置构建层。
+- 移除继承的旧实现、测试夹具和旧图标，使用全新的行为测试与 Hangar 图标。
+- 当前版本仅保留 `HPygmalion` 版权，第三方依赖许可见 `THIRD_PARTY_NOTICES.md`。
+- 行为基线为 `v1.0.3`，包含浏览器本地时间、自适应流量单位、默认不选源、零节点保护和每 5 分钟 Cron。
 ## 1.0.0-beta.1
 
 Hangar 全站 UI 重构与产品体验升级（分支 `feat/hangar-ui-rebuild`）。

@@ -1,288 +1,132 @@
 import { parseBool } from '../utils.js';
 import type { ProxyNode, TlsConfig, TransportConfig } from '../types/index.js';
 
-export function convertYamlProxyToObject(p: Record<string, any>): ProxyNode | null {
-    if (!p || typeof p !== 'object' || !p.type) return null;
-    const type = String(p.type).toLowerCase();
-    const name = p.name || p.tag || 'proxy';
-    const toArray = (value: unknown): any[] | undefined => {
-        if (value === undefined || value === null) return undefined;
-        return Array.isArray(value) ? value : [value];
-    };
-    switch (type) {
-        case 'ss':
-        case 'shadowsocks':
-            return {
-                tag: name,
-                type: 'shadowsocks',
-                server: p.server,
-                server_port: parseInt(p.port),
-                method: p.cipher || p.method,
-                password: p.password,
-                network: 'tcp',
-                tcp_fast_open: !!p['fast-open'],
-                udp: typeof p.udp !== 'undefined' ? !!p.udp : undefined,
-                plugin: p.plugin,
-                plugin_opts: p['plugin-opts']
-            };
-        case 'vmess': {
-            const tlsEnabled = !!p.tls;
-            const tls: TlsConfig = tlsEnabled
-                ? {
-                    enabled: true,
-                    server_name: p.servername || p.sni,
-                    insecure: !!p['skip-cert-verify']
-                }
-                : { enabled: false };
-            const transport: TransportConfig | undefined = (() => {
-                const net = p.network || p['network-type'];
-                if (net === 'ws') {
-                    const w = p['ws-opts'] || {};
-                    return { type: 'ws', path: w.path, headers: w.headers };
-                }
-                if (net === 'grpc') {
-                    const g = p['grpc-opts'] || {};
-                    return { type: 'grpc', service_name: g['grpc-service-name'] };
-                }
-                if (net === 'http') {
-                    const h = p['http-opts'] || {};
-                    return { type: 'http', method: h.method || 'GET', path: h.path, headers: h.headers };
-                }
-                if (net === 'h2') {
-                    const h2 = p['h2-opts'] || {};
-                    return { type: 'h2', path: h2.path, host: h2.host };
-                }
-                return undefined;
-            })();
-            return {
-                tag: name,
-                type: 'vmess',
-                server: p.server,
-                server_port: parseInt(p.port),
-                uuid: p.uuid,
-                alter_id: typeof p.alterId !== 'undefined' ? parseInt(p.alterId) : 0,
-                security: p.cipher || p.security || 'auto',
-                network: transport?.type || p.network || 'tcp',
-                tcp_fast_open: typeof p['fast-open'] !== 'undefined' ? !!p['fast-open'] : false,
-                transport,
-                tls,
-                udp: typeof p.udp !== 'undefined' ? !!p.udp : undefined,
-                packet_encoding: p['packet-encoding'],
-                alpn: toArray(p.alpn)
-            };
-        }
-        case 'vless': {
-            const tlsEnabled = !!p.tls;
-            const reality = p['reality-opts'];
-            const supportX25519Mlkem768 = parseBool(reality?.['support-x25519mlkem768']);
-            const tls: TlsConfig = tlsEnabled
-                ? {
-                    enabled: true,
-                    server_name: p.servername || p.sni,
-                    insecure: !!p['skip-cert-verify'],
-                    ...(reality
-                        ? {
-                            reality: {
-                                enabled: true,
-                                public_key: reality['public-key'],
-                                short_id: reality['short-id'],
-                                ...(supportX25519Mlkem768 !== undefined ? { support_x25519mlkem768: supportX25519Mlkem768 } : {})
-                            }
-                        }
-                        : {})
-                }
-                : { enabled: false };
-            if (p['client-fingerprint']) {
-                tls.utls = {
-                    enabled: true,
-                    fingerprint: p['client-fingerprint']
-                };
-            }
-            const transport: TransportConfig | undefined = (() => {
-                const net = p.network;
-                if (net === 'ws') {
-                    const w = p['ws-opts'] || {};
-                    return { type: 'ws', path: w.path, headers: w.headers };
-                }
-                if (net === 'grpc') {
-                    const g = p['grpc-opts'] || {};
-                    return { type: 'grpc', service_name: g['grpc-service-name'] };
-                }
-                if (net === 'http') {
-                    const h = p['http-opts'] || {};
-                    return { type: 'http', method: h.method || 'GET', path: h.path, headers: h.headers };
-                }
-                if (net === 'h2') {
-                    const h2 = p['h2-opts'] || {};
-                    return { type: 'h2', path: h2.path, host: h2.host };
-                }
-                if (net === 'xhttp') {
-                    const x = p['xhttp-opts'] || {};
-                    return { type: 'xhttp', path: x.path, ...(x.host ? { headers: { host: x.host } } : {}), mode: x.mode };
-                }
-                return undefined;
-            })();
-            return {
-                tag: name,
-                type: 'vless',
-                server: p.server,
-                server_port: parseInt(p.port),
-                uuid: p.uuid,
-                tcp_fast_open: typeof p['fast-open'] !== 'undefined' ? !!p['fast-open'] : false,
-                tls,
-                transport,
-                network: transport?.type || 'tcp',
-                flow: p.flow ?? undefined,
-                ...(p.encryption && p.encryption !== 'none' ? { encryption: p.encryption } : {}),
-                udp: typeof p.udp !== 'undefined' ? !!p.udp : undefined,
-                packet_encoding: p['packet-encoding'],
-                alpn: toArray(p.alpn)
-            };
-        }
-        case 'trojan': {
-            const tlsEnabled = !!p.tls;
-            const reality = p['reality-opts'];
-            const supportX25519Mlkem768 = parseBool(reality?.['support-x25519mlkem768']);
-            const tls: TlsConfig = tlsEnabled
-                ? {
-                    enabled: true,
-                    server_name: p.servername || p.sni,
-                    insecure: !!p['skip-cert-verify'],
-                    ...(reality
-                        ? {
-                            reality: {
-                                enabled: true,
-                                public_key: reality['public-key'],
-                                short_id: reality['short-id'],
-                                ...(supportX25519Mlkem768 !== undefined ? { support_x25519mlkem768: supportX25519Mlkem768 } : {})
-                            }
-                        }
-                        : {})
-                }
-                : { enabled: false };
-            if (p['client-fingerprint']) {
-                tls.utls = {
-                    enabled: true,
-                    fingerprint: p['client-fingerprint']
-                };
-            }
-            const transport: TransportConfig | undefined = (() => {
-                const net = p.network;
-                if (net === 'ws') {
-                    const w = p['ws-opts'] || {};
-                    return { type: 'ws', path: w.path, headers: w.headers };
-                }
-                if (net === 'grpc') {
-                    const g = p['grpc-opts'] || {};
-                    return { type: 'grpc', service_name: g['grpc-service-name'] };
-                }
-                if (net === 'http') {
-                    const h = p['http-opts'] || {};
-                    return { type: 'http', method: h.method || 'GET', path: h.path, headers: h.headers };
-                }
-                if (net === 'h2') {
-                    const h2 = p['h2-opts'] || {};
-                    return { type: 'h2', path: h2.path, host: h2.host };
-                }
-                return undefined;
-            })();
-            return {
-                type: 'trojan',
-                tag: name,
-                server: p.server,
-                server_port: parseInt(p.port),
-                password: p.password,
-                network: transport?.type || p.network || 'tcp',
-                tcp_fast_open: typeof p['fast-open'] !== 'undefined' ? !!p['fast-open'] : false,
-                tls,
-                transport,
-                flow: p.flow ?? undefined,
-                alpn: toArray(p.alpn)
-            };
-        }
-        case 'hysteria2':
-        case 'hysteria':
-        case 'hy2': {
-            const tls: TlsConfig = {
-                enabled: true,
-                server_name: p.sni,
-                insecure: !!p['skip-cert-verify']
-            };
-            const obfs: Record<string, any> = {};
-            if (p.obfs) {
-                obfs.type = p.obfs;
-                obfs.password = p['obfs-password'];
-            }
-            const hopIntervalRaw = p['hop-interval'];
-            const hopInterval = Number(hopIntervalRaw);
-            return {
-                tag: name,
-                type: 'hysteria2',
-                server: p.server,
-                server_port: parseInt(p.port),
-                password: p.password,
-                tls,
-                obfs: Object.keys(obfs).length > 0 ? obfs : undefined,
-                auth: p.auth,
-                recv_window_conn: p['recv-window-conn'],
-                up: p.up,
-                down: p.down,
-                ports: p.mport || p.ports,
-                hop_interval: Number.isNaN(hopInterval) ? hopIntervalRaw : hopInterval,
-                alpn: toArray(p.alpn),
-                fast_open: typeof p['fast-open'] !== 'undefined' ? !!p['fast-open'] : undefined
-            };
-        }
-        case 'tuic': {
-            return {
-                tag: name,
-                type: 'tuic',
-                server: p.server,
-                server_port: parseInt(p.port),
-                uuid: p.uuid,
-                password: p.password,
-                congestion_control: p['congestion-controller'] || p.congestion_control,
-                tls: {
-                    enabled: true,
-                    server_name: p.sni,
-                    alpn: toArray(p.alpn),
-                    insecure: !!p['skip-cert-verify']
-                },
-                flow: p.flow ?? undefined,
-                udp_relay_mode: p['udp-relay-mode'],
-                zero_rtt: typeof p['zero-rtt'] !== 'undefined' ? !!p['zero-rtt'] : undefined,
-                reduce_rtt: typeof p['reduce-rtt'] !== 'undefined' ? !!p['reduce-rtt'] : undefined,
-                fast_open: typeof p['fast-open'] !== 'undefined' ? !!p['fast-open'] : undefined,
-                disable_sni: typeof p['disable-sni'] !== 'undefined' ? !!p['disable-sni'] : undefined
-            };
-        }
-        case 'anytls': {
-            const tls: TlsConfig = {
-                enabled: true,
-                server_name: p.sni,
-                insecure: !!p['skip-cert-verify'],
-                alpn: toArray(p.alpn)
-            };
-            if (p['client-fingerprint']) {
-                tls.utls = {
-                    enabled: true,
-                    fingerprint: p['client-fingerprint']
-                };
-            }
-            return {
-                tag: name,
-                type: 'anytls',
-                server: p.server,
-                server_port: parseInt(p.port),
-                password: p.password,
-                udp: !!p.udp,
-                'idle-session-check-interval': p['idle-session-check-interval'],
-                'idle-session-timeout': p['idle-session-timeout'],
-                'min-idle-session': p['min-idle-session'],
-                tls
-            };
-        }
-        default:
-            return null;
+const list = (value: unknown): any[] | undefined => value === undefined || value === null ? undefined : (Array.isArray(value) ? value : [value]);
+const portOf = (value: unknown): number => Number.parseInt(String(value ?? ''), 10);
+
+function transportFrom(network: unknown, source: Record<string, any>): TransportConfig | undefined {
+    const net = String(network || 'tcp');
+    if (net === 'ws') {
+        const opts = source['ws-opts'] || {};
+        return { type: 'ws', path: opts.path, ...(opts.headers ? { headers: opts.headers } : {}) };
     }
+    if (net === 'grpc') return { type: 'grpc', service_name: (source['grpc-opts'] || {})['grpc-service-name'] };
+    if (net === 'http') {
+        const opts = source['http-opts'] || {};
+        return { type: 'http', method: opts.method || 'GET', path: opts.path, ...(opts.headers ? { headers: opts.headers } : {}) };
+    }
+    if (net === 'h2') {
+        const opts = source['h2-opts'] || {};
+        return { type: 'h2', path: opts.path, host: opts.host };
+    }
+    if (net === 'xhttp') {
+        const opts = source['xhttp-opts'] || {};
+        return { type: 'xhttp', path: opts.path, mode: opts.mode, ...(opts.host ? { headers: { host: opts.host } } : {}) };
+    }
+    return undefined;
+}
+
+function tlsFrom(source: Record<string, any>, required = false): TlsConfig {
+    const enabled = required || !!source.tls;
+    if (!enabled) return { enabled: false };
+    const reality = source['reality-opts'];
+    const tls: TlsConfig = {
+        enabled: true,
+        server_name: source.servername || source.sni,
+        insecure: !!source['skip-cert-verify'],
+        ...(source.alpn ? { alpn: list(source.alpn) } : {}),
+    };
+    if (reality) {
+        const mlkem = parseBool(reality['support-x25519mlkem768']);
+        tls.reality = {
+            enabled: true,
+            public_key: reality['public-key'],
+            short_id: reality['short-id'],
+            ...(mlkem !== undefined ? { support_x25519mlkem768: mlkem } : {}),
+        };
+    }
+    if (source['client-fingerprint']) tls.utls = { enabled: true, fingerprint: source['client-fingerprint'] };
+    return tls;
+}
+
+export function convertYamlProxyToObject(source: Record<string, any>): ProxyNode | null {
+    if (!source || typeof source !== 'object' || !source.type) return null;
+    const kind = String(source.type).toLowerCase();
+    const tag = source.name || source.tag || 'proxy';
+    const base = { tag, server: source.server, server_port: portOf(source.port) };
+    if (kind === 'ss' || kind === 'shadowsocks') {
+        return {
+            ...base, type: 'shadowsocks', method: source.cipher || source.method, password: source.password,
+            network: 'tcp', tcp_fast_open: !!source['fast-open'],
+            ...(source.udp !== undefined ? { udp: !!source.udp } : {}),
+            ...(source.plugin ? { plugin: source.plugin } : {}), ...(source['plugin-opts'] ? { plugin_opts: source['plugin-opts'] } : {}),
+        };
+    }
+    if (kind === 'vmess') {
+        const transport = transportFrom(source.network || source['network-type'], source);
+        return {
+            ...base, type: 'vmess', uuid: source.uuid, alter_id: source.alterId !== undefined ? Number.parseInt(source.alterId, 10) : 0,
+            security: source.cipher || source.security || 'auto', network: transport?.type || source.network || 'tcp',
+            tcp_fast_open: source['fast-open'] !== undefined ? !!source['fast-open'] : false,
+            tls: tlsFrom(source), transport,
+            ...(source.udp !== undefined ? { udp: !!source.udp } : {}),
+            ...(source['packet-encoding'] ? { packet_encoding: source['packet-encoding'] } : {}),
+            ...(source.alpn !== undefined ? { alpn: list(source.alpn) } : {}),
+        };
+    }
+    if (kind === 'vless') {
+        const transport = transportFrom(source.network, source);
+        return {
+            ...base, type: 'vless', uuid: source.uuid, tcp_fast_open: source['fast-open'] !== undefined ? !!source['fast-open'] : false,
+            tls: tlsFrom(source), transport, network: transport?.type || source.network || 'tcp', flow: source.flow ?? undefined,
+            ...(source.encryption && source.encryption !== 'none' ? { encryption: source.encryption } : {}),
+            ...(source.udp !== undefined ? { udp: !!source.udp } : {}),
+            ...(source['packet-encoding'] ? { packet_encoding: source['packet-encoding'] } : {}),
+            ...(source.alpn !== undefined ? { alpn: list(source.alpn) } : {}),
+        };
+    }
+    if (kind === 'trojan') {
+        const transport = transportFrom(source.network, source);
+        return {
+            ...base, type: 'trojan', password: source.password, network: transport?.type || source.network || 'tcp',
+            tcp_fast_open: source['fast-open'] !== undefined ? !!source['fast-open'] : false,
+            tls: tlsFrom(source, true), transport, flow: source.flow ?? undefined,
+            ...(source.alpn !== undefined ? { alpn: list(source.alpn) } : {}),
+        };
+    }
+    if (kind === 'hysteria2' || kind === 'hysteria' || kind === 'hy2') {
+        const hopRaw = source['hop-interval'];
+        const hop = Number(hopRaw);
+        return {
+            ...base, type: 'hysteria2', password: source.password, tls: tlsFrom(source, true),
+            ...(source.obfs || source['obfs-password'] ? { obfs: { type: source.obfs || 'salamander', password: source['obfs-password'] } } : {}),
+            auth: source.auth, recv_window_conn: source['recv-window-conn'], up: source.up, down: source.down,
+            ...(source.mport || source.ports ? { ports: source.mport || source.ports } : {}),
+            ...(hopRaw !== undefined ? { hop_interval: Number.isNaN(hop) ? hopRaw : hop } : {}),
+            ...(source.alpn !== undefined ? { alpn: list(source.alpn) } : {}),
+            ...(source['fast-open'] !== undefined ? { fast_open: !!source['fast-open'] } : {}),
+        };
+    }
+    if (kind === 'tuic') {
+        return {
+            ...base, type: 'tuic', uuid: source.uuid, password: source.password,
+            congestion_control: source['congestion-controller'] || source.congestion_control,
+            tls: { enabled: true, server_name: source.sni, alpn: list(source.alpn), insecure: !!source['skip-cert-verify'] },
+            flow: source.flow ?? undefined, udp_relay_mode: source['udp-relay-mode'],
+            ...(source['zero-rtt'] !== undefined ? { zero_rtt: !!source['zero-rtt'] } : {}),
+            ...(source['reduce-rtt'] !== undefined ? { reduce_rtt: !!source['reduce-rtt'] } : {}),
+            ...(source['fast-open'] !== undefined ? { fast_open: !!source['fast-open'] } : {}),
+            ...(source['disable-sni'] !== undefined ? { disable_sni: !!source['disable-sni'] } : {}),
+        };
+    }
+    if (kind === 'anytls') {
+        return {
+            ...base, type: 'anytls', password: source.password, udp: !!source.udp,
+            ...(source['idle-session-check-interval'] !== undefined ? { 'idle-session-check-interval': source['idle-session-check-interval'] } : {}),
+            ...(source['idle-session-timeout'] !== undefined ? { 'idle-session-timeout': source['idle-session-timeout'] } : {}),
+            ...(source['min-idle-session'] !== undefined ? { 'min-idle-session': source['min-idle-session'] } : {}),
+            tls: tlsFrom(source, true),
+        };
+    }
+    return null;
 }

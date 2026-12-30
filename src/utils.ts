@@ -1,484 +1,283 @@
-import type {
-	CountryGroupInfo,
-	CountryInfo,
-	ProxyNode,
-	TlsConfig,
-	TransportConfig
-} from './types/index.js';
+import type { CountryGroupInfo, CountryInfo, ProxyNode, TlsConfig, TransportConfig } from './types/index.js';
 
-const PATH_LENGTH = 7;
-const FNV_32_OFFSET_BASIS = 0x811c9dc5;
-const FNV_32_PRIME = 0x01000193;
+const enc = new TextEncoder();
+const dec = new TextDecoder();
 
-// 自定义的字符串前缀检查函数
-export function checkStartsWith(str: unknown, prefix: unknown): boolean {
-	if (str === undefined || str === null || prefix === undefined || prefix === null) {
-		return false;
-	}
-	const text = String(str);
-	const prefixText = String(prefix);
-	return text.slice(0, prefixText.length) === prefixText;
+export function checkStartsWith(value: unknown, prefix: unknown): boolean {
+    if (value == null || prefix == null) return false;
+    return String(value).slice(0, String(prefix).length) === String(prefix);
 }
 
-
-// Base64 编码函数
-export function encodeBase64(input: string): string {
-	const encoder = new TextEncoder();
-	const utf8Array = encoder.encode(input);
-	let binaryString = '';
-	for (const byte of utf8Array) {
-		binaryString += String.fromCharCode(byte);
-	}
-	return base64FromBinary(binaryString);
+function toBinary(bytes: Uint8Array): string {
+    let out = '';
+    for (let i = 0; i < bytes.length; i += 0x8000) {
+        out += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+    }
+    return out;
 }
 
-// Base64 解码函数
+export function base64FromBinary(bin: string): string {
+    return btoa(bin);
+}
+
+export function base64ToBinary(input: string): string {
+    const normalized = input.replace(/\s+/g, '').replace(/-/g, '+').replace(/_/g, '/');
+    const padded = normalized + '='.repeat((4 - normalized.length % 4) % 4);
+    return atob(padded);
+}
+
+export function encodeBase64(text: string): string {
+    return base64FromBinary(toBinary(enc.encode(text)));
+}
+
 export function decodeBase64(input: string): string {
-	const binaryString = base64ToBinary(input);
-	const bytes = new Uint8Array(binaryString.length);
-	for (let i = 0; i < binaryString.length; i++) {
-		bytes[i] = binaryString.charCodeAt(i);
-	}
-	const decoder = new TextDecoder();
-	return decoder.decode(bytes);
-}
-
-// 将二进制字符串转换为 Base64（编码）
-export function base64FromBinary(binaryString: string): string {
-	const base64Chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
-	let base64String = '';
-	let padding = '';
-
-	const remainder = binaryString.length % 3;
-	if (remainder > 0) {
-		padding = '='.repeat(3 - remainder);
-		binaryString += '\0'.repeat(3 - remainder);
-	}
-
-	for (let i = 0; i < binaryString.length; i += 3) {
-		const bytes = [
-			binaryString.charCodeAt(i),
-			binaryString.charCodeAt(i + 1),
-			binaryString.charCodeAt(i + 2)
-		];
-		const base64Index1 = bytes[0] >> 2;
-		const base64Index2 = ((bytes[0] & 3) << 4) | (bytes[1] >> 4);
-		const base64Index3 = ((bytes[1] & 15) << 2) | (bytes[2] >> 6);
-		const base64Index4 = bytes[2] & 63;
-
-		base64String += base64Chars[base64Index1] +
-			base64Chars[base64Index2] +
-			base64Chars[base64Index3] +
-			base64Chars[base64Index4];
-	}
-
-	return base64String.slice(0, base64String.length - padding.length) + padding;
-}
-
-// 将 Base64 转换为二进制字符串（解码）
-export function base64ToBinary(base64String: string): string {
-	const base64Chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
-	let binaryString = '';
-	base64String = base64String.replace(/=+$/, ''); // 去掉末尾的 '='
-
-	for (let i = 0; i < base64String.length; i += 4) {
-		const bytes = [
-			base64Chars.indexOf(base64String[i]),
-			base64Chars.indexOf(base64String[i + 1]),
-			base64Chars.indexOf(base64String[i + 2]),
-			base64Chars.indexOf(base64String[i + 3])
-		];
-		const byte1 = (bytes[0] << 2) | (bytes[1] >> 4);
-		const byte2 = ((bytes[1] & 15) << 4) | (bytes[2] >> 2);
-		const byte3 = ((bytes[2] & 3) << 6) | bytes[3];
-
-		if (bytes[1] !== -1) binaryString += String.fromCharCode(byte1);
-		if (bytes[2] !== -1) binaryString += String.fromCharCode(byte2);
-		if (bytes[3] !== -1) binaryString += String.fromCharCode(byte3);
-	}
-
-	return binaryString;
+    const bin = base64ToBinary(input);
+    const bytes = Uint8Array.from(bin, ch => ch.charCodeAt(0));
+    return dec.decode(bytes);
 }
 
 export function tryDecodeSubscriptionLines(
-	input: string,
-	options?: { decodeUriComponent?: boolean }
-): string | string[];
-export function tryDecodeSubscriptionLines(
-	input: unknown,
-	options?: { decodeUriComponent?: boolean }
-): unknown;
-export function tryDecodeSubscriptionLines(
-	input: unknown,
-	{ decodeUriComponent = false }: { decodeUriComponent?: boolean } = {}
+    input: unknown,
+    options: { decodeUriComponent?: boolean } = {}
 ): unknown {
-	if (typeof input !== 'string') {
-		return input;
-	}
-
-	const trimmed = input.trim();
-	if (trimmed === '') {
-		return trimmed;
-	}
-
-	const splitIfMultiple = (value: unknown): unknown => {
-		if (typeof value !== 'string') {
-			return value;
-		}
-
-		const normalized = value.replace(/\r\n/g, '\n');
-		const segments = normalized
-			.split('\n')
-			.map(segment => segment.trim())
-			.filter(segment => segment !== '');
-
-		if (segments.length > 1 && segments.some(segment => segment.includes('://'))) {
-			return segments;
-		}
-
-		return normalized.trim();
-	};
-
-	const directResult = splitIfMultiple(trimmed);
-	if (Array.isArray(directResult)) {
-		return directResult;
-	}
-	if (typeof directResult === 'string' && directResult.includes('://')) {
-		return directResult;
-	}
-
-	try {
-		let decoded = decodeBase64(trimmed);
-		if (decodeUriComponent && decoded.includes('%')) {
-			const hasProtocolScheme = decoded.includes('://');
-			if (!hasProtocolScheme) {
-				try {
-					decoded = decodeURIComponent(decoded);
-				} catch (_) {
-					// ignore URI decode errors and fall back to the decoded string
-				}
-			}
-		}
-
-		const decodedResult = splitIfMultiple(decoded);
-		if (Array.isArray(decodedResult)) {
-			return decodedResult;
-		}
-		if (typeof decodedResult === 'string' && decodedResult.includes('://')) {
-			return decodedResult;
-		}
-	} catch (_) {
-		// ignore decoding errors and return the original trimmed input
-	}
-
-	return trimmed;
+    if (typeof input !== 'string') return input;
+    const original = input.trim();
+    if (!original) return original;
+    const splitLines = (text: string): string | string[] => {
+        const normalized = text.replace(/\r\n?/g, '\n');
+        const rows = normalized.split('\n').map(row => row.trim()).filter(Boolean);
+        return rows.length > 1 && rows.some(row => row.includes('://')) ? rows : normalized.trim();
+    };
+    const hasScheme = (text: string) => text.includes('://');
+    if (hasScheme(original)) return splitLines(original);
+    try {
+        let text = decodeBase64(original);
+        if (options.decodeUriComponent && text.includes('%') && !hasScheme(text)) {
+            try { text = decodeURIComponent(text); } catch { /* keep decoded text */ }
+        }
+        const result = splitLines(text);
+        if (Array.isArray(result) ? result.some(hasScheme) : hasScheme(result)) return result;
+    } catch { /* not Base64 */ }
+    return original;
 }
 
-export function groupProxiesByCountry(
-	proxies: unknown,
-	{
-		getName,
-		preserveReferences = false
-	}: {
-		getName?: (proxy: any) => unknown;
-		preserveReferences?: boolean;
-	} = {}
-): Record<string, CountryGroupInfo> {
-	const extractor = typeof getName === 'function'
-		? getName
-		: (proxy: any): unknown => {
-			if (proxy == null) return undefined;
-			if (typeof proxy === 'string') {
-				return proxy;
-			}
-			if (typeof proxy === 'object') {
-				return proxy.name ?? proxy.tag ?? proxy.id ?? proxy.ps;
-			}
-			return undefined;
-		};
-
-	const normalizeName = (value: unknown): string | undefined => {
-		if (typeof value !== 'string') {
-			return undefined;
-		}
-		const trimmed = value.trim();
-		if (!trimmed) {
-			return undefined;
-		}
-		const eqIndex = trimmed.indexOf('=');
-		if (eqIndex > -1) {
-			const beforeEq = trimmed.slice(0, eqIndex).trim();
-			if (beforeEq) {
-				return beforeEq;
-			}
-		}
-		return trimmed;
-	};
-
-	const grouped: Record<string, CountryGroupInfo> = {};
-	if (!Array.isArray(proxies) || proxies.length === 0) {
-		return grouped;
-	}
-
-	proxies.forEach(proxy => {
-		const rawName = extractor(proxy);
-		const proxyName = normalizeName(rawName);
-		if (!proxyName) {
-			return;
-		}
-		const reference = preserveReferences && typeof rawName === 'string' ? rawName : proxyName;
-		const countryInfo = parseCountryFromNodeName(proxyName);
-		if (!countryInfo) {
-			return;
-		}
-		const { name } = countryInfo;
-		if (!grouped[name]) {
-			grouped[name] = { ...countryInfo, proxies: [] };
-		}
-		grouped[name].proxies.push(reference);
-	});
-
-	return grouped;
+export function deepCopy<T>(value: T): T {
+    if (value === null || typeof value !== 'object') return value;
+    if (Array.isArray(value)) return value.map(item => deepCopy(item)) as T;
+    const copy: Record<string, unknown> = {};
+    for (const key of Object.keys(value as Record<string, unknown>)) {
+        const next = (value as Record<string, unknown>)[key];
+        if (next !== undefined) copy[key] = deepCopy(next);
+    }
+    return copy as T;
 }
 
 export function createStableProviderName(url: unknown): string {
-	if (typeof url !== 'string' || url.trim() === '') {
-		throw new Error('Provider URL must be a non-empty string');
-	}
-
-	const normalizedUrl = url.trim();
-	let hash = FNV_32_OFFSET_BASIS;
-	for (let i = 0; i < normalizedUrl.length; i++) {
-		hash ^= normalizedUrl.charCodeAt(i);
-		hash = Math.imul(hash, FNV_32_PRIME);
-	}
-
-	return `_auto_provider_${(hash >>> 0).toString(36)}`;
+    if (typeof url !== 'string' || !url.trim()) throw new Error('Provider URL must be a non-empty string');
+    let hash = 0x811c9dc5;
+    for (let i = 0; i < url.trim().length; i++) {
+        hash ^= url.trim().charCodeAt(i);
+        hash = Math.imul(hash, 0x01000193);
+    }
+    return `_auto_provider_${(hash >>> 0).toString(36)}`;
 }
 
-export function deepCopy<T>(obj: T): T {
-	if (obj === null || typeof obj !== 'object') {
-		return obj;
-	}
-	if (Array.isArray(obj)) {
-		return obj.map(item => deepCopy(item)) as T;
-	}
-	const newObj: Record<string, unknown> = {};
-	for (const key in obj) {
-		if (Object.prototype.hasOwnProperty.call(obj, key)) {
-			newObj[key] = deepCopy((obj as Record<string, unknown>)[key]);
-		}
-	}
-	return newObj as T;
+export function generateWebPath(length = 7): string {
+    const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
+    let result = '';
+    for (let i = 0; i < length; i++) result += alphabet[Math.floor(Math.random() * alphabet.length)];
+    return result;
 }
 
-export function generateWebPath(length = PATH_LENGTH): string {
-	const characters = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789'
-	let result = ''
-	for (let i = 0; i < length; i++) {
-		result += characters.charAt(Math.floor(Math.random() * characters.length))
-	}
-	return result
+export function parseServerInfo(serverInfo: unknown): { host: string | null; port: number | null } {
+    if (typeof serverInfo !== 'string' || !serverInfo) return { host: null, port: null };
+    if (serverInfo.startsWith('[')) {
+        const end = serverInfo.indexOf(']');
+        if (end < 0) return { host: null, port: null };
+        return { host: serverInfo.slice(1, end), port: Number.parseInt(serverInfo.slice(end + 2), 10) };
+    }
+    const colon = serverInfo.lastIndexOf(':');
+    if (colon < 0) return { host: serverInfo, port: null };
+    return { host: serverInfo.slice(0, colon), port: Number.parseInt(serverInfo.slice(colon + 1), 10) };
 }
 
-export function parseServerInfo(serverInfo: unknown): {
-	host: string | null;
-	port: number | null;
-	username?: string;
-} {
-	if (!serverInfo || typeof serverInfo !== 'string') {
-		return { host: null, port: null };
-	}
-	let host: string;
-	let port: string;
-	if (serverInfo.startsWith('[')) {
-		const closeBracketIndex = serverInfo.indexOf(']');
-		host = serverInfo.slice(1, closeBracketIndex);
-		port = serverInfo.slice(closeBracketIndex + 2); // +2 to skip ']:'
-	} else {
-		const lastColonIndex = serverInfo.lastIndexOf(':');
-		host = serverInfo.slice(0, lastColonIndex);
-		port = serverInfo.slice(lastColonIndex + 1);
-	}
-	return { host, port: parseInt(port) };
+export function parseUrlParams(url: string): { addressPart: string; params: Record<string, string>; name: string } {
+    const schemeAt = url.indexOf('://');
+    const rest = schemeAt >= 0 ? url.slice(schemeAt + 3) : url;
+    const hashAt = rest.indexOf('#');
+    const beforeHash = hashAt >= 0 ? rest.slice(0, hashAt) : rest;
+    let rawName = hashAt >= 0 ? rest.slice(hashAt + 1) : '';
+    try { rawName = decodeURIComponent(rawName); } catch { /* keep original */ }
+    const queryAt = beforeHash.indexOf('?');
+    const addressPart = queryAt >= 0 ? beforeHash.slice(0, queryAt) : beforeHash;
+    const params = Object.fromEntries(new URLSearchParams(queryAt >= 0 ? beforeHash.slice(queryAt + 1) : ''));
+    return { addressPart, params, name: rawName };
 }
 
-export function parseUrlParams(url: string): {
-	addressPart: string;
-	params: Record<string, string>;
-	name: string;
-} {
-	const [, rest] = url.split('://');
-	const [addressPart, ...remainingParts] = rest.split('?');
-	const paramsPart = remainingParts.join('?');
-
-	const [paramsOnly, ...fragmentParts] = paramsPart.split('#');
-	const searchParams = new URLSearchParams(paramsOnly);
-	const params = Object.fromEntries(searchParams.entries());
-
-	let name = fragmentParts.length > 0 ? fragmentParts.join('#') : '';
-	try {
-		name = decodeURIComponent(name);
-	} catch (error) { };
-
-	return { addressPart, params, name };
+const insecureNames = ['insecure', 'allowInsecure', 'allow_insecure', 'skip-cert-verify'];
+export function parseInsecureParam(params: Record<string, unknown> = {}): boolean {
+    return insecureNames.some(key => parseBool(params[key]) === true);
 }
 
 export function createTlsConfig(params: Record<string, string | undefined>): TlsConfig {
-	let tls: TlsConfig = { enabled: false };
-	if (params.security && params.security !== 'none') {
-		tls = {
-			enabled: true,
-			server_name: params.sni || params.host,
-			insecure: parseInsecureParam(params),
-			// utls: {
-			//   enabled: true,
-			//   fingerprint: "chrome"
-			// },
-		};
-		if (params.security === 'reality') {
-			const supportX25519Mlkem768 = parseBool(params['support-x25519mlkem768']);
-			tls.reality = {
-				enabled: true,
-				public_key: params.pbk,
-				short_id: params.sid,
-				...(supportX25519Mlkem768 !== undefined ? { support_x25519mlkem768: supportX25519Mlkem768 } : {}),
-			};
-		}
-	}
-	return tls;
+    if (!params.security || params.security === 'none') return { enabled: false };
+    const tls: TlsConfig = { enabled: true, server_name: params.sni || params.host, insecure: parseInsecureParam(params) };
+    if (params.security === 'reality') {
+        const support = parseBool(params['support-x25519mlkem768']);
+        tls.reality = {
+            enabled: true,
+            public_key: params.pbk,
+            short_id: params.sid,
+            ...(support !== undefined ? { support_x25519mlkem768: support } : {}),
+        };
+    }
+    return tls;
 }
 
-// Xray renamed `tcp` to `raw`, and links often omit `type` entirely; all of
-// them mean "no transport layer", not a transport with an empty type.
-const PLAIN_TCP_TYPES = new Set([undefined, '', 'tcp', 'raw']);
-
-// `splithttp` is the pre-rename spelling of `xhttp`.
-const TRANSPORT_ALIASES: Record<string, string> = { splithttp: 'xhttp' };
-
+const transportAliases: Record<string, string> = { splithttp: 'xhttp' };
 export function createTransportConfig(params: Record<string, string | undefined>): TransportConfig | undefined {
-	if (PLAIN_TCP_TYPES.has(params.type)) return undefined;
-	const type = (params.type && TRANSPORT_ALIASES[params.type]) || params.type;
-	return {
-		type,
-		path: params.path ?? undefined,
-		...(params.host && { 'headers': { 'host': params.host } }),
-		...(type === 'xhttp' && params.mode && { mode: params.mode }),
-		...(params.type === 'grpc' && {
-			service_name: params.serviceName ?? undefined,
-		})
-	};
+    if (params.type == null || params.type === '' || params.type === 'tcp' || params.type === 'raw') return undefined;
+    const type = transportAliases[params.type] || params.type;
+    return {
+        type,
+        path: params.path,
+        ...(params.host ? { headers: { host: params.host } } : {}),
+        ...(type === 'xhttp' && params.mode ? { mode: params.mode } : {}),
+        ...(type === 'grpc' && params.serviceName ? { service_name: params.serviceName } : {}),
+    };
 }
 
-// Share links spell the flag several ways and send it as a string, so "0" must
-// stay false instead of disabling certificate verification.
-const INSECURE_PARAM_KEYS = ['insecure', 'allowInsecure', 'allow_insecure', 'skip-cert-verify'];
-export function parseInsecureParam(params: Record<string, unknown> = {}): boolean {
-	return INSECURE_PARAM_KEYS.some(key => parseBool(params[key]) === true);
-}
-
-// uTLS fingerprint from a share link's `fp`; undefined leaves the client default.
 export function createUtlsConfig(fingerprint?: string): { enabled: true; fingerprint: string } | undefined {
-	return fingerprint ? { enabled: true, fingerprint } : undefined;
+    return fingerprint ? { enabled: true, fingerprint } : undefined;
 }
 
-// Parse boolean value from various formats
 export function parseBool(value: unknown, fallback?: boolean): boolean | undefined {
-	if (value === undefined || value === null) return fallback;
-	if (typeof value === 'boolean') return value;
-	const lowered = String(value).toLowerCase();
-	if (lowered === 'true' || lowered === '1') return true;
-	if (lowered === 'false' || lowered === '0') return false;
-	return fallback;
+    if (value == null) return fallback;
+    if (typeof value === 'boolean') return value;
+    const text = String(value).trim().toLowerCase();
+    if (text === 'true' || text === '1') return true;
+    if (text === 'false' || text === '0') return false;
+    return fallback;
 }
 
-// Parse number value safely
 export function parseMaybeNumber(value: unknown): number | undefined {
-	if (value === undefined || value === null) return undefined;
-	const num = Number(value);
-	return Number.isNaN(num) ? undefined : num;
+    if (value == null || value === '') return undefined;
+    const number = Number(value);
+    return Number.isNaN(number) ? undefined : number;
 }
 
-// Parse comma-separated string to array
 export function parseArray<T = string>(value: unknown): T[] | undefined {
-	if (!value) return undefined;
-	if (Array.isArray(value)) return value as T[];
-	return String(value)
-		.split(',')
-		.map(entry => entry.trim())
-		.filter(entry => entry.length > 0) as T[];
+    if (!value) return undefined;
+    if (Array.isArray(value)) return value as T[];
+    const items = String(value).split(',').map(part => part.trim()).filter(Boolean);
+    return items.length ? items as T[] : undefined;
 }
 
 export const COUNTRY_DATA: Record<string, Omit<CountryInfo, 'code'>> = {
-	'HK': { name: 'Hong Kong', emoji: '🇭🇰', aliases: ['香港', 'Hong Kong', 'HK'] },
-	'TW': { name: 'Taiwan', emoji: '🇹🇼', aliases: ['台湾', 'Taiwan', 'TW'] },
-	'JP': { name: 'Japan', emoji: '🇯🇵', aliases: ['日本', 'Japan', 'JP'] },
-	'KR': { name: 'Korea', emoji: '🇰🇷', aliases: ['韩国', 'Korea', 'KR'] },
-	'SG': { name: 'Singapore', emoji: '🇸🇬', aliases: ['新加坡', 'Singapore', 'SG'] },
-	'US': { name: 'United States', emoji: '🇺🇸', aliases: ['美国', 'United States', 'US'] },
-	'GB': { name: 'United Kingdom', emoji: '🇬🇧', aliases: ['英国', 'United Kingdom', 'UK', 'GB'] },
-	'DE': { name: 'Germany', emoji: '🇩🇪', aliases: ['德国', 'Germany'] },
-	'FR': { name: 'France', emoji: '🇫🇷', aliases: ['法国', 'France'] },
-	'RU': { name: 'Russia', emoji: '🇷🇺', aliases: ['俄罗斯', 'Russia'] },
-	'CA': { name: 'Canada', emoji: '🇨🇦', aliases: ['加拿大', 'Canada'] },
-	'AU': { name: 'Australia', emoji: '🇦🇺', aliases: ['澳大利亚', 'Australia'] },
-	'IN': { name: 'India', emoji: '🇮🇳', aliases: ['印度', 'India'] },
-	'BR': { name: 'Brazil', emoji: '🇧🇷', aliases: ['巴西', 'Brazil'] },
-	'ZA': { name: 'South Africa', emoji: '🇿🇦', aliases: ['南非', 'South Africa'] },
-	'AR': { name: 'Argentina', emoji: '🇦🇷', aliases: ['阿根廷', 'Argentina'] },
-	'TR': { name: 'Turkey', emoji: '🇹🇷', aliases: ['土耳其', 'Turkey'] },
-	'NL': { name: 'Netherlands', emoji: '🇳🇱', aliases: ['荷兰', 'Netherlands'] },
-	'CH': { name: 'Switzerland', emoji: '🇨🇭', aliases: ['瑞士', 'Switzerland'] },
-	'SE': { name: 'Sweden', emoji: '🇸🇪', aliases: ['瑞典', 'Sweden'] },
-	'IT': { name: 'Italy', emoji: '🇮🇹', aliases: ['意大利', 'Italy'] },
-	'ES': { name: 'Spain', emoji: '🇪🇸', aliases: ['西班牙', 'Spain'] },
-	'IE': { name: 'Ireland', emoji: '🇮🇪', aliases: ['爱尔兰', 'Ireland'] },
-	'MY': { name: 'Malaysia', emoji: '🇲🇾', aliases: ['马来西亚', 'Malaysia'] },
-	'TH': { name: 'Thailand', emoji: '🇹🇭', aliases: ['泰国', 'Thailand'] },
-	'VN': { name: 'Vietnam', emoji: '🇻🇳', aliases: ['越南', 'Vietnam'] },
-	'PH': { name: 'Philippines', emoji: '🇵🇭', aliases: ['菲律宾', 'Philippines'] },
-	'ID': { name: 'Indonesia', emoji: '🇮🇩', aliases: ['印度尼西亚', 'Indonesia'] },
-	'NZ': { name: 'New Zealand', emoji: '🇳🇿', aliases: ['新西兰', 'New Zealand'] },
-	'AE': { name: 'United Arab Emirates', emoji: '🇦🇪', aliases: ['阿联酋', 'United Arab Emirates'] },
+    HK: { name: 'Hong Kong', emoji: '🇭🇰', aliases: ['香港', 'Hong Kong', 'HK'] },
+    TW: { name: 'Taiwan', emoji: '🇹🇼', aliases: ['台湾', 'Taiwan', 'TW'] },
+    JP: { name: 'Japan', emoji: '🇯🇵', aliases: ['日本', 'Japan', 'JP'] },
+    KR: { name: 'Korea', emoji: '🇰🇷', aliases: ['韩国', 'Korea', 'KR'] },
+    SG: { name: 'Singapore', emoji: '🇸🇬', aliases: ['新加坡', 'Singapore', 'SG'] },
+    US: { name: 'United States', emoji: '🇺🇸', aliases: ['美国', 'United States', 'US'] },
+    GB: { name: 'United Kingdom', emoji: '🇬🇧', aliases: ['英国', 'United Kingdom', 'UK', 'GB'] },
+    DE: { name: 'Germany', emoji: '🇩🇪', aliases: ['德国', 'Germany'] },
+    FR: { name: 'France', emoji: '🇫🇷', aliases: ['法国', 'France'] },
+    RU: { name: 'Russia', emoji: '🇷🇺', aliases: ['俄罗斯', 'Russia'] },
+    CA: { name: 'Canada', emoji: '🇨🇦', aliases: ['加拿大', 'Canada'] },
+    AU: { name: 'Australia', emoji: '🇦🇺', aliases: ['澳大利亚', 'Australia'] },
+    IN: { name: 'India', emoji: '🇮🇳', aliases: ['印度', 'India'] },
+    BR: { name: 'Brazil', emoji: '🇧🇷', aliases: ['巴西', 'Brazil'] },
+    ZA: { name: 'South Africa', emoji: '🇿🇦', aliases: ['南非', 'South Africa'] },
+    AR: { name: 'Argentina', emoji: '🇦🇷', aliases: ['阿根廷', 'Argentina'] },
+    TR: { name: 'Turkey', emoji: '🇹🇷', aliases: ['土耳其', 'Turkey'] },
+    NL: { name: 'Netherlands', emoji: '🇳🇱', aliases: ['荷兰', 'Netherlands'] },
+    CH: { name: 'Switzerland', emoji: '🇨🇭', aliases: ['瑞士', 'Switzerland'] },
+    SE: { name: 'Sweden', emoji: '🇸🇪', aliases: ['瑞典', 'Sweden'] },
+    IT: { name: 'Italy', emoji: '🇮🇹', aliases: ['意大利', 'Italy'] },
+    ES: { name: 'Spain', emoji: '🇪🇸', aliases: ['西班牙', 'Spain'] },
+    IE: { name: 'Ireland', emoji: '🇮🇪', aliases: ['爱尔兰', 'Ireland'] },
+    MY: { name: 'Malaysia', emoji: '🇲🇾', aliases: ['马来西亚', 'Malaysia'] },
+    TH: { name: 'Thailand', emoji: '🇹🇭', aliases: ['泰国', 'Thailand'] },
+    VN: { name: 'Vietnam', emoji: '🇻🇳', aliases: ['越南', 'Vietnam'] },
+    PH: { name: 'Philippines', emoji: '🇵🇭', aliases: ['菲律宾', 'Philippines'] },
+    ID: { name: 'Indonesia', emoji: '🇮🇩', aliases: ['印度尼西亚', 'Indonesia'] },
+    NZ: { name: 'New Zealand', emoji: '🇳🇿', aliases: ['新西兰', 'New Zealand'] },
+    AE: { name: 'United Arab Emirates', emoji: '🇦🇪', aliases: ['阿联酋', 'United Arab Emirates'] },
 };
 
-// JavaScript and Mihomo's regexp2 disagree on \b next to non-ASCII letters.
-// Only short codes need delimiters; capture the code without the delimiters.
-function countryPattern(aliases: Iterable<string>): string {
-	const codes: string[] = [];
-	const names: string[] = [];
-	for (const alias of aliases) {
-		if (/^[a-z]{1,3}$/i.test(alias)) {
-			codes.push(alias);
-		} else {
-			names.push(alias.replace(/[-\/\\^$*+?.()|[\]{}]/g, '\\$&'));
-		}
-	}
-	// Prefer 印度尼西亚 over its prefix 印度.
-	names.sort((a, b) => b.length - a.length);
-	if (codes.length) {
-		names.push('(?:^|[^a-zA-Z0-9_])(' + codes.join('|') + ')(?:$|[^a-zA-Z0-9_])');
-	}
-	return names.join('|');
+const aliases: Array<{ text: string; code: string; short: boolean }> = [];
+for (const [code, info] of Object.entries(COUNTRY_DATA)) {
+    for (const alias of [...info.aliases, info.emoji]) {
+        aliases.push({ text: alias.toLowerCase(), code, short: /^[a-z]{1,3}$/i.test(alias) });
+    }
 }
+aliases.sort((a, b) => b.text.length - a.text.length);
 
-const countryCodes = new Map<string, string>(Object.entries(COUNTRY_DATA).flatMap(([code, country]) =>
-	[...country.aliases, country.emoji].map(alias => [alias.toLowerCase(), code] as [string, string])
-));
-const countryRegex = new RegExp(countryPattern(countryCodes.keys()), 'i');
+function isWordCodeChar(ch: string | undefined): boolean {
+    return !!ch && /[a-z0-9_]/i.test(ch);
+}
 
 export function parseCountryFromNodeName(nodeName: string): CountryInfo | null {
-	const match = nodeName.match(countryRegex);
-	if (!match) return null;
-	const code = countryCodes.get((match[1] || match[0]).toLowerCase());
-	return code ? { code, ...COUNTRY_DATA[code] } : null;
+    const lower = String(nodeName ?? '').toLowerCase();
+    for (const entry of aliases) {
+        let from = 0;
+        while (true) {
+            const pos = lower.indexOf(entry.text, from);
+            if (pos < 0) break;
+            const end = pos + entry.text.length;
+            if (!entry.short || (!isWordCodeChar(lower[pos - 1]) && !isWordCodeChar(lower[end]))) {
+                return { code: entry.code, ...COUNTRY_DATA[entry.code] };
+            }
+            from = pos + 1;
+        }
+    }
+    return null;
 }
 
-export function buildCountryNameFilter(
-	{ emoji, aliases }: { emoji?: string; aliases?: string[] } = {}
-): string | null {
-	const values = [...(aliases || [])];
-	if (emoji) values.push(emoji);
-	const pattern = countryPattern(values.filter(Boolean));
-	return pattern ? '(?i)' + pattern : null;
+export function groupProxiesByCountry(
+    proxies: unknown,
+    options: { getName?: (proxy: any) => unknown; preserveReferences?: boolean } = {}
+): Record<string, CountryGroupInfo> {
+    const result: Record<string, CountryGroupInfo> = {};
+    if (!Array.isArray(proxies)) return result;
+    const nameOf = options.getName ?? ((item: any) => {
+        if (typeof item === 'string') return item.split('=')[0].trim();
+        if (item && typeof item === 'object') return item.name ?? item.tag ?? item.ps;
+        return undefined;
+    });
+    for (const proxy of proxies) {
+        const raw = nameOf(proxy);
+        if (typeof raw !== 'string') continue;
+        const eq = raw.indexOf('=');
+        const clean = (eq > 0 ? raw.slice(0, eq) : raw).trim();
+        if (!clean) continue;
+        const info = parseCountryFromNodeName(clean);
+        if (!info) continue;
+        const bucket = result[info.name] ??= { name: info.name, emoji: info.emoji, aliases: [...info.aliases], proxies: [] };
+        bucket.proxies.push(options.preserveReferences ? raw : clean);
+    }
+    return result;
+}
+
+function escapeRegex(text: string): string {
+    return text.replace(/[-/\\^$*+?.()|[\]{}]/g, '\\$&');
+}
+
+function countryPattern(values: string[]): string {
+    const words: string[] = [];
+    const codes: string[] = [];
+    for (const value of values) {
+        if (!value) continue;
+        if (/^[a-z]{1,3}$/i.test(value)) codes.push(value);
+        else words.push(escapeRegex(value));
+    }
+    words.sort((a, b) => b.length - a.length);
+    if (codes.length) words.push(`(?:^|[^a-zA-Z0-9_])(?:${codes.join('|')})(?:$|[^a-zA-Z0-9_])`);
+    return words.join('|');
+}
+
+export function buildCountryNameFilter({ emoji, aliases = [] }: { emoji?: string; aliases?: string[] } = {}): string | null {
+    const pattern = countryPattern([...aliases, ...(emoji ? [emoji] : [])]);
+    return pattern ? `(?i)${pattern}` : null;
 }

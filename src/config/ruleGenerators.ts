@@ -1,208 +1,61 @@
-/**
- * Rule Generators
- * Functions for generating rules and rule sets
- */
-
-import { UNIFIED_RULES, PREDEFINED_RULE_SETS } from './rules.js';
-import { SITE_RULE_SET_BASE_URL, IP_RULE_SET_BASE_URL, CLASH_SITE_RULE_SET_BASE_URL, CLASH_IP_RULE_SET_BASE_URL } from './ruleUrls.js';
+import { PREDEFINED_RULE_SETS, UNIFIED_RULES } from './rules.js';
+import { CLASH_IP_RULE_SET_BASE_URL, CLASH_SITE_RULE_SET_BASE_URL, IP_RULE_SET_BASE_URL, SITE_RULE_SET_BASE_URL } from './ruleUrls.js';
 import { normalizeCustomRules } from './customRules.js';
-import type {
-	ClashRuleProvider,
-	GeneratedRule,
-	RuleSetDefinition,
-	SelectedRules
-} from '../types/index.js';
+import type { ClashRuleProvider, GeneratedRule, RuleSetDefinition, SelectedRules } from '../types/index.js';
 
-// Helper function to get outbounds based on selected rule names
-export function getOutbounds(selectedRuleNames: unknown): string[] {
-	if (!selectedRuleNames || !Array.isArray(selectedRuleNames)) {
-		return [];
-	}
-	return UNIFIED_RULES
-		.filter(rule => selectedRuleNames.includes(rule.name))
-		.map(rule => rule.name);
+function selectedNames(selected: SelectedRules): string[] {
+    if (typeof selected === 'string' && PREDEFINED_RULE_SETS[selected]) return PREDEFINED_RULE_SETS[selected];
+    if (Array.isArray(selected) && selected.length) return selected;
+    return PREDEFINED_RULE_SETS.minimal;
 }
 
-// Helper function to generate rules based on selected rule names
-export function generateRules(selectedRules: SelectedRules = [], customRules: unknown = []): GeneratedRule[] {
-	if (typeof selectedRules === 'string' && PREDEFINED_RULE_SETS[selectedRules]) {
-		selectedRules = PREDEFINED_RULE_SETS[selectedRules];
-	}
-
-	if (!selectedRules || selectedRules.length === 0) {
-		selectedRules = PREDEFINED_RULE_SETS.minimal;
-	}
-
-	const rules: GeneratedRule[] = [];
-
-	UNIFIED_RULES.forEach(rule => {
-		if (selectedRules.includes(rule.name)) {
-			rules.push({
-				site_rules: rule.site_rules,
-				ip_rules: rule.ip_rules,
-				domain_suffix: rule?.domain_suffix,
-				ip_cidr: rule?.ip_cidr,
-				outbound: rule.name
-			});
-		}
-	});
-
-	// Copy before reversing: callers' arrays must stay untouched.
-	[...normalizeCustomRules(customRules).filter(rule => rule.name)].reverse().forEach((rule) => {
-		rules.unshift({
-			site_rules: rule.site,
-			ip_rules: rule.ip,
-			domain_suffix: rule.domain_suffix,
-			domain_keyword: rule.domain_keyword,
-			ip_cidr: rule.ip_cidr,
-			src_ip_cidr: rule.src_ip_cidr,
-			protocol: rule.protocol,
-			outbound: rule.name
-		});
-	});
-
-	return rules;
+export function getOutbounds(selected: unknown): string[] {
+    if (!Array.isArray(selected)) return [];
+    return UNIFIED_RULES.filter(rule => selected.includes(rule.name)).map(rule => rule.name);
 }
 
-export function generateRuleSets(
-	selectedRules: SelectedRules = [],
-	customRules: unknown = []
-): { site_rule_sets: RuleSetDefinition[]; ip_rule_sets: RuleSetDefinition[] } {
-	if (typeof selectedRules === 'string' && PREDEFINED_RULE_SETS[selectedRules]) {
-		selectedRules = PREDEFINED_RULE_SETS[selectedRules];
-	}
-
-	if (!selectedRules || selectedRules.length === 0) {
-		selectedRules = PREDEFINED_RULE_SETS.minimal;
-	}
-
-	const selectedRulesSet = new Set(selectedRules);
-
-	const siteRuleSets = new Set<string>();
-	const ipRuleSets = new Set<string>();
-
-	UNIFIED_RULES.forEach(rule => {
-		if (selectedRulesSet.has(rule.name)) {
-			rule.site_rules.forEach(siteRule => siteRuleSets.add(siteRule));
-			rule.ip_rules.forEach(ipRule => ipRuleSets.add(ipRule));
-		}
-	});
-
-	// DNS rules require these sets even when their routing rules are not selected.
-	['geolocation-cn', 'cn', 'geolocation-!cn'].forEach(rule => siteRuleSets.add(rule));
-
-	normalizeCustomRules(customRules).forEach(rule => {
-		rule.site.forEach(site => siteRuleSets.add(site));
-		rule.ip.forEach(ip => ipRuleSets.add(ip));
-	});
-
-	const site_rule_sets: RuleSetDefinition[] = Array.from(siteRuleSets).map(rule => ({
-		tag: rule,
-		type: 'remote',
-		format: 'binary',
-		url: `${SITE_RULE_SET_BASE_URL}${rule}.srs`,
-	}));
-
-	const ip_rule_sets: RuleSetDefinition[] = Array.from(ipRuleSets).map(rule => ({
-		tag: `${rule}-ip`,
-		type: 'remote',
-		format: 'binary',
-		url: `${IP_RULE_SET_BASE_URL}${rule}.srs`,
-	}));
-
-	return { site_rule_sets, ip_rule_sets };
+export function generateRules(selected: SelectedRules = [], custom: unknown = []): GeneratedRule[] {
+    const names = new Set(selectedNames(selected));
+    const builtin: GeneratedRule[] = UNIFIED_RULES.filter(rule => names.has(rule.name)).map(rule => ({
+        site_rules: [...rule.site_rules], ip_rules: [...rule.ip_rules], outbound: rule.name,
+    }));
+    const own = normalizeCustomRules(custom).filter(rule => rule.name).map(rule => ({
+        site_rules: [...rule.site], ip_rules: [...rule.ip],
+        domain_suffix: [...rule.domain_suffix], domain_keyword: [...rule.domain_keyword], ip_cidr: [...rule.ip_cidr],
+        src_ip_cidr: [...rule.src_ip_cidr], protocol: [...rule.protocol],
+        outbound: rule.name,
+    }));
+    return [...own, ...builtin];
 }
 
-// Generate rule sets for Clash using .mrs format
-export function generateClashRuleSets(
-	selectedRules: SelectedRules = [],
-	customRules: unknown = [],
-	useMrs = true
-): { site_rule_providers: Record<string, ClashRuleProvider>; ip_rule_providers: Record<string, ClashRuleProvider> } {
-	if (typeof selectedRules === 'string' && PREDEFINED_RULE_SETS[selectedRules]) {
-		selectedRules = PREDEFINED_RULE_SETS[selectedRules];
-	}
+export function generateRuleSets(selected: SelectedRules = [], custom: unknown = []) {
+    const names = new Set(selectedNames(selected));
+    const site = new Set<string>();
+    const ip = new Set<string>();
+    for (const rule of UNIFIED_RULES) if (names.has(rule.name)) { rule.site_rules.forEach(v => site.add(v)); rule.ip_rules.forEach(v => ip.add(v)); }
+    for (const rule of ['geolocation-cn', 'cn', 'geolocation-!cn']) site.add(rule);
+    for (const rule of normalizeCustomRules(custom)) { rule.site.forEach(v => site.add(v)); rule.ip.forEach(v => ip.add(v)); }
+    const site_rule_sets: RuleSetDefinition[] = [...site].map(tag => ({ tag, type: 'remote', format: 'binary', url: `${SITE_RULE_SET_BASE_URL}${tag}.srs` }));
+    const ip_rule_sets: RuleSetDefinition[] = [...ip].map(tag => ({ tag: `${tag}-ip`, type: 'remote', format: 'binary', url: `${IP_RULE_SET_BASE_URL}${tag}.srs` }));
+    return { site_rule_sets, ip_rule_sets };
+}
 
-	if (!selectedRules || selectedRules.length === 0) {
-		selectedRules = PREDEFINED_RULE_SETS.minimal;
-	}
-
-	// Determine format based on client compatibility
-	const format = useMrs ? 'mrs' : 'yaml';
-	const ext = useMrs ? '.mrs' : '.yaml';
-
-	const selectedRulesSet = new Set<string>(selectedRules);
-
-	const siteRuleSets = new Set<string>();
-	const ipRuleSets = new Set<string>();
-
-	UNIFIED_RULES.forEach(rule => {
-		if (selectedRulesSet.has(rule.name)) {
-			rule.site_rules.forEach(siteRule => siteRuleSets.add(siteRule));
-			rule.ip_rules.forEach(ipRule => ipRuleSets.add(ipRule));
-		}
-	});
-
-	const site_rule_providers: Record<string, ClashRuleProvider> = {};
-	const ip_rule_providers: Record<string, ClashRuleProvider> = {};
-
-	Array.from(siteRuleSets).forEach(rule => {
-		site_rule_providers[rule] = {
-			type: 'http',
-			format: format,
-			behavior: 'domain',
-			url: `${CLASH_SITE_RULE_SET_BASE_URL}${rule}${ext}`,
-			path: `./ruleset/${rule}${ext}`,
-			interval: 86400
-		};
-	});
-
-	Array.from(ipRuleSets).forEach(rule => {
-		ip_rule_providers[`${rule}-ip`] = {
-			type: 'http',
-			format: format,
-			behavior: 'ipcidr',
-			url: `${CLASH_IP_RULE_SET_BASE_URL}${rule}${ext}`,
-			path: `./ruleset/${rule}-ip${ext}`,
-			interval: 86400
-		};
-	});
-
-	// Add Non-China rule set if not included
-	if (!selectedRules.includes('Non-China')) {
-		site_rule_providers['geolocation-!cn'] = {
-			type: 'http',
-			format: format,
-			behavior: 'domain',
-			url: `${CLASH_SITE_RULE_SET_BASE_URL}geolocation-!cn${ext}`,
-			path: `./ruleset/geolocation-!cn${ext}`,
-			interval: 86400
-		};
-	}
-
-	// Add custom rules
-	normalizeCustomRules(customRules).forEach(rule => {
-			rule.site.forEach(site => {
-				site_rule_providers[site] = {
-					type: 'http',
-					format: format,
-					behavior: 'domain',
-					url: `${CLASH_SITE_RULE_SET_BASE_URL}${site}${ext}`,
-					path: `./ruleset/${site}${ext}`,
-					interval: 86400
-				};
-			});
-			rule.ip.forEach(ip => {
-				ip_rule_providers[`${ip}-ip`] = {
-					type: 'http',
-					format: format,
-					behavior: 'ipcidr',
-					url: `${CLASH_IP_RULE_SET_BASE_URL}${ip}${ext}`,
-					path: `./ruleset/${ip}-ip${ext}`,
-					interval: 86400
-				};
-			});
-	});
-
-	return { site_rule_providers, ip_rule_providers };
+export function generateClashRuleSets(selected: SelectedRules = [], custom: unknown = [], useMrs = true) {
+    const names = new Set(selectedNames(selected));
+    const format = useMrs ? 'mrs' : 'yaml';
+    const ext = useMrs ? '.mrs' : '.yaml';
+    const siteSet = new Set<string>();
+    const ipSet = new Set<string>();
+    for (const rule of UNIFIED_RULES) if (names.has(rule.name)) { rule.site_rules.forEach(v => siteSet.add(v)); rule.ip_rules.forEach(v => ipSet.add(v)); }
+    const customRules = normalizeCustomRules(custom);
+    for (const rule of customRules) { rule.site.forEach(v => siteSet.add(v)); rule.ip.forEach(v => ipSet.add(v)); }
+    const site_rule_providers: Record<string, ClashRuleProvider> = {};
+    const ip_rule_providers: Record<string, ClashRuleProvider> = {};
+    const provider = (behavior: 'domain' | 'ipcidr', base: string, key: string, file: string): ClashRuleProvider => ({
+        type: 'http', format, behavior, url: `${base}${file}${ext}`, path: `./ruleset/${file}${ext}`, interval: 86400,
+    });
+    for (const site of siteSet) site_rule_providers[site] = provider('domain', CLASH_SITE_RULE_SET_BASE_URL, site, site);
+    for (const ip of ipSet) ip_rule_providers[`${ip}-ip`] = provider('ipcidr', CLASH_IP_RULE_SET_BASE_URL, `${ip}-ip`, `${ip}-ip`);
+    if (!site_rule_providers['geolocation-!cn']) site_rule_providers['geolocation-!cn'] = provider('domain', CLASH_SITE_RULE_SET_BASE_URL, 'geolocation-!cn', 'geolocation-!cn');
+    return { site_rule_providers, ip_rule_providers };
 }

@@ -2,6 +2,7 @@ export interface TlsRealityConfig {
     enabled?: boolean;
     public_key?: string;
     short_id?: string;
+    support_x25519mlkem768?: boolean;
     [key: string]: any;
 }
 
@@ -28,6 +29,8 @@ export interface TransportConfig {
     path?: string | string[];
     host?: string | string[];
     service_name?: string;
+    mode?: string;
+    method?: string;
     [key: string]: any;
 }
 

@@ -58,6 +58,7 @@ export async function safeFetchText(
     const timeoutMs = options.timeoutMs ?? 15_000;
     let current = assertSafeUrl(rawUrl);
     const visited = new Set<string>();
+    let subscriptionUserinfo: string | undefined;
     for (let hop = 0; hop <= 3; hop++) {
         if (visited.has(current.href)) throw new SafeFetchError('redirect_blocked', 'Redirect loop detected');
         visited.add(current.href);
@@ -73,6 +74,8 @@ export async function safeFetchText(
             const message = error instanceof Error ? error.message : 'network error';
             throw new SafeFetchError('network', `Failed to fetch subscription: ${message}`);
         }
+        const hopUserinfo = response.headers.get('subscription-userinfo');
+        if (hopUserinfo) subscriptionUserinfo = hopUserinfo;
         if (response.status >= 300 && response.status < 400) {
             const location = response.headers.get('location');
             if (!location) throw new SafeFetchError('redirect_blocked', 'Redirect without a location');
@@ -90,7 +93,6 @@ export async function safeFetchText(
             continue;
         }
         if (!response.ok) throw new SafeFetchError('http_status', `Subscription returned HTTP ${response.status}`, response.status);
-        const subscriptionUserinfo = response.headers.get('subscription-userinfo') ?? undefined;
         if (!response.body) throw new SafeFetchError('network', 'Subscription response has no body');
         const reader = response.body.getReader();
         const chunks: Uint8Array[] = [];

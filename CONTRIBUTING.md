@@ -4,7 +4,7 @@
 
 ## 开发环境
 
-- Node.js 20+
+- Node.js 22+
 - `npm ci`
 - 本地运行：`npm run dev`
 - 提交前验证：`npm run typecheck`、`npm test`、`npm run build`
