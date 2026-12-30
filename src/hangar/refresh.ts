@@ -121,40 +121,6 @@ async function buildRecomputedSnapshot(
     }
     const opsVersion = Number(source.ops_version ?? 1);
     const snapshotHash = await sha256Hex(`${nodesJson}|${opsVersion}`);
-    const oldNodes: NormalizedNode[] = source.nodes_json ? JSON.parse(String(source.nodes_json)) as NormalizedNode[] : [];
-    if (oldNodes.length > 0) {
-        const diff = diffSummary(oldNodes.map(n => n.nodeKey), processed.map(n => n.nodeKey));
-        if (diff.droppedRatio > 0.5 || diff.changedRatio > 0.5) {
-            const diffSummaryJson = JSON.stringify({
-                oldCount: oldNodes.length,
-                newCount: processed.length,
-                dropped: diff.dropped,
-                added: diff.added,
-                droppedRatio: diff.droppedRatio,
-                changedRatio: diff.changedRatio,
-            });
-            const pendingRowBytes = textBytes(source.raw_nodes_json) + textBytes(source.nodes_json)
-                + rawBytes + processedBytes + metadataBytes + textBytes(diffSummaryJson);
-            if (pendingRowBytes > HANGAR_LIMITS.maxSourceRowBytes) {
-                return { ok: false, message: 'Pending source row would exceed the size limit' };
-            }
-            return {
-                ok: true,
-                pending: true,
-                fields: {
-                    ...extraFields,
-                    status: 'pending_review',
-                    last_status: 'pending_review',
-                    pending_ops_version: opsVersion,
-                    pending_content_version: snapshotContentVersion,
-                    pending_raw_nodes_json: rawNodesJson,
-                    pending_nodes_json: nodesJson,
-                    pending_snapshot_hash: snapshotHash,
-                    pending_diff_summary: diffSummaryJson,
-                },
-            };
-        }
-    }
     return {
         ok: true,
         pending: false,
@@ -312,45 +278,6 @@ export async function refreshSource(
             + textBytes(trafficFields.traffic_json) + textBytes(source.name) + 512;
         if (rawBytes + processedBytes + metadataBytes > HANGAR_LIMITS.maxSourceRowBytes) {
             return await fail('payload_too_large', 'Source row would exceed the size limit');
-        }
-
-        const oldNodes: NormalizedNode[] = source.nodes_json ? JSON.parse(String(source.nodes_json)) as NormalizedNode[] : [];
-        if (oldNodes.length > 0) {
-            const diff = diffSummary(oldNodes.map(n => n.nodeKey), processed.map(n => n.nodeKey));
-            if (diff.droppedRatio > 0.5 || diff.changedRatio > 0.5) {
-                const diffSummaryJson = JSON.stringify({
-                    oldCount: oldNodes.length,
-                    newCount: processed.length,
-                    dropped: diff.dropped,
-                    added: diff.added,
-                    droppedRatio: diff.droppedRatio,
-                    changedRatio: diff.changedRatio,
-                });
-                const pendingRowBytes = textBytes(source.raw_nodes_json) + textBytes(source.nodes_json)
-                    + rawBytes + processedBytes + metadataBytes + textBytes(diffSummaryJson);
-                if (pendingRowBytes > HANGAR_LIMITS.maxSourceRowBytes) {
-                    return await fail('payload_too_large', 'Pending source row would exceed the size limit');
-                }
-                const wrotePending = await updateSource(db, sourceId, {
-                    ...trafficFields,
-                    status: 'pending_review',
-                    last_status: 'pending_review',
-                    last_error: null,
-                    last_fetch_at: now,
-                    pending_ops_version: opsVersion,
-                    pending_content_version: contentVersion,
-                    pending_raw_nodes_json: rawNodesJson,
-                    pending_nodes_json: nodesJson,
-                    pending_snapshot_hash: snapshotHash,
-                    pending_diff_summary: diffSummaryJson,
-                }, claimId, { refreshDueBase: now, expectedContentVersion: contentVersion });
-                if (!wrotePending) {
-                    await releaseClaim(db, sourceId, claimId);
-                    throw new ConflictError('Refresh claim lost or source content changed before pending snapshot was saved');
-                }
-                await releaseClaim(db, sourceId, claimId);
-                return { status: 'pending_review', sourceId, nodeCount: Number(source.node_count ?? oldNodes.length), snapshotHash, diff };
-            }
         }
 
         const snapshotChanged = snapshotHash !== String(source.snapshot_hash ?? '');

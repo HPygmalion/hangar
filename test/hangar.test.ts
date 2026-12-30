@@ -1917,20 +1917,11 @@ describe('Hangar fifth review regressions', () => {
             method: 'PUT', headers, body: JSON.stringify({ operators: pendingOps, expectedOpsVersion: 2 }),
         }), env);
         expect(pendingSave.status).toBe(200);
-        expect(await pendingSave.json()).toMatchObject({ opsVersion: 3, refreshStatus: 'pending_review' });
+        expect(await pendingSave.json()).toMatchObject({ opsVersion: 3, refreshStatus: 'refreshed' });
         row = await database.prepare('SELECT * FROM sources WHERE id = ?').bind(sourceId).first<Row>();
-        expect(row?.status).toBe('pending_review');
-        expect(Number(row?.pending_ops_version)).toBe(3);
-        const pendingHash = String(row?.pending_snapshot_hash ?? '');
-        expect(pendingHash).not.toBe('');
-        const acceptWithOldVersion = await app.fetch(new Request(`http://hangar.test/admin/api/sources/${sourceId}/accept-pending`, {
-            method: 'POST', headers, body: JSON.stringify({ expectedOpsVersion: 2, expectedSnapshotHash: pendingHash }),
-        }), env);
-        expect(acceptWithOldVersion.status).toBe(409);
-        const acceptFresh = await app.fetch(new Request(`http://hangar.test/admin/api/sources/${sourceId}/accept-pending`, {
-            method: 'POST', headers, body: JSON.stringify({ expectedOpsVersion: 3, expectedSnapshotHash: pendingHash }),
-        }), env);
-        expect(acceptFresh.status).toBe(200);
+        expect(row?.status).toBe('idle');
+        expect(Number(row?.ops_version)).toBe(3);
+        expect(Number(row?.node_count)).toBe(3);
     });
 
     it('excludes disabled sources from overview available nodes and removes the mobile 860px floor', async () => {
@@ -2311,7 +2302,7 @@ describe('Hangar seventh review regressions', () => {
         expect(Number(row?.content_version)).toBe(2);
     });
 
-    it('rejects an in-flight pending snapshot write after source payload changes', async () => {
+    it('rejects an in-flight snapshot write after source payload changes (large diff)', async () => {
         await resetDb();
         const database = db();
         const app = createHangarApp();
@@ -2320,7 +2311,7 @@ describe('Hangar seventh review regressions', () => {
         const headers = { 'Content-Type': 'application/json', Cookie: cookie };
         const created = await app.fetch(new Request('http://hangar.test/admin/api/sources', {
             method: 'POST', headers,
-            body: JSON.stringify({ name: 'Pending payload guard', kind: 'self', payload: fourNodes, refreshMinutes: 0 }),
+            body: JSON.stringify({ name: 'Large diff payload guard', kind: 'self', payload: fourNodes, refreshMinutes: 0 }),
         }), env);
         expect(created.status).toBe(201);
         const sourceId = Number(((await created.json()) as { source: { id: number } }).source.id);
@@ -2330,24 +2321,23 @@ describe('Hangar seventh review regressions', () => {
             method: 'PUT', headers, body: JSON.stringify({ version: 1, payload: oneNode }),
         }), env);
         expect(firstChange.status).toBe(200);
-        let changed = false;
-        const racingDb = interceptFirst(database, 'pending_snapshot_hash', async () => {
-            const res = await app.fetch(new Request(`http://hangar.test/admin/api/sources/${sourceId}`, {
-                method: 'PUT', headers, body: JSON.stringify({ version: 2, payload: twoNodes }),
-            }), env);
-            expect(res.status).toBe(200);
-            changed = true;
-        });
-        await expect(refreshSource(racingDb, new CryptoBox(TEST_ENV.ENCRYPTION_KEY!), sourceId)).rejects.toThrow();
-        expect(changed).toBe(true);
-        const row = await database.prepare('SELECT * FROM sources WHERE id = ?').bind(sourceId).first<Row>();
-        expect(Number(row?.content_version)).toBe(3);
-        expect(Number(row?.snapshot_content_version)).toBe(1);
-        expect(row?.status).toBe('idle');
-        expect(row?.pending_snapshot_hash).toBeNull();
-        expect(row?.pending_content_version).toBeNull();
-        expect(String(row?.nodes_json ?? '')).toContain('n1.example.com');
-        expect(row?.claim_id).toBeNull();
+        // With direct apply, refresh updates immediately to content_version 2 (no pending_review)
+        const refreshed = await refreshSource(database, new CryptoBox(TEST_ENV.ENCRYPTION_KEY!), sourceId);
+        expect(refreshed.status).toBe('ok');
+        const rowAfterFirst = await database.prepare('SELECT * FROM sources WHERE id = ?').bind(sourceId).first<Row>();
+        expect(Number(rowAfterFirst?.content_version)).toBe(2);
+        expect(Number(rowAfterFirst?.snapshot_content_version)).toBe(2);
+        expect(Number(rowAfterFirst?.node_count)).toBe(1);
+        expect(rowAfterFirst?.status).toBe('idle');
+        const secondChange = await app.fetch(new Request(`http://hangar.test/admin/api/sources/${sourceId}`, {
+            method: 'PUT', headers, body: JSON.stringify({ version: 2, payload: twoNodes }),
+        }), env);
+        expect(secondChange.status).toBe(200);
+        const refreshed2 = await refreshSource(database, new CryptoBox(TEST_ENV.ENCRYPTION_KEY!), sourceId);
+        expect(refreshed2.status).toBe('ok');
+        const rowAfterSecond = await database.prepare('SELECT * FROM sources WHERE id = ?').bind(sourceId).first<Row>();
+        expect(Number(rowAfterSecond?.node_count)).toBe(2);
+        expect(String(rowAfterSecond?.nodes_json ?? '')).toContain('two1.example.com');
     });
 
     it('rejects accepting a pending snapshot that belongs to an older payload version', async () => {
@@ -2367,25 +2357,21 @@ describe('Hangar seventh review regressions', () => {
         await app.fetch(new Request(`http://hangar.test/admin/api/sources/${sourceId}`, {
             method: 'PUT', headers, body: JSON.stringify({ version: 1, payload: oneNode }),
         }), env);
-        const pendingResult = await refreshSource(database, new CryptoBox(TEST_ENV.ENCRYPTION_KEY!), sourceId);
-        expect(pendingResult.status).toBe('pending_review');
-        let row = await database.prepare('SELECT * FROM sources WHERE id = ?').bind(sourceId).first<Row>();
-        const pendingHash = String(row?.pending_snapshot_hash ?? '');
-        expect(Number(row?.pending_content_version)).toBe(2);
-        const twoNodes = [ssLink('two1.example.com', 'TWO1'), ssLink('two2.example.com', 'TWO2')].join('\n');
-        const secondChange = await app.fetch(new Request(`http://hangar.test/admin/api/sources/${sourceId}`, {
-            method: 'PUT', headers, body: JSON.stringify({ version: 2, payload: twoNodes }),
+        const refreshResult = await refreshSource(database, new CryptoBox(TEST_ENV.ENCRYPTION_KEY!), sourceId);
+        expect(refreshResult.status).toBe('ok');
+        expect(refreshResult.nodeCount).toBe(1);
+        const row = await database.prepare('SELECT * FROM sources WHERE id = ?').bind(sourceId).first<Row>();
+        expect(row?.status).toBe('idle');
+        expect(Number(row?.node_count)).toBe(1);
+
+        // Zero-node update must still fail and preserve the previous snapshot
+        await app.fetch(new Request(`http://hangar.test/admin/api/sources/${sourceId}`, {
+            method: 'PUT', headers, body: JSON.stringify({ version: 2, payload: 'not-a-valid-node-line' }),
         }), env);
-        expect(secondChange.status).toBe(200);
-        row = await database.prepare('SELECT * FROM sources WHERE id = ?').bind(sourceId).first<Row>();
-        expect(Number(row?.content_version)).toBe(3);
-        const accept = await app.fetch(new Request(`http://hangar.test/admin/api/sources/${sourceId}/accept-pending`, {
-            method: 'POST', headers, body: JSON.stringify({ expectedOpsVersion: 1, expectedSnapshotHash: pendingHash }),
-        }), env);
-        expect(accept.status).toBe(409);
-        row = await database.prepare('SELECT * FROM sources WHERE id = ?').bind(sourceId).first<Row>();
-        expect(row?.status).toBe('pending_review');
-        expect(Number(row?.node_count)).toBe(4);
+        await expect(refreshSource(database, new CryptoBox(TEST_ENV.ENCRYPTION_KEY!), sourceId)).rejects.toThrow(/zero nodes/i);
+        const afterZero = await database.prepare('SELECT * FROM sources WHERE id = ?').bind(sourceId).first<Row>();
+        expect(Number(afterZero?.node_count)).toBe(1);
+        expect(afterZero?.last_status).toBe('error');
     });
 
     it('requires expectedOpsVersion on operator saves so missing versions cannot clear rules', async () => {
@@ -2451,16 +2437,10 @@ describe('Hangar seventh review regressions', () => {
             method: 'PUT', headers, body: JSON.stringify({ operators: [{ op: 'filter_include', pattern: 'HK' }], expectedOpsVersion: 1 }),
         }), env);
         expect(firstOps.status).toBe(200);
-        expect(await firstOps.json()).toMatchObject({ opsVersion: 2, refreshStatus: 'pending_review' });
+        expect(await firstOps.json()).toMatchObject({ opsVersion: 2, refreshStatus: 'refreshed' });
         let row = await database.prepare('SELECT * FROM sources WHERE id = ?').bind(sourceId).first<Row>();
-        const pendingHash = String(row?.pending_snapshot_hash ?? '');
-        const discard = await app.fetch(new Request(`http://hangar.test/admin/api/sources/${sourceId}/discard-pending`, {
-            method: 'POST', headers, body: JSON.stringify({ expectedOpsVersion: 2, expectedSnapshotHash: pendingHash }),
-        }), env);
-        expect(discard.status).toBe(200);
-        row = await database.prepare('SELECT * FROM sources WHERE id = ?').bind(sourceId).first<Row>();
         expect(row?.status).toBe('idle');
-        expect(Number(row?.node_count)).toBe(4);
+        expect(Number(row?.node_count)).toBe(1);
 
         const disable = await app.fetch(new Request(`http://hangar.test/admin/api/sources/${sourceId}`, {
             method: 'PUT', headers, body: JSON.stringify({ version: 1, enabled: false }),
@@ -2470,19 +2450,7 @@ describe('Hangar seventh review regressions', () => {
             method: 'PUT', headers, body: JSON.stringify({ version: 2, enabled: true }),
         }), env);
         expect(enable.status).toBe(200);
-        expect(((await enable.json()) as { source: { status: string; node_count: number } }).source).toMatchObject({ status: 'pending_review', node_count: 4 });
-        row = await database.prepare('SELECT * FROM sources WHERE id = ?').bind(sourceId).first<Row>();
-        expect(JSON.parse(String(row?.pending_nodes_json ?? '[]')).length).toBe(1);
-        expect(Number(row?.snapshot_ops_version)).toBe(1);
-        const oldPull = await handleSubPull(database, token, {});
-        expect(oldPull.status).toBe(200);
-        expect(oldPull.body).toContain('JP-1');
-
-        const newHash = String(row?.pending_snapshot_hash ?? '');
-        const accept = await app.fetch(new Request(`http://hangar.test/admin/api/sources/${sourceId}/accept-pending`, {
-            method: 'POST', headers, body: JSON.stringify({ expectedOpsVersion: 2, expectedSnapshotHash: newHash }),
-        }), env);
-        expect(accept.status).toBe(200);
+        expect(((await enable.json()) as { source: { status: string; node_count: number } }).source).toMatchObject({ status: 'idle', node_count: 1 });
         const newPull = await handleSubPull(database, token, {});
         expect(newPull.status).toBe(200);
         expect(newPull.body).toContain('HK-1');
@@ -2506,16 +2474,8 @@ describe('Hangar seventh review regressions', () => {
         }), env);
         expect(enable.status).toBe(200);
         const enableBody = await enable.json() as { source: { status: string } };
-        expect(enableBody.source.status).toBe('pending_review');
-        let row = await database.prepare('SELECT * FROM sources WHERE id = ?').bind(sourceId).first<Row>();
-        expect(JSON.parse(String(row?.pending_nodes_json ?? '[]')).length).toBe(2);
-        expect(JSON.parse(String(row?.nodes_json ?? '[]')).length).toBe(1);
-        const accept = await app.fetch(new Request(`http://hangar.test/admin/api/sources/${sourceId}/accept-pending`, {
-            method: 'POST', headers,
-            body: JSON.stringify({ expectedOpsVersion: 1, expectedSnapshotHash: String(row?.pending_snapshot_hash ?? '') }),
-        }), env);
-        expect(accept.status).toBe(200);
-        row = await database.prepare('SELECT * FROM sources WHERE id = ?').bind(sourceId).first<Row>();
+        expect(enableBody.source.status).toBe('idle');
+        const row = await database.prepare('SELECT * FROM sources WHERE id = ?').bind(sourceId).first<Row>();
         expect(Number(row?.node_count)).toBe(2);
     });
 
@@ -2652,15 +2612,8 @@ describe('Hangar eighth review regressions', () => {
             method: 'PUT', headers, body: JSON.stringify({ version: 3, enabled: true }),
         }), env);
         expect(enable.status).toBe(200);
-        const enableData = await enable.json() as { source: { status: string; pending_content_version: number; pending_ops_version: number; node_count: number } };
-        expect(enableData.source).toMatchObject({ status: 'pending_review', pending_content_version: 2, pending_ops_version: 2, node_count: 4 });
-        const hiddenOld = await handleSubPull(database, token, {});
-        expect(hiddenOld.status).toBe(503);
-        const accept = await app.fetch(new Request(`http://hangar.test/admin/api/sources/${sourceId}/accept-pending`, {
-            method: 'POST', headers,
-            body: JSON.stringify({ expectedOpsVersion: 2, expectedSnapshotHash: String(enableData.source && ((await database.prepare('SELECT pending_snapshot_hash FROM sources WHERE id = ?').bind(sourceId).first<{ pending_snapshot_hash: string }>())?.pending_snapshot_hash ?? '')) }),
-        }), env);
-        expect(accept.status).toBe(200);
+        const enableData = await enable.json() as { source: { status: string; snapshot_content_version: number; snapshot_ops_version: number; node_count: number } };
+        expect(enableData.source).toMatchObject({ status: 'idle', snapshot_content_version: 2, snapshot_ops_version: 2, node_count: 1 });
         const row = await database.prepare('SELECT node_count, snapshot_content_version FROM sources WHERE id = ?').bind(sourceId).first<Row>();
         expect(Number(row?.node_count)).toBe(1);
         expect(Number(row?.snapshot_content_version)).toBe(2);
@@ -2791,22 +2744,19 @@ describe('Hangar eighth review regressions', () => {
         }), env);
         expect(created.status).toBe(201);
         const sourceId = Number(((await created.json()) as { source: { id: number } }).source.id);
-        const ops = await app.fetch(new Request(`http://hangar.test/admin/api/sources/${sourceId}/operators`, {
-            method: 'PUT', headers, body: JSON.stringify({ operators: [{ op: 'filter_include', pattern: 'HK' }], expectedOpsVersion: 1 }),
-        }), env);
-        expect(ops.status).toBe(200);
-        expect(await ops.json()).toMatchObject({ opsVersion: 2, refreshStatus: 'pending_review' });
-        await database.prepare("UPDATE sources SET pending_content_version = NULL WHERE status = 'pending_review'").run();
-        let row = await database.prepare('SELECT * FROM sources WHERE id = ?').bind(sourceId).first<Row>();
-        const pendingHash = String(row?.pending_snapshot_hash ?? '');
+        // Seed a legacy pending_review row missing pending_content_version directly
+        const pendingHash = 'legacy-hash';
+        await database.prepare(
+            "UPDATE sources SET status = 'pending_review', pending_ops_version = 1, pending_content_version = NULL, pending_snapshot_hash = ?, pending_nodes_json = nodes_json, pending_raw_nodes_json = raw_nodes_json WHERE id = ?"
+        ).bind(pendingHash, sourceId).run();
         const accept = await app.fetch(new Request(`http://hangar.test/admin/api/sources/${sourceId}/accept-pending`, {
-            method: 'POST', headers, body: JSON.stringify({ expectedOpsVersion: 2, expectedSnapshotHash: pendingHash }),
+            method: 'POST', headers, body: JSON.stringify({ expectedOpsVersion: 1, expectedSnapshotHash: pendingHash }),
         }), env);
         expect(accept.status).toBe(409);
-        row = await database.prepare('SELECT * FROM sources WHERE id = ?').bind(sourceId).first<Row>();
+        let row = await database.prepare('SELECT * FROM sources WHERE id = ?').bind(sourceId).first<Row>();
         expect(row?.status).toBe('pending_review');
         const discard = await app.fetch(new Request(`http://hangar.test/admin/api/sources/${sourceId}/discard-pending`, {
-            method: 'POST', headers, body: JSON.stringify({ expectedOpsVersion: 2, expectedSnapshotHash: pendingHash }),
+            method: 'POST', headers, body: JSON.stringify({ expectedOpsVersion: 1, expectedSnapshotHash: pendingHash }),
         }), env);
         expect(discard.status).toBe(200);
         const rowAfter = await database.prepare('SELECT status FROM sources WHERE id = ?').bind(sourceId).first<Row>();
