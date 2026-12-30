@@ -60,6 +60,7 @@ export interface HangarEnv {
     SESSION_SECRET?: string;
     ENCRYPTION_KEY?: string;
     ENCRYPTION_KEY_PREV?: string;
+    CRON_BATCH_LIMIT?: string;
     [key: string]: unknown;
 }
 

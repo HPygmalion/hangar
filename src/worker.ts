@@ -27,7 +27,9 @@ export default {
         const work = (async () => {
             await ensureSeedTemplates(env.DB!);
             const cryptoBox = new CryptoBox(String(env.ENCRYPTION_KEY), env.ENCRYPTION_KEY_PREV ?? null);
-            await runScheduledRefresh(env.DB!, cryptoBox);
+            const rawBatch = Number.parseInt(String(env.CRON_BATCH_LIMIT ?? ''), 10);
+            const batchLimit = Number.isFinite(rawBatch) && rawBatch > 0 ? Math.min(rawBatch, 10) : 1;
+            await runScheduledRefresh(env.DB!, cryptoBox, { batchLimit });
         })();
         ctx.waitUntil(work);
         await work;

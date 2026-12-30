@@ -108,14 +108,17 @@ export async function releaseClaim(db: D1DatabaseLike, id: number, claimId: stri
         .run();
 }
 
-export async function pickDueSourceId(db: D1DatabaseLike, now: number): Promise<number | null> {
+export async function pickDueSourceId(db: D1DatabaseLike, now: number, excludeIds: number[] = []): Promise<number | null> {
+    const excludeClause = excludeIds.length > 0
+        ? ` AND id NOT IN (${excludeIds.map(() => '?').join(',')})`
+        : '';
     const row = await one<{ id: number }>(db,
         `SELECT id FROM sources WHERE enabled = 1 AND status != 'pending_review' AND refresh_minutes > 0
          AND (claim_id IS NULL OR claim_until IS NULL OR claim_until < ?)
          AND (next_retry_at IS NULL OR next_retry_at <= ?)
-         AND (next_due_at IS NULL OR next_due_at <= ?)
+         AND (next_due_at IS NULL OR next_due_at <= ?)${excludeClause}
          ORDER BY COALESCE(next_due_at, 0) ASC LIMIT 1`,
-        now, now, now);
+        now, now, now, ...excludeIds);
     return row?.id ?? null;
 }
 

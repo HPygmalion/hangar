@@ -88,7 +88,7 @@ Hangar 只面向 Cloudflare Workers。仓库根目录保持自包含，可直接
      - `ADMIN_PASSWORD`：管理台登录密码
      - `SESSION_SECRET`：32 字节随机值（例如 64 位十六进制字符串）
      - `ENCRYPTION_KEY`：32 字节随机值（请妥善保存，丢失后历史加密订阅源无法解密）
-   - **Trigger Events → Cron Triggers → Add**：`0 * * * *`（每小时一次）。
+   - **Trigger Events → Cron Triggers → Add**：`*/15 * * * *`（心跳频率，可按需调整；实际刷新周期由后台各订阅源的 `refresh_minutes` 决定）。
 4. **验收**：打开 `https://<你的域名或 workers.dev>/login` 登录测试（若返回 404，请检查三个 Secret 是否齐全）。
 
 #### 手动升级步骤
@@ -121,7 +121,7 @@ Hangar 只面向 Cloudflare Workers。仓库根目录保持自包含，可直接
 | `nodes_json` / 单条渲染缓存 | 1,500,000 UTF-8 bytes |
 | D1 单行保护线 | 1,500,000 bytes，低于 2,000,000-byte 平台上限 |
 | 上游响应体 | 最多 5,000,000 bytes |
-| Cron | 每小时一次，每轮最多刷新 1 个源 |
+| Cron | 默认 `*/15 * * * *` 心跳，每轮最多刷新 1 个到期源（可选环境变量 `CRON_BATCH_LIMIT` 调整，上限 10）；日志清理每天执行一次 |
 | 输出格式 | Clash（Mihomo）、Sing-box 1.14+、Surge、V2Ray 链接列表 |
 
 这些限制集中在 `src/config/hangarLimits.ts`。

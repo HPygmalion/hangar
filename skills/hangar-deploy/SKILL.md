@@ -25,7 +25,7 @@ Use this skill whenever the user asks to deploy, upgrade, migrate, or verify **H
 2. Required bindings & secrets:
    - D1 binding name: `DB` (default database name: `hangar`)
    - Worker name: `hanger` (unless user chooses a custom name — must match `wrangler.toml`)
-   - Cron trigger: `0 * * * *`
+   - Cron trigger: `*/15 * * * *` (heartbeat; actual per-source schedule comes from `refresh_minutes`; optional `CRON_BATCH_LIMIT` var controls max sources refreshed per tick, default `1`, max `10`)
    - Static Assets binding: `ASSETS` (`./public`, `run_worker_first = ["/login", "/admin", "/admin/*", "/sub/*"]`)
    - Compatibility: `compatibility_date = "2024-07-24"`, `compatibility_flags = ["nodejs_compat"]`
    - Secrets:
@@ -90,7 +90,7 @@ Check all of the following on the deployed Worker URL (`https://<worker>.<subdom
 2. `GET /login` returns HTTP `200` (not `404` — a `404` means missing secrets).
 3. `GET /favicon.svg` and `GET /hangar-icon.svg` and `GET /hangar-qrcode.js` return HTTP `200`.
 4. `GET /sub/nonexistent-token` returns HTTP `404` (gateway reachable).
-5. On upgrades: confirm admin login works, existing sources decrypt cleanly, existing `/sub/:token` links return `200` (or expected headers including `Content-Disposition` and `profile-title`), and cron trigger `0 * * * *` is still registered.
+5. On upgrades: confirm admin login works, existing sources decrypt cleanly, existing `/sub/:token` links return `200` (or expected headers including `Content-Disposition` and `profile-title`), and cron trigger is still registered (default `*/15 * * * *`).
 
 ## Flow D: Troubleshooting & Rollback
 

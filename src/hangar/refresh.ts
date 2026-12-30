@@ -3,8 +3,8 @@ import { normalizeProxies, parseSubscriptionUserinfo } from './intake.js';
 import { applyOperators } from './operators.js';
 import { safeFetchText, SafeFetchError } from './safeFetch.js';
 import {
-    cleanupPulls, getSource, nowSeconds, outputInvalidationStatementsForSource, pickDueSourceId,
-    releaseClaim, tryClaimSource, updateSource, updateSourceWithClaimAndInvalidateOutputs, type Row,
+    cleanupPulls, getAppSettings, getSource, nowSeconds, outputInvalidationStatementsForSource, pickDueSourceId,
+    releaseClaim, setAppSettings, tryClaimSource, updateSource, updateSourceWithClaimAndInvalidateOutputs, type Row,
 } from './store.js';
 import { parseSubscriptionContent } from '../parsers/subscription/subscriptionContentParser.js';
 import { ProxyParser } from '../parsers/ProxyParser.js';
@@ -428,15 +428,36 @@ export async function discardPendingSource(db: D1DatabaseLike, sourceId: number,
     return Boolean(row);
 }
 
-export async function runScheduledRefresh(db: D1DatabaseLike, cryptoBox: CryptoBox): Promise<{ refreshed: number; cleaned: number }> {
+const CLEANUP_INTERVAL_SECONDS = 86400;
+const MAX_CRON_BATCH_LIMIT = 10;
+
+export async function runScheduledRefresh(
+    db: D1DatabaseLike,
+    cryptoBox: CryptoBox,
+    options: { batchLimit?: number } = {},
+): Promise<{ refreshed: number; cleaned: number }> {
     const now = nowSeconds();
-    const cleaned = await cleanupPulls(db, now - 90 * 24 * 3600);
-    const dueId = await pickDueSourceId(db, now);
-    if (!dueId) return { refreshed: 0, cleaned };
-    try {
-        await refreshSource(db, cryptoBox, dueId);
-        return { refreshed: 1, cleaned };
-    } catch {
-        return { refreshed: 0, cleaned };
+    let cleaned = 0;
+    const settings = await getAppSettings(db).catch(() => ({} as Record<string, string>));
+    const lastCleanup = Number.parseInt(settings.last_cleanup_at ?? '', 10);
+    if (!Number.isFinite(lastCleanup) || now - lastCleanup >= CLEANUP_INTERVAL_SECONDS) {
+        cleaned = await cleanupPulls(db, now - 90 * 24 * 3600);
+        await setAppSettings(db, { last_cleanup_at: String(now) }).catch(() => undefined);
     }
+    const rawLimit = Number(options.batchLimit ?? 1);
+    const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(Math.floor(rawLimit), MAX_CRON_BATCH_LIMIT) : 1;
+    const visited: number[] = [];
+    let refreshed = 0;
+    for (let i = 0; i < limit; i++) {
+        const dueId = await pickDueSourceId(db, now, visited);
+        if (!dueId) break;
+        visited.push(dueId);
+        try {
+            await refreshSource(db, cryptoBox, dueId);
+            refreshed += 1;
+        } catch {
+            // refreshSource already records error & backoff; continue checking other due sources
+        }
+    }
+    return { refreshed, cleaned };
 }

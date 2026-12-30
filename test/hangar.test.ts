@@ -12,7 +12,7 @@ import {
     tryConsumeQuota, updateOutputRenderCas, updateSourceWithClaimAndInvalidateOutputs, updateTemplate, type Row,
 } from '../src/hangar/store.js';
 import { handleSubPull } from '../src/hangar/gateway.js';
-import { acceptPendingSource, refreshSource } from '../src/hangar/refresh.js';
+import { acceptPendingSource, refreshSource, runScheduledRefresh } from '../src/hangar/refresh.js';
 import { randomToken } from '../src/hangar/crypto.js';
 import type { D1DatabaseLike, D1PreparedStatement, HangarEnv, NormalizedNode } from '../src/hangar/types.js';
 
@@ -899,6 +899,27 @@ describe('Hangar review regressions', () => {
         const tplHtml = await (await app.fetch(new Request('http://hangar.test/admin/templates', { headers: { Cookie: cookie } }), env)).text();
         expect(tplHtml).toContain('固定兜底');
         expect(tplHtml).toContain('previewKindSeg');
+    });
+
+    it('runs scheduled pull cleanup at most once per day and respects batchLimit', async () => {
+        await resetDb();
+        const database = db();
+        await database.prepare("DELETE FROM app_settings WHERE key = 'last_cleanup_at'").run();
+        const cryptoBox = new CryptoBox(String(TEST_ENV.ENCRYPTION_KEY));
+        const now = Math.floor(Date.now() / 1000);
+        await database.prepare(
+            `INSERT INTO pulls (output_id, ts, status, cache_path, bytes) VALUES (1, ?, 'ok', 'hit', 100)`
+        ).bind(now - 91 * 24 * 3600).run();
+
+        const first = await runScheduledRefresh(database, cryptoBox);
+        expect(first.cleaned).toBe(1);
+
+        // Insert another expired pull row; second immediate tick must skip cleanup.
+        await database.prepare(
+            `INSERT INTO pulls (output_id, ts, status, cache_path, bytes) VALUES (1, ?, 'ok', 'hit', 100)`
+        ).bind(now - 91 * 24 * 3600).run();
+        const second = await runScheduledRefresh(database, cryptoBox, { batchLimit: 3 });
+        expect(second.cleaned).toBe(0);
     });
 });
 
