@@ -1070,9 +1070,18 @@ export function createHangarApp(deps: { fetchText?: typeof safeFetchText } = {})
                 return jsonError(c, 409, 'Upstream quota is enabled: turn off the soft limit before changing its traffic source');
             }
         }
+        const bindingUnchanged = nextUserinfoMode === String(existing.userinfo_mode)
+            && String(nextSource ?? '') === String(existing.userinfo_source_id ?? '');
+        const boundStillSelected = !nextSource || nextSourceIds.includes(nextSource);
         if (selectionChanged || userinfoChanged || body.quotaMode !== undefined) {
-            const pinnedError = await validatePinnedUserinfoSource(db, nextUserinfoMode, nextSource, nextSourceIds);
-            if (pinnedError) return jsonError(c, 400, pinnedError);
+            // An unchanged binding to a since-disabled airport is valid
+            // legacy config (soft limit fails open); only validate when
+            // the user actually changes the binding. Removing the bound
+            // source from the selection still fails loudly.
+            if (!(bindingUnchanged && boundStillSelected)) {
+                const pinnedError = await validatePinnedUserinfoSource(db, nextUserinfoMode, nextSource, nextSourceIds);
+                if (pinnedError) return jsonError(c, 400, pinnedError);
+            }
         }
         const existingTemplateId = existing.policy_template_id ? Number(existing.policy_template_id) : null;
         let nextTemplateId = body.policyTemplateId !== undefined

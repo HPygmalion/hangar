@@ -3406,3 +3406,74 @@ describe('Astra review round 1 regressions', () => {
         expect(html).toContain(`value="${airportB}" selected`);
     });
 });
+
+describe('Astra review round 2 regressions', () => {
+    it('unknown protocols are excluded from rendered clash/singbox text, not just stats', async () => {
+        await resetDb();
+        const good = await makeNodes('HK', 1);
+        const legacy: NormalizedNode = {
+            name: 'Legacy-001', country: 'HK', nodeKey: 'f'.repeat(64), matchIndex: 'e'.repeat(64),
+            proxy: { type: 'made-up-protocol', tag: 'Legacy-001', server: 'legacy.example.com', server_port: 443 } as NormalizedNode['proxy'],
+        };
+        const template = { base_preset: 'balanced', selected_rules_json: null, group_by_country: true, auto_select: true, custom_rules_json: '[]' };
+        for (const format of ['clash', 'singbox'] as const) {
+            const { renderWithStats } = await import('../src/hangar/render.js');
+            const stats = await renderWithStats([...good, legacy], template, format);
+            expect(stats.text).not.toContain('made-up-protocol');
+            expect(stats.text).not.toContain('Legacy-001');
+            expect(stats.exported).toBe(1);
+            expect(stats.dropped.map(d => d.name)).toEqual(['Legacy-001']);
+        }
+    });
+
+    it('plugin values with separators round-trip through export and reparse', async () => {
+        const { proxyToShareLink } = await import('../src/hangar/v2rayLinks.js');
+        const { parseSubscriptionText } = await import('../src/hangar/refresh.js');
+        const link = proxyToShareLink({
+            type: 'shadowsocks', tag: 'SS-obfs', server: '1.2.3.4', server_port: 8388,
+            method: 'aes-128-gcm', password: 'pw', plugin: 'obfs', plugin_opts: { mode: 'http', host: 'a;b.com' },
+        } as never);
+        expect(link).toBeTruthy();
+        const proxies = await parseSubscriptionText(link!);
+        const ss = proxies.find(p => p.type === 'shadowsocks');
+        expect(ss?.plugin).toBe('obfs');
+        expect((ss?.plugin_opts as Record<string, unknown>)?.host).toBe('a;b.com');
+    });
+
+    it('source detail escapes inline JSON against script breakout', async () => {
+        await resetDb();
+        const database = db();
+        const app = createHangarApp();
+        const env = hangarEnv();
+        const cookie = await loginCookie(app);
+        const evil = 'X</script><script>window.__xss=42</script>';
+        const sourceId = await insertSourceRow(database, { name: evil, nodes: await makeNodes('HK', 1) });
+        const html = await (await app.fetch(new Request(`http://hangar.test/admin/sources/${sourceId}`, { headers: { Cookie: cookie } }), env)).text();
+        expect(html).not.toContain('<script>window.__xss=42');
+        expect(html).toContain('\\u003c');
+    });
+
+    it('update preserves an unchanged binding to a since-disabled airport', async () => {
+        await resetDb();
+        const database = db();
+        const app = createHangarApp();
+        const env = hangarEnv();
+        const cookie = await loginCookie(app);
+        const headers = { 'Content-Type': 'application/json', Cookie: cookie };
+        const nodeSourceId = await insertSourceRow(database, { name: 'GF nodes', nodes: await makeNodes('HK', 1) });
+        const airportId = await insertSourceRow(database, { name: 'GF airport', kind: 'airport', nodes: await makeNodes('JP', 1) });
+        const created = await (await app.fetch(new Request('http://hangar.test/admin/api/outputs', {
+            method: 'POST', headers,
+            body: JSON.stringify({ name: 'GF out', format: 'clash', selection: { sources: [nodeSourceId, airportId], mode: 'all' }, policyTemplateId: await defaultTemplateId(database), quotaMode: 'none', userinfoMode: 'pinned', userinfoSourceId: airportId }),
+        }), env)).json() as { output: { id: number; version: number } };
+        await database.prepare('UPDATE sources SET enabled = 0 WHERE id = ?').bind(airportId).run();
+        const put = await app.fetch(new Request(`http://hangar.test/admin/api/outputs/${created.output.id}`, {
+            method: 'PUT', headers,
+            body: JSON.stringify({ version: created.output.version, name: 'GF out renamed', userinfoMode: 'pinned', userinfoSourceId: airportId }),
+        }), env);
+        expect(put.status).toBe(200);
+        const saved = await (await app.fetch(new Request(`http://hangar.test/admin/api/outputs/${created.output.id}`, { headers }), env)).json() as { output: { name: string; userinfo_source_id: number } };
+        expect(saved.output.name).toBe('GF out renamed');
+        expect(Number(saved.output.userinfo_source_id)).toBe(airportId);
+    });
+});

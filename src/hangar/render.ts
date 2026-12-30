@@ -126,7 +126,8 @@ export async function renderWithStats(
         base.proxies = [];
         const builder = new ClashConfigBuilder('', selectedRules as never, customRules, base, 'zh-CN', 'Hangar', groupByCountry, false, null, null, includeAutoSelect);
         builder.providerUrls = [];
-        builder.config.proxies = proxies.map(proxy => builder.convertProxy(proxy)).filter(Boolean);
+        const clashProxies = proxies.filter(p => CLASH_SUPPORTED.has(String(p.type ?? '')));
+        builder.config.proxies = clashProxies.map(proxy => builder.convertProxy(proxy)).filter(Boolean);
         builder.setCountryByName(prepared.countryByName);
         builder.addSelectors();
         const exportedNames = supportedExportedNames(proxies, (builder.config.proxies as Array<Record<string, unknown>>).map(p => String(p.name ?? p.tag ?? '')), CLASH_SUPPORTED);
@@ -139,7 +140,8 @@ export async function renderWithStats(
         base.outbounds = (base.outbounds ?? []).filter(outbound => !('providers' in outbound));
         const builder = new SingboxConfigBuilder('', selectedRules as never, customRules, base, 'zh-CN', 'Hangar', groupByCountry, false, null, null, '1.14', includeAutoSelect);
         builder.providerUrls = [];
-        const converted = proxies.map(proxy => builder.convertProxy(proxy)).filter((outbound): outbound is NonNullable<typeof outbound> => Boolean(outbound));
+        const singboxProxies = proxies.filter(p => SINGBOX_SUPPORTED.has(String(p.type ?? '')));
+        const converted = singboxProxies.map(proxy => builder.convertProxy(proxy)).filter((outbound): outbound is NonNullable<typeof outbound> => Boolean(outbound));
         builder.config.outbounds = [...(builder.config.outbounds ?? []), ...converted];
         builder.setCountryByName(prepared.countryByName);
         builder.addSelectors();

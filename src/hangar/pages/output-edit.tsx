@@ -166,6 +166,7 @@ export function renderOutputEditPage(data: OutputEditData) {
                         <button type="button" data-ui="pinned">固定指定机场</button>
                     </div>
                     <div id="userinfoSourceBox" hidden>
+                        <p class="hint" id="boundDisabledHint" hidden>当前绑定机场已停用：用量头暂不发送，软限将告警放行。更换绑定请在下方重新选择；关闭展示请选上方「不显示」。</p>
                         <label class="flabel" for="userinfoSource">绑定机场</label>
                         <select id="userinfoSource"><option value="">请选择机场</option>{sources.filter(s => String(s.kind) === 'airport').map(s => <option value={String(s.id)} selected={Number(output.userinfo_source_id) === Number(s.id)}>{String(s.name)}</option>)}</select>
                     </div>
@@ -302,16 +303,31 @@ function syncModeSegFromServer(current){
 let uiMode=__INIT_UI_MODE__;let uiSource=__INIT_UI_SRC__;let quotaModeVal=__INIT_QM__;
 function syncUserinfoOptions(){
   const selected=selectedSourceIdSet();const sel=document.getElementById('userinfoSource');
+  const boundId=document.getElementById('initialUserinfoSource')?.value||'';
   let valid=false;
-  [...sel.options].forEach(o=>{if(!o.value)return;const keep=selected.has(o.value)&&airportEnabledIds.has(Number(o.value));o.hidden=!keep;o.disabled=!keep;if(keep&&o.value===sel.value)valid=true});
-  if(sel.value&&!valid){sel.value='';if(quotaModeVal!=='upstream')uiMode='none'}
-  if(quotaModeVal==='upstream'){uiMode='pinned';if(sel.value)uiSource=sel.value;else {const first=[...sel.options].find(o=>o.value&&!o.disabled);if(first){sel.value=first.value;uiSource=first.value}}}
+  [...sel.options].forEach(o=>{
+    if(!o.value)return;
+    const isBound=o.value===boundId;
+    const keep=(selected.has(o.value)&&airportEnabledIds.has(Number(o.value)))||isBound;
+    o.hidden=!keep;o.disabled=!keep&&!isBound;
+    if(o.value===sel.value&&(keep||isBound))valid=true;
+  });
+  // Never silently clear or re-pick an existing binding (even disabled):
+  // the server validates it, and a 400 beats a silent switch.
+  if(sel.value&&!valid){sel.value='';uiSource='';if(quotaModeVal!=='upstream')uiMode='none'}
+  if(quotaModeVal==='upstream'){
+    uiMode='pinned';
+    if(sel.value)uiSource=sel.value;
+    else if(!boundId){const first=[...sel.options].find(o=>o.value&&!o.disabled&&!o.hidden);if(first){sel.value=first.value;uiSource=first.value}}
+  }
   else if(sel.value)uiSource=sel.value;
 }
 function syncQuotaUI(){
   document.querySelectorAll('#userinfoSeg button').forEach(b=>b.classList.toggle('on',b.dataset.ui===uiMode));
   document.querySelectorAll('#quotaSeg button').forEach(b=>b.classList.toggle('on',b.dataset.qm===quotaModeVal));
   document.getElementById('userinfoSourceBox').hidden=uiMode!=='pinned';
+  const bdh=document.getElementById('boundDisabledHint');
+  if(bdh)bdh.hidden=!(uiMode==='pinned'&&uiSource&&!airportEnabledIds.has(Number(uiSource)));
   document.getElementById('quotaPullsBox').hidden=quotaModeVal!=='pulls';
   document.getElementById('quotaUpstreamBox').hidden=quotaModeVal!=='upstream';
   syncUserinfoOptions();

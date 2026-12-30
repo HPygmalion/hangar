@@ -25,6 +25,9 @@ export function renderSourceDetailPage(data: SourceDetailData) {
     const refreshOptions = REFRESH_OPTIONS.includes(currentRefresh) ? REFRESH_OPTIONS : [...REFRESH_OPTIONS, currentRefresh].sort((a, b) => a - b);
     const refreshLabel = (m: number) => m === 0 ? '仅手动刷新' : m >= 60 && m % 60 === 0 ? `每 ${m / 60} 小时` : `每 ${m} 分钟`;
     const diffJson = diff ? JSON.stringify(diff, null, 2) : '';
+    const safeJson = (v: unknown) => JSON.stringify(v)
+        .replace(/</g, '\\u003c').replace(/>/g, '\\u003e').replace(/&/g, '\\u0026')
+        .replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
 
     return (
         <Shell title={String(source.name)} active="sources">
@@ -189,8 +192,8 @@ export function renderSourceDetailPage(data: SourceDetailData) {
             )}
             <script dangerouslySetInnerHTML={{ __html: CLIENT_SCRIPT + `
 const srcId=${Number(source.id)};
-const initialConn=${JSON.stringify({ name: String(source.name), refreshMinutes: Number(source.refresh_minutes ?? 0), enabled: Number(source.enabled) === 1 })};
-let initialOpsJson=${JSON.stringify(String(source.ops_json ?? '[]'))};
+const initialConn=${safeJson({ name: String(source.name), refreshMinutes: Number(source.refresh_minutes ?? 0), enabled: Number(source.enabled) === 1 })};
+let initialOpsJson=${safeJson(String(source.ops_json ?? '[]'))};
 const isPending=${isPending ? 'true' : 'false'};
 let activeTab='conn';
 function showTab(tab){
@@ -212,6 +215,7 @@ async function saveConn(){
   const j=await api('/admin/api/sources/'+srcId,{method:'PUT',body:JSON.stringify(body)});
   document.getElementById('srcVersion').value=String(j.source.version);
   initialConn.name=body.name;initialConn.refreshMinutes=body.refreshMinutes;initialConn.enabled=body.enabled;
+  const payloadEl=document.getElementById('editPayload');if(payloadEl)payloadEl.value='';
   return j;
 }
 const opLabels={filter_exclude:'排除匹配',filter_include:'只保留匹配',regex_replace:'替换名称',rename_template:'模板改名',region_badge:'添加地区标识',remove_flag:'去除国旗',sort:'排序',dedupe:'去重'};
@@ -310,7 +314,7 @@ async function openSnapshot(){
   const oldCount=diff&&typeof diff.oldCount==='number'?diff.oldCount:'?';
   const newCount=diff&&typeof diff.newCount==='number'?diff.newCount:'?';
   const dropped=diff?((typeof diff.dropped==='number')?diff.dropped:(Array.isArray(diff.dropped)?diff.dropped.length:0)):0;
-  const affected=${JSON.stringify(affectedOutputs.map(o => o.name))};
+  const affected=${safeJson(affectedOutputs.map(o => o.name))};
   const d=openDrawer('确认节点变化',\`
     <div class="notice warn"><div class="grow">当前 \${oldCount} 个节点，候选快照 \${newCount} 个。确认前继续使用原节点，机场用量独立更新。</div></div>
     <div class="diag-row"><span class="k">受影响出口</span><span class="v">\${affected.length ? affected.join('、') : '暂无'}</span></div>

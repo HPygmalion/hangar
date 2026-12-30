@@ -98,6 +98,7 @@ export function renderNewOutputPage(data: OutputNewData) {
                                 </div>
                                 <div id="pinsBox" hidden>
                                     <p class="hint">使用所选来源中全部已确认的有效节点；勾选将作为手选保存，失效后可到编辑页重绑。</p>
+                                    <div id="wizStalePins"></div>
                                     <input type="search" id="pinSearch" placeholder="搜索地区、协议或来源" aria-label="搜索节点" style="margin:8px 0 10px" />
                                     <div class="node-list" id="pinPool"><p class="muted" style="padding:14px">加载节点中…</p></div>
                                 </div>
@@ -263,6 +264,16 @@ function renderPinPool(){
     return '<label class="node-row" data-nodekey="'+esc(n.nodeKey)+'"'+dim+'><input type="checkbox" class="pin-check" value="'+esc(n.nodeKey)+'"'+(prevChecked.has(n.nodeKey)?' checked':'')+' /><span class="grow">'+esc(n.name)+'</span><span class="muted small-text">'+esc(n.sourceName)+' · '+esc(n.proto)+'</span></label>';
   }).join('');
   box.querySelectorAll('.pin-check').forEach(cb=>cb.onchange=()=>{if(cb.checked)pinsChecked.add(cb.value);else pinsChecked.delete(cb.value);setDirty(true);updateSummary();scheduleDryRun()});
+  renderWizStalePins();
+}
+function renderWizStalePins(){
+  const box=$('wizStalePins');if(!box||!poolLoaded)return;
+  const poolKeys=new Set(poolNodes().map(n=>n.nodeKey));
+  const stale=[...pinsChecked].filter(p=>!poolKeys.has(p));
+  if(selMode!=='pins'||!stale.length){box.innerHTML='';return}
+  const meta=(W.clone&&W.clone.selection&&W.clone.selection.pinMeta)||{};
+  box.innerHTML='<div class="notice warn" style="margin-bottom:12px"><div class="grow"><strong>保留的失效手选节点（'+stale.length+' 个）</strong><div class="small-text">不在当前所选来源的节点池中，恢复后会自动重新命中；不需要时可移除。</div>'+stale.map(p=>{const m=meta[p]||{};return '<div class="rowflex" style="margin-top:6px"><span style="flex:1">'+esc(m.name||p.slice(0,12)+'…')+' <span class="muted small-text">'+esc(m.proto||'')+' '+esc(m.country||'')+'</span></span><button type="button" class="btn small" data-remove-stale="'+esc(p)+'">移除</button></div>'}).join('')+'</div></div>';
+  box.querySelectorAll('[data-remove-stale]').forEach(b=>b.onclick=()=>{pinsChecked.delete(b.dataset.removeStale);setDirty(true);renderWizStalePins();updateSummary();scheduleDryRun()});
 }
 async function loadPool(){
   try{const j=await api('/admin/api/nodes');nodesPool=Array.isArray(j.nodes)?j.nodes:[];poolLoaded=true}catch{nodesPool=[]}
