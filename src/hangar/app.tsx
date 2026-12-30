@@ -38,7 +38,7 @@ import { renderOutputDetailPage } from './pages/output-detail.js';
 import { renderOutputEditPage, type EditNode } from './pages/output-edit.js';
 import { renderPullsPage } from './pages/pulls.js';
 import { renderSettingsPage } from './pages/settings.js';
-import { parseTraffic, trafficUsed } from './ui/format.js';
+import { fmtTrafficBytes, parseTraffic, trafficUsed } from './ui/format.js';
 import type { AppSettings, D1DatabaseLike, HangarEnv, HangarSourceOperator, NormalizedNode, OutputFormat } from './types.js';
 
 type AppEnv = { Bindings: HangarEnv };
@@ -240,7 +240,6 @@ async function readSettings(db: D1DatabaseLike): Promise<AppSettings> {
 
 async function buildQuotaInfo(db: D1DatabaseLike, outputs: Row[]): Promise<Map<number, { text: string; pct: number | null }>> {
     const map = new Map<number, { text: string; pct: number | null }>();
-    const gb = (v: number) => `${(v / 1073741824).toFixed(1)} GiB`;
     for (const o of outputs) {
         const id = Number(o.id);
         if (String(o.quota_mode) === 'pulls') {
@@ -257,7 +256,7 @@ async function buildQuotaInfo(db: D1DatabaseLike, outputs: Row[]): Promise<Map<n
             const t = src ? parseTraffic(src) : null;
             const used = t ? trafficUsed(t) : null;
             map.set(id, {
-                text: used !== null && limitBytes > 0 ? `${src ? String(src.name) : '绑定机场'}用量 · ${gb(used)} / ${gb(limitBytes)}` : `跟随${src ? String(src.name) : '机场'}用量`,
+                text: used !== null && limitBytes > 0 ? `${src ? String(src.name) : '绑定机场'}用量 · ${fmtTrafficBytes(used)} / ${fmtTrafficBytes(limitBytes)}` : `跟随${src ? String(src.name) : '机场'}用量`,
                 pct: used !== null && limitBytes > 0 ? Math.min(100, Math.round((used / limitBytes) * 100)) : null,
             });
         } else {

@@ -33,7 +33,20 @@ export function parseTraffic(source: Row): TrafficInfo | null {
     }
 }
 
-const GB = 1073741824;
+const KB = 1024;
+const MB = KB * 1024;
+const GB = MB * 1024;
+const TB = GB * 1024;
+
+export function fmtTrafficBytes(n: unknown): string {
+    const v = Number(n ?? 0);
+    if (!Number.isFinite(v) || v <= 0) return '0 B';
+    if (v < KB) return `${Math.floor(v)} B`;
+    if (v < MB) return `${(v / KB).toFixed(1)} KiB`;
+    if (v < GB) return `${(v / MB).toFixed(1)} MiB`;
+    if (v < TB) return `${(v / GB).toFixed(1)} GiB`;
+    return `${(v / TB).toFixed(2)} TiB`;
+}
 
 export function trafficUsed(t: TrafficInfo): number {
     return Number(t.upload ?? 0) + Number(t.download ?? 0);
@@ -42,8 +55,8 @@ export function trafficUsed(t: TrafficInfo): number {
 export function trafficText(source: Row): string {
     const t = parseTraffic(source);
     if (!t) return '上游未提供用量';
-    const gb = (v?: number) => v === undefined ? '—' : `${(v / GB).toFixed(1)} GiB`;
-    return `${gb(trafficUsed(t))} / ${gb(t.total)}${t.expire ? `，${fmtDate(t.expire * 1000 / 1000)}到期` : ''}`;
+    const fmt = (v?: number) => v === undefined ? '—' : fmtTrafficBytes(v);
+    return `${fmt(trafficUsed(t))} / ${fmt(t.total)}${t.expire ? `，${fmtDate(t.expire)}到期` : ''}`;
 }
 
 export function trafficPct(t: TrafficInfo | null): number {
@@ -56,6 +69,7 @@ export function expiryInfo(t: TrafficInfo | null, nowSec: number): { label: stri
     const days = Math.ceil((t.expire - nowSec) / 86400);
     if (days < 0) return { label: '已到期', days };
     if (days === 0) return { label: '今天到期', days };
+    if (days > 3650) return { label: `${fmtDate(t.expire)} 到期`, days };
     return { label: `${days} 天后到期`, days };
 }
 

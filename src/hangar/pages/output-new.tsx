@@ -72,12 +72,18 @@ export function renderNewOutputPage(data: OutputNewData) {
                                 <input id="outName" type="text" placeholder="例如 MacBook 主力" />
                                 <div class="rowflex" style="margin-top:20px;flex-wrap:nowrap">
                                     <h2 style="margin:0;font-size:16px;flex:1">选择订阅源</h2>
+                                    {srcLite.length > 0 && (
+                                        <>
+                                            <button type="button" class="btn small" id="srcSelectAllBtn">全选</button>
+                                            <button type="button" class="btn small" id="srcClearAllBtn">清空</button>
+                                        </>
+                                    )}
                                     <button type="button" class="btn small" id="addSourceInWiz">{ICONS.plus} 添加源</button>
                                 </div>
                                 <div class="src-pick" id="srcPickList" style="margin-top:12px">
                                     {srcLite.map(s => (
-                                        <label class={`sp${s.enabled ? ' on' : ''}`} data-src-card={String(s.id)}>
-                                            <input type="checkbox" class="src-check" value={String(s.id)} checked={s.enabled} />
+                                        <label class="sp" data-src-card={String(s.id)}>
+                                            <input type="checkbox" class="src-check" value={String(s.id)} />
                                             <span style="flex:1"><strong>{s.name}</strong><span class="muted small-text" style="display:block">{SOURCE_STATE_LABELS[s.state].label} · {s.node_count} 个节点</span></span>
                                         </label>
                                     ))}
@@ -426,8 +432,11 @@ document.addEventListener('click',async e=>{
 window.addEventListener('beforeunload',e=>{if(!linkSaved&&linkShown){e.preventDefault();e.returnValue=''}});
 $('savedLinkBtn').addEventListener('click',()=>{linkSaved=true});
 // sources
-document.querySelectorAll('.src-check').forEach(x=>x.onchange=()=>{setDirty(true);syncSrcCardsWiz();syncQuotaUI();renderPinPool();updateSummary();scheduleDryRun()});
+const onSrcSelectionChange=()=>{setDirty(true);syncSrcCardsWiz();syncQuotaUI();renderPinPool();updateSummary();scheduleDryRun()};
+document.querySelectorAll('.src-check').forEach(x=>x.onchange=onSrcSelectionChange);
 function syncSrcCardsWiz(){document.querySelectorAll('[data-src-card]').forEach(el=>el.classList.toggle('on',checkedSourceIds().includes(Number(el.dataset.srcCard))))}
+const srcSelectAllBtn=$('srcSelectAllBtn');if(srcSelectAllBtn)srcSelectAllBtn.onclick=()=>{document.querySelectorAll('.src-check').forEach(cb=>{cb.checked=true});onSrcSelectionChange()};
+const srcClearAllBtn=$('srcClearAllBtn');if(srcClearAllBtn)srcClearAllBtn.onclick=()=>{document.querySelectorAll('.src-check').forEach(cb=>{cb.checked=false});onSrcSelectionChange()};
 $('addSourceInWiz').onclick=()=>openAddSourceDrawer({
   defaultRefreshMinutes:defaults.default_refresh_minutes!=null?defaults.default_refresh_minutes:360,
   onDone(j){

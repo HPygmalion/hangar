@@ -3,7 +3,7 @@
 import { Shell, ICONS } from '../ui/shell.js';
 import { CLIENT_SCRIPT } from '../ui/client.js';
 import { deriveSourceState } from '../delivery.js';
-import { expiryInfo, fmtTime, parseTraffic, refreshIntervalLabel, SOURCE_STATE_LABELS, trafficPct, trafficUsed } from '../ui/format.js';
+import { expiryInfo, fmtTime, fmtTrafficBytes, parseTraffic, refreshIntervalLabel, SOURCE_STATE_LABELS, trafficPct, trafficUsed } from '../ui/format.js';
 import { nowSeconds, type Row } from '../store.js';
 
 export interface SourcesData {
@@ -83,7 +83,6 @@ function showSourceAdded(j){
 export function renderSourcesPage(data: SourcesData) {
     const { sources, budget, budgetLimit, supply, defaultRefreshMinutes } = data;
     const now = nowSeconds();
-    const gb = (v: number) => `${(v / 1073741824).toFixed(1)} GiB`;
     return (
         <Shell title="订阅源" active="sources">
             <div class="page-head">
@@ -140,7 +139,7 @@ export function renderSourcesPage(data: SourcesData) {
                                     {String(s.kind) === 'airport' ? (
                                         t ? (
                                             <>
-                                                <div class="usage-line"><span class="num">{gb(trafficUsed(t))} / {t.total !== undefined ? gb(t.total) : '—'}</span><span class="r">剩余 {t.total !== undefined ? gb(Math.max(0, t.total - trafficUsed(t))) : '—'}</span></div>
+                                                <div class="usage-line"><span class="num">{fmtTrafficBytes(trafficUsed(t))} / {t.total !== undefined ? fmtTrafficBytes(t.total) : '—'}</span><span class="r">剩余 {t.total !== undefined ? fmtTrafficBytes(Math.max(0, t.total - trafficUsed(t))) : '—'}</span></div>
                                                 <div class="pbar"><span class={pct >= 100 ? 'bad' : pct >= 80 ? 'warn' : ''} style={`width:${pct}%`}></span></div>
                                                 <div class="small-text muted" style="margin-top:5px">{stale ? '用量待核实（上次数据）' : ex.label}{s.traffic_stale_at ? ' · 用量已过期' : ''}</div>
                                             </>

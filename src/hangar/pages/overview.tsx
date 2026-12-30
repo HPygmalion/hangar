@@ -3,7 +3,7 @@
 import { Shell, ICONS } from '../ui/shell.js';
 import { CLIENT_SCRIPT } from '../ui/client.js';
 import { deriveSourceState, type OutputDiagnosis } from '../delivery.js';
-import { expiryInfo, fmtBytes, fmtTime, parseTraffic, trafficPct, trafficUsed, FORMAT_LABELS } from '../ui/format.js';
+import { expiryInfo, fmtBytes, fmtTime, fmtTrafficBytes, parseTraffic, trafficPct, trafficUsed, FORMAT_LABELS } from '../ui/format.js';
 import { nowSeconds, type Row } from '../store.js';
 
 export interface OverviewData {
@@ -77,7 +77,6 @@ export function renderOverviewPage(data: OverviewData) {
         }
     });
     const outputName = (id: unknown) => outputs.find(o => Number(o.id) === Number(id))?.name;
-    const gb = (v: number) => `${(v / 1073741824).toFixed(1)} GiB`;
     const airportSources = sources.filter(s => String(s.kind) === 'airport');
 
     return (
@@ -178,9 +177,9 @@ export function renderOverviewPage(data: OverviewData) {
                                         const stale = Boolean(s.traffic_stale_at) || String(s.last_status ?? '') === 'error';
                                         return (
                                             <div style="margin-bottom:16px">
-                                                <div class="usage-line"><strong>{String(s.name)}</strong><span class="r num">{t ? `${gb(trafficUsed(t))} / ${t.total !== undefined ? gb(t.total) : '—'}` : '上游未提供'}</span></div>
+                                                <div class="usage-line"><strong>{String(s.name)}</strong><span class="r num">{t ? `${fmtTrafficBytes(trafficUsed(t))} / ${t.total !== undefined ? fmtTrafficBytes(t.total) : '—'}` : '上游未提供'}</span></div>
                                                 <div class="pbar"><span class={pct >= 100 ? 'bad' : pct >= 80 ? 'warn' : ''} style={`width:${pct}%`}></span></div>
-                                                <div class="usage-line" style="margin:5px 0 0"><span class="r">{stale ? '上次数据 · 待核实' : ex.label}</span><span class="r">{t?.total !== undefined ? `剩余 ${gb(Math.max(0, t.total - trafficUsed(t)))}` : ''}</span></div>
+                                                <div class="usage-line" style="margin:5px 0 0"><span class="r">{stale ? '上次数据 · 待核实' : ex.label}</span><span class="r">{t?.total !== undefined ? `剩余 ${fmtTrafficBytes(Math.max(0, t.total - trafficUsed(t)))}` : ''}</span></div>
                                             </div>
                                         );
                                     })}
