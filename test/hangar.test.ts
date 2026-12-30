@@ -360,6 +360,7 @@ describe('Hangar app + D1 gateway', () => {
         expect(overviewHtml).toContain('flow-path');
         expect(overviewHtml).toContain('flow-lines');
         expect(overviewHtml).toContain('layoutFlow');
+        expect(overviewHtml).toContain('style="width:100%;height:100%"');
         const overviewCss = await (await app.fetch(new Request('http://hangar.test/hangar.css'), env)).text();
         expect(overviewCss).toContain('.flow-lines{position:absolute;inset:0;width:100%;height:100%;display:block;z-index:0;pointer-events:none}');
         assertScriptsCompile(overviewHtml, '/admin');

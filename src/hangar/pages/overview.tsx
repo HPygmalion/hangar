@@ -147,7 +147,7 @@ export function renderOverviewPage(data: OverviewData) {
                                         ))}
                                     </div>
                                     <div style={`min-height:${flowHeight}px;position:relative`}>
-                                        <svg class="flow-lines" viewBox={`0 0 400 ${flowHeight}`} preserveAspectRatio="none" aria-hidden="true">
+                                        <svg class="flow-lines" viewBox={`0 0 400 ${flowHeight}`} preserveAspectRatio="none" style="width:100%;height:100%" aria-hidden="true">
                                             {pathNodes.map(pn => <path class="flow-path" data-flow-source={String(pn.sourceId)} data-flow-output={String(pn.outputId)} d={pn.d} fill="none" stroke={pn.stroke} stroke-width={pn.width.toFixed(1)} stroke-dasharray={pn.dash ?? undefined} vector-effect="non-scaling-stroke" />)}
                                         </svg>
                                     </div>
@@ -211,7 +211,7 @@ export function renderOverviewPage(data: OverviewData) {
 const routes=[...document.querySelectorAll('.route')];const lines=[...document.querySelectorAll('.flow-path')];const outs=[...document.querySelectorAll('.fout')];let picked=null;
 routes.forEach(b=>b.onclick=()=>{const id=b.dataset.flowSource;picked=picked===id?null:id;routes.forEach(x=>x.classList.toggle('on',x.dataset.flowSource===picked));lines.forEach(p=>p.style.opacity=(!picked||p.dataset.flowSource===picked)?'1':'0.13');outs.forEach(o=>{const rel=!picked||String(o.dataset.flowSources||'').split(',').includes(picked);o.classList.toggle('dim',!!picked&&!rel)});routes.forEach(x=>x.classList.toggle('dim',!!picked&&x.dataset.flowSource!==picked))});
 const flowSvg=document.querySelector('.flow-lines');const flowGrid=document.querySelector('.flow-grid');
-const layoutFlow=()=>{if(!flowSvg||!flowGrid||!routes.length||!lines.length)return;const sr=flowSvg.getBoundingClientRect();if(sr.width<=0||sr.height<=0)return;const routeMap=new Map(routes.map(el=>[el.dataset.flowSource,el]));const outMap=new Map(outs.map(el=>[el.dataset.flowOutput,el]));flowSvg.setAttribute('viewBox','0 0 400 '+sr.height);lines.forEach(p=>{const s=routeMap.get(p.dataset.flowSource),o=outMap.get(p.dataset.flowOutput);if(!s||!o)return;const a=s.getBoundingClientRect(),b=o.getBoundingClientRect();const y1=a.top-sr.top+a.height/2,y2=b.top-sr.top+b.height/2;p.setAttribute('d','M0 '+y1+' C170 '+y1+' 230 '+y2+' 400 '+y2);});};
+const layoutFlow=()=>{if(!flowSvg||!flowGrid||!routes.length||!lines.length)return;flowSvg.style.width='100%';flowSvg.style.height='100%';const sr=flowSvg.getBoundingClientRect();if(sr.width<=0||sr.height<=0)return;const routeMap=new Map(routes.map(el=>[el.dataset.flowSource,el]));const outMap=new Map(outs.map(el=>[el.dataset.flowOutput,el]));flowSvg.setAttribute('viewBox','0 0 400 '+sr.height);lines.forEach(p=>{const s=routeMap.get(p.dataset.flowSource),o=outMap.get(p.dataset.flowOutput);if(!s||!o)return;const a=s.getBoundingClientRect(),b=o.getBoundingClientRect();const y1=a.top-sr.top+a.height/2,y2=b.top-sr.top+b.height/2;p.setAttribute('d','M0 '+y1+' C170 '+y1+' 230 '+y2+' 400 '+y2);});};
 layoutFlow();window.addEventListener('resize',layoutFlow);if(window.ResizeObserver&&flowGrid)new ResizeObserver(layoutFlow).observe(flowGrid);if(document.fonts&&document.fonts.ready)document.fonts.ready.then(layoutFlow);
 `}} />
         </Shell>
