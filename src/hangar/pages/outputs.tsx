@@ -76,6 +76,7 @@ export function renderOutputsPage(data: OutputListData) {
                                 <div class="entity-actions">
                                     <a class="btn small" href={`/admin/outputs/${id}`}>查看详情</a>
                                     <a class="btn small black" href={`/admin/outputs/${id}/edit`}>编辑</a>
+                                    <button type="button" class="btn small danger" data-delete-output={String(id)} data-output-name={String(o.name)}>删除</button>
                                 </div>
                             </div>
                             <div class="entity-grid">
@@ -107,6 +108,11 @@ if(seg)seg.querySelectorAll('button').forEach(b=>b.onclick=()=>{
   const f=b.dataset.filter;let visible=0;
   document.querySelectorAll('#outList .entity-card').forEach(c=>{const show=f==='all'||c.dataset.state===f;c.hidden=!show;if(show)visible++});
   const em=document.getElementById('outEmpty');if(em)em.hidden=visible>0;
+});
+document.querySelectorAll('[data-delete-output]').forEach(btn=>btn.onclick=async()=>{
+  const id=btn.dataset.deleteOutput;const name=btn.dataset.outputName||'';
+  if(!await confirmModal('删除出口？','将删除「'+name+'」并停止下发，已有拉取记录仍保留。此操作无法撤销。','删除',true))return;
+  try{await api('/admin/api/outputs/'+id,{method:'DELETE'});toast('已删除出口「'+name+'」');location.reload()}catch(err){toast(err.message)}
 });
 `}} />
         </Shell>

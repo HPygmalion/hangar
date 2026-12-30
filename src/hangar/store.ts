@@ -606,6 +606,7 @@ export async function recoverStaleRender(
 
 export async function deleteOutput(db: D1DatabaseLike, id: number): Promise<void> {
     await db.batch([
+        db.prepare('DELETE FROM output_token_history WHERE output_id = ?').bind(id),
         db.prepare('DELETE FROM output_cache_prev WHERE output_id = ?').bind(id),
         db.prepare('DELETE FROM output_quota_usage WHERE output_id = ?').bind(id),
         db.prepare('DELETE FROM outputs WHERE id = ?').bind(id),

@@ -369,6 +369,8 @@ describe('Hangar app + D1 gateway', () => {
         expect(outputsHtml).toContain('entity-card');
         expect(outputsHtml).toContain('查看详情');
         expect(outputsHtml).toContain('href="/admin/outputs/');
+        expect(outputsHtml).toContain('data-delete-output=');
+        expect(outputsHtml).toContain('confirmModal(\'删除出口？\'');
         const templatesPage = await app.fetch(new Request('http://hangar.test/admin/templates', { headers: { Cookie: cookie } }), env);
         const templatesHtml = await templatesPage.text();
         expect(templatesHtml).toContain('tpl-card');
