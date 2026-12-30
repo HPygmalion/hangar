@@ -58,16 +58,17 @@ export function renderOverviewPage(data: OverviewData) {
         }
     }
     const sourceIndex = new Map(sources.map((s, i) => [Number(s.id), i]));
-    const routeCenter = (i: number) => i * 80 + 34;
-    const outCenter = (i: number) => i * 80 + 34;
-    const flowHeight = Math.max(sources.length * 80, outputs.length * 80, 190);
+    const flowCenter = (i: number) => i * 84 + 35;
+    const flowHeight = Math.max(sources.length * 84 - 14, outputs.length * 84 - 14, 190);
     const pathNodes: Array<{ sourceId: number; outputId: number; d: string; stroke: string; width: number; dash: string | null }> = [];
     outputs.forEach((o, oi) => {
         const d = statuses.get(Number(o.id));
         const stopped = d ? !['ok', 'prev_cache'].includes(d.status) : false;
-        const y2 = outCenter(oi);
+        const y2 = flowCenter(oi);
         for (const e of contributions.get(Number(o.id)) ?? []) {
-            const y1 = routeCenter(sourceIndex.get(e.sourceId) ?? 0);
+            const sourceRow = sourceIndex.get(e.sourceId);
+            if (sourceRow === undefined) continue;
+            const y1 = flowCenter(sourceRow);
             const w = Math.max(1.5, Math.min(4, 1.2 + Math.log2(1 + e.count) * 0.7));
             pathNodes.push({
                 sourceId: e.sourceId, outputId: Number(o.id),
@@ -209,6 +210,9 @@ export function renderOverviewPage(data: OverviewData) {
             <script dangerouslySetInnerHTML={{ __html: CLIENT_SCRIPT + `
 const routes=[...document.querySelectorAll('.route')];const lines=[...document.querySelectorAll('.flow-path')];const outs=[...document.querySelectorAll('.fout')];let picked=null;
 routes.forEach(b=>b.onclick=()=>{const id=b.dataset.flowSource;picked=picked===id?null:id;routes.forEach(x=>x.classList.toggle('on',x.dataset.flowSource===picked));lines.forEach(p=>p.style.opacity=(!picked||p.dataset.flowSource===picked)?'1':'0.13');outs.forEach(o=>{const rel=!picked||String(o.dataset.flowSources||'').split(',').includes(picked);o.classList.toggle('dim',!!picked&&!rel)});routes.forEach(x=>x.classList.toggle('dim',!!picked&&x.dataset.flowSource!==picked))});
+const flowSvg=document.querySelector('.flow-lines');const flowGrid=document.querySelector('.flow-grid');
+const layoutFlow=()=>{if(!flowSvg||!flowGrid||!routes.length||!lines.length)return;const sr=flowSvg.getBoundingClientRect();if(sr.width<=0||sr.height<=0)return;const routeMap=new Map(routes.map(el=>[el.dataset.flowSource,el]));const outMap=new Map(outs.map(el=>[el.dataset.flowOutput,el]));flowSvg.setAttribute('viewBox','0 0 400 '+sr.height);lines.forEach(p=>{const s=routeMap.get(p.dataset.flowSource),o=outMap.get(p.dataset.flowOutput);if(!s||!o)return;const a=s.getBoundingClientRect(),b=o.getBoundingClientRect();const y1=a.top-sr.top+a.height/2,y2=b.top-sr.top+b.height/2;p.setAttribute('d','M0 '+y1+' C170 '+y1+' 230 '+y2+' 400 '+y2);});};
+layoutFlow();window.addEventListener('resize',layoutFlow);if(window.ResizeObserver&&flowGrid)new ResizeObserver(layoutFlow).observe(flowGrid);if(document.fonts&&document.fonts.ready)document.fonts.ready.then(layoutFlow);
 `}} />
         </Shell>
     );

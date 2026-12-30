@@ -137,7 +137,7 @@ pre.code.wrap{white-space:pre-wrap;word-break:break-all}
 .flowbox{background:var(--dark);color:#fff;border-radius:var(--radius);padding:18px 22px 16px;position:relative;overflow:hidden}
 .flow-grid{display:grid;grid-template-columns:minmax(0,35%) minmax(0,1fr) minmax(0,38%);gap:0;position:relative}
 .flow-col{display:flex;flex-direction:column;gap:14px;z-index:1}
-.flow-lines{position:absolute;inset:0;z-index:0;pointer-events:none}
+.flow-lines{position:absolute;inset:0;width:100%;height:100%;display:block;z-index:0;pointer-events:none}
 .route{text-align:left;background:#303c47;border:1px solid #3d4a56;color:#fff;border-radius:10px;padding:13px 16px;cursor:pointer;display:flex;gap:12px;align-items:center;font:inherit;width:100%}
 .route:hover,.route.on{border-color:var(--yellow)}
 .route .nm{font-weight:650;display:block}
