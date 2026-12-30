@@ -1,16 +1,11 @@
 Hangar
 
-Hangar includes and builds upon ideas and code from
-https://github.com/7Sageer/sublink-worker, Copyright (c) 2024 7Sageer,
-used under the MIT License (see LICENSE).
+Hangar is built on top of the subscription parser and config builder layer from
+Sublink Worker (https://github.com/7Sageer/sublink-worker), Copyright (c) 2024
+7Sageer, licensed under the MIT License (see LICENSE).
 
-We thank 7Sageer and all Sublink Worker contributors for their work.
+The Hangar control tower (src/hangar/), D1 migrations (migrations/), release
+pipeline, deployment skill, and management UI are Copyright (c) 2026 HPygmalion,
+also licensed under the MIT License.
 
-Hangar adds its own Cloudflare Workers control tower: D1 schema and
-state machines, single-admin session and encryption layers, SSRF-safe
-fetching, declarative source operators, policy templates, atomic pull
-quotas, render-attempt recovery, and the Hangar management UI.
-
-The upstream MIT copyright and permission notice are preserved in
-LICENSE. This NOTICE records provenance and adds no additional
-restrictions.
+This NOTICE records attribution and adds no additional restrictions.
