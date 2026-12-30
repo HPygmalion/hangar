@@ -17,7 +17,7 @@ export interface SourcesData {
 export const SOURCE_DRAWER_SCRIPT = `
 function openAddSourceDrawer(opts){
   opts=opts||{};
-  const defMin=opts.defaultRefreshMinutes!==undefined?opts.defaultRefreshMinutes:360;
+  const defMin=opts.defaultRefreshMinutes!=null?opts.defaultRefreshMinutes:360;
   const d=openDrawer('添加订阅源',\`
     <label class="flabel">类型</label>
     <div class="seg" id="dfKindSeg"><button type="button" data-kind="airport" class="on">机场订阅</button><button type="button" data-kind="self">自建节点</button></div>
@@ -45,11 +45,11 @@ function openAddSourceDrawer(opts){
     const kind=kindSeg.querySelector('button.on').dataset.kind;
     document.getElementById('dfPayloadLabel').textContent=kind==='self'?'节点文本（每行一个）':'订阅地址';
     payloadEl.placeholder=kind==='self'?'ss://… 每行一个节点':'https://…';
-    refreshEl.value=kind==='self'?'0':String(defMin||360);
+    refreshEl.value=kind==='self'?'0':String(defMin);
     budgetEl.textContent=kind==='self'?'自建节点通常仅手动刷新。':'保存后将立即刷新一次并预估刷新预算。';
   }
   kindSeg.querySelectorAll('button').forEach(b=>b.onclick=()=>{kindSeg.querySelectorAll('button').forEach(x=>x.classList.toggle('on',x===b));syncKind()});
-  refreshEl.value=String(defMin||360);
+  refreshEl.value=String(defMin);
   document.getElementById('dfCancel').onclick=()=>d.close();
   document.getElementById('dfSave').onclick=async()=>{
     const msg=document.getElementById('dfMsg');const btn=document.getElementById('dfSave');
@@ -161,7 +161,7 @@ export function renderSourcesPage(data: SourcesData) {
             <p class="muted small-text" id="srcEmpty" hidden>没有符合条件的订阅源。</p>
 
             <script dangerouslySetInnerHTML={{ __html: CLIENT_SCRIPT + SOURCE_DRAWER_SCRIPT + `
-const defMin=${Number(defaultRefreshMinutes)||360};
+const defMin=${Number(defaultRefreshMinutes)};
 const openAdd=()=>openAddSourceDrawer({defaultRefreshMinutes:defMin});
 const b1=document.getElementById('addSourceBtn');if(b1)b1.onclick=openAdd;
 const b2=document.getElementById('addSourceBtnEmpty');if(b2)b2.onclick=openAdd;

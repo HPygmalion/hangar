@@ -189,6 +189,8 @@ export function renderSourceDetailPage(data: SourceDetailData) {
             )}
             <script dangerouslySetInnerHTML={{ __html: CLIENT_SCRIPT + `
 const srcId=${Number(source.id)};
+const initialConn=${JSON.stringify({ name: String(source.name), refreshMinutes: Number(source.refresh_minutes ?? 0), enabled: Number(source.enabled) === 1 })};
+let initialOpsJson=${JSON.stringify(String(source.ops_json ?? '[]'))};
 const isPending=${isPending ? 'true' : 'false'};
 let activeTab='conn';
 function showTab(tab){
@@ -209,6 +211,7 @@ async function saveConn(){
   if(payload)body.payload=payload;
   const j=await api('/admin/api/sources/'+srcId,{method:'PUT',body:JSON.stringify(body)});
   document.getElementById('srcVersion').value=String(j.source.version);
+  initialConn.name=body.name;initialConn.refreshMinutes=body.refreshMinutes;initialConn.enabled=body.enabled;
   return j;
 }
 const opLabels={filter_exclude:'排除匹配',filter_include:'只保留匹配',regex_replace:'替换名称',rename_template:'模板改名',region_badge:'添加地区标识',remove_flag:'去除国旗',sort:'排序',dedupe:'去重'};
@@ -266,17 +269,26 @@ async function saveOps(){
   const ops=JSON.parse(opsTa.value||'[]');
   const j=await api('/admin/api/sources/'+srcId+'/operators',{method:'PUT',body:JSON.stringify({operators:ops,expectedOpsVersion:Number(document.getElementById('opsVersion').value||1)})});
   document.getElementById('opsVersion').value=String(j.opsVersion);
+  initialOpsJson=opsTa?opsTa.value:initialOpsJson;
   return j;
 }
 const saveMsg=document.getElementById('saveMsg');
 async function saveAll(){
   const btn=document.getElementById('saveAllBtn');btn.disabled=true;saveMsg.innerHTML='';
   try{
-    if(activeTab==='conn'){await saveConn();saveMsg.innerHTML='<span class="ok-text">已保存</span>'}
-    else if(activeTab==='ops'){const j=await saveOps();let msg='规则已保存并重算';let cls='ok-text';if(j.refreshStatus==='pending_review'){cls='warn-text';msg='规则已保存；新快照差异过大，等待确认'}else if(j.refreshStatus==='skipped_disabled'){cls='warn-text';msg='规则已保存；订阅源已停用，未重算'}else if(j.refreshStatus==='saved_refresh_failed'){cls='warn-text';msg='规则已保存；重算失败，请稍后重试'}saveMsg.innerHTML='<span class="'+cls+'">'+esc(msg)+'</span>'}
+    const payloadEl=document.getElementById('editPayload');
+    const connDirtyNow=document.getElementById('editName').value!==initialConn.name
+      || Number(document.getElementById('editRefresh').value||0)!==initialConn.refreshMinutes
+      || document.getElementById('editEnabled').checked!==initialConn.enabled
+      || (payloadEl&&payloadEl.value!=='');
+    const opsDirtyNow=!isPending&&opsTa&&opsTa.value!==initialOpsJson;
+    if(!connDirtyNow&&!opsDirtyNow){toast('没有修改');btn.disabled=false;return}
+    if(connDirtyNow)await saveConn();
+    let opsResult=null;
+    if(opsDirtyNow)opsResult=await saveOps();
     setDirty(false);
-    if(activeTab==='ops')setTimeout(()=>location.reload(),900);
-    else location.reload();
+    if(opsResult&&opsResult.refreshStatus==='pending_review'){saveMsg.innerHTML='<span class="warn-text">已保存；新快照差异过大，等待确认</span>';setTimeout(()=>location.reload(),1100);return}
+    location.reload();
   }catch(e){saveMsg.innerHTML='<span class="err-text">'+esc(e.message)+'</span>'}
   btn.disabled=false;
 }

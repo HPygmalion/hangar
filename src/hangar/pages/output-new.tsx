@@ -45,6 +45,7 @@ export function renderNewOutputPage(data: OutputNewData) {
             id: Number(t.id), name: String(t.name), is_default: Number(t.is_default) === 1,
             base_preset: String(t.base_preset), selected_rules_json: t.selected_rules_json === null || t.selected_rules_json === undefined ? null : String(t.selected_rules_json),
             auto_select: Number(t.auto_select) === 1, group_by_country: Number(t.group_by_country) === 1, customCount,
+            custom_rules_json: String(t.custom_rules_json ?? '[]'),
         };
     });
     const srcLite = sources.map(s => ({
@@ -236,7 +237,7 @@ function templatePresetLabel(t){
 }
 function selection(){
   const sel={sources:checkedSourceIds(),mode:selMode};
-  if(selMode==='pins')sel.pins=[...document.querySelectorAll('.pin-check:checked')].map(x=>x.value);
+  if(selMode==='pins')sel.pins=[...pinsChecked];
   if(selMode==='filter'){sel.keyword=$('kwInclude').value;sel.excludeKeyword=$('kwExclude').value}
   return sel;
 }
@@ -245,9 +246,10 @@ function matchedNodes(){
   const pool=poolNodes();
   if(selMode==='pins')return pool.filter(n=>pinsChecked.has(n.nodeKey));
   if(selMode==='filter'){
-    const kw=$('kwInclude').value;const ex=$('kwExclude').value;let out=pool;
-    if(kw)out=out.filter(n=>n.name.includes(kw));
-    if(ex)out=out.filter(n=>!n.name.includes(ex));
+    const terms=v=>String(v||'').split(/[,，]/).map(x=>x.trim()).filter(Boolean);
+    const inc=terms($('kwInclude').value);const exc=terms($('kwExclude').value);let out=pool;
+    if(inc.length)out=out.filter(n=>inc.some(t=>n.name.includes(t)));
+    if(exc.length)out=out.filter(n=>!exc.some(t=>n.name.includes(t)));
     return out;
   }
   return pool;
@@ -408,7 +410,7 @@ $('savedLinkBtn').addEventListener('click',()=>{linkSaved=true});
 document.querySelectorAll('.src-check').forEach(x=>x.onchange=()=>{setDirty(true);syncSrcCardsWiz();syncQuotaUI();renderPinPool();updateSummary();scheduleDryRun()});
 function syncSrcCardsWiz(){document.querySelectorAll('[data-src-card]').forEach(el=>el.classList.toggle('on',checkedSourceIds().includes(Number(el.dataset.srcCard))))}
 $('addSourceInWiz').onclick=()=>openAddSourceDrawer({
-  defaultRefreshMinutes:defaults.default_refresh_minutes||360,
+  defaultRefreshMinutes:defaults.default_refresh_minutes!=null?defaults.default_refresh_minutes:360,
   onDone(j){
     const s=j.source||{};const id=Number(s.id||0);
     const entry={id,name:String(s.name||'新订阅源'),kind:String(s.kind||'airport'),enabled:true,node_count:Number(s.node_count!==undefined?s.node_count:(j.refresh?j.refresh.nodeCount||0:0)),state:'ok'};
@@ -484,9 +486,9 @@ $('tplAdjustBtn').onclick=()=>{
     if(!name){msg.textContent='请填写模板名称';return}
     if(!picked.length){msg.textContent='至少选择一条内置规则';return}
     try{
-      const j=await api('/admin/api/templates',{method:'POST',body:JSON.stringify({name,base_preset:tpl.base_preset,selected_rules_json:picked,group_by_country:tpl.group_by_country,auto_select:tpl.auto_select,is_default:false,custom_rules_json:'[]'})});
+      const j=await api('/admin/api/templates',{method:'POST',body:JSON.stringify({name,base_preset:tpl.base_preset,selected_rules_json:picked,group_by_country:tpl.group_by_country,auto_select:tpl.auto_select,is_default:false,custom_rules_json:tpl.custom_rules_json||'[]'})});
       const nt=j.template;
-      templatesState.push({id:Number(nt.id),name:String(nt.name),is_default:false,base_preset:String(nt.base_preset),selected_rules_json:nt.selected_rules_json||null,auto_select:Number(nt.auto_select)===1,group_by_country:Number(nt.group_by_country)===1,customCount:0});
+      templatesState.push({id:Number(nt.id),name:String(nt.name),is_default:false,base_preset:String(nt.base_preset),selected_rules_json:nt.selected_rules_json||null,auto_select:Number(nt.auto_select)===1,group_by_country:Number(nt.group_by_country)===1,customCount:(JSON.parse(tpl.custom_rules_json||'[]')||[]).length,custom_rules_json:tpl.custom_rules_json||'[]'});
       const sel=$('outTemplate');const o=document.createElement('option');o.value=String(nt.id);o.textContent=String(nt.name);sel.appendChild(o);sel.value=String(nt.id);
       d.close();toast('已另存并选用新模板');setDirty(true);updateSummary();scheduleDryRun();
     }catch(e){msg.textContent=e.message}
@@ -505,8 +507,9 @@ $('nodeDetailBtn').onclick=()=>{
 // init
 (function initWiz(){
   const wanted=Number(new URLSearchParams(location.search).get('sourceId')||0);
-  if(wanted){const cb=document.querySelector('.src-check[value="'+wanted+'"]');if(cb&&!cb.checked)cb.checked=true}
+  if(wanted){document.querySelectorAll('.src-check').forEach(cb=>{cb.checked=Number(cb.value)===wanted})}
   let tplId=defaults.default_template_id||0;
+  if(tplId&&!templatesState.some(t=>t.id===tplId))tplId=0;
   if(!tplId){const def=templatesState.find(t=>t.is_default);tplId=def?def.id:(templatesState[0]?templatesState[0].id:0)}
   if(tplId)$('outTemplate').value=String(tplId);
   const clone=W.clone||null;

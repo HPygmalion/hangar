@@ -167,7 +167,7 @@ export function renderOutputEditPage(data: OutputEditData) {
                     </div>
                     <div id="userinfoSourceBox" hidden>
                         <label class="flabel" for="userinfoSource">绑定机场</label>
-                        <select id="userinfoSource"><option value="">请选择机场</option>{sources.filter(s => String(s.kind) === 'airport').map(s => <option value={String(s.id)}>{String(s.name)}</option>)}</select>
+                        <select id="userinfoSource"><option value="">请选择机场</option>{sources.filter(s => String(s.kind) === 'airport').map(s => <option value={String(s.id)} selected={Number(output.userinfo_source_id) === Number(s.id)}>{String(s.name)}</option>)}</select>
                     </div>
                     <h2 style="font-size:16px;margin:24px 0 6px">什么时候停止下发？</h2>
                     <div class="seg" id="quotaSeg">
@@ -369,6 +369,7 @@ document.getElementById('saveOutBtn').onclick=async()=>{
     location.href='/admin/outputs/'+document.getElementById('outId').value+'?tab=overview';
   }catch(e){m.innerHTML='<span class="err-text">'+esc(e.message)+'</span>'}
 };
+const initUsEl=document.getElementById('userinfoSource');if(initUsEl&&uiSource)initUsEl.value=uiSource;
 syncModeSegFromServer(document.querySelector('#selModeSeg button.on')?.dataset.mode||'all');
 syncQuotaUI();refreshEditCandidates();runDiagnosis();setDirty(false);
 const startTab=new URLSearchParams(location.search).get('tab');

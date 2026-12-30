@@ -341,13 +341,14 @@ export async function updateTemplate(
     const autoSelect = input.auto_select === false ? 0 : 1;
     const customRulesJson = input.custom_rules_json ?? '[]';
     const selectedRulesJson = input.selected_rules_json === undefined ? null : input.selected_rules_json;
+    const mutationToken = randomId();
     const update = db.prepare(
         `UPDATE policy_templates SET name = ?, desc = ?, is_default = ?, base_preset = ?, selected_rules_json = ?, group_by_country = ?, auto_select = ?,
-         custom_rules_json = ?, version = version + 1, updated_at = ?
+         custom_rules_json = ?, mutation_token = ?, version = version + 1, updated_at = ?
          WHERE id = ? AND version = ? RETURNING *`
     ).bind(
         input.name, input.desc ?? null, input.is_default ? 1 : 0,
-        basePreset, selectedRulesJson, groupByCountry, autoSelect, customRulesJson, now, id, expectedVersion
+        basePreset, selectedRulesJson, groupByCountry, autoSelect, customRulesJson, mutationToken, now, id, expectedVersion
     );
     const statements: D1PreparedStatement[] = [update];
     if (input.is_default) {
@@ -358,8 +359,11 @@ export async function updateTemplate(
         ).bind(now, id, id, expectedVersion + 1));
     }
     if (options.invalidateOutputs) {
-        const guard = 'EXISTS (SELECT 1 FROM policy_templates WHERE id = ? AND version = ? AND base_preset = ? AND selected_rules_json IS ? AND group_by_country = ? AND auto_select = ? AND custom_rules_json = ?)';
-        const guardParams = [id, expectedVersion + 1, basePreset, selectedRulesJson, groupByCountry, autoSelect, customRulesJson];
+        // Bind invalidation to THIS request's mutation token: an identical
+        // concurrent update that won the version race must not let a losing
+        // request (0 rows updated) clear caches it does not own.
+        const guard = 'EXISTS (SELECT 1 FROM policy_templates WHERE id = ? AND version = ? AND base_preset = ? AND selected_rules_json IS ? AND group_by_country = ? AND auto_select = ? AND custom_rules_json = ? AND mutation_token = ?)';
+        const guardParams = [id, expectedVersion + 1, basePreset, selectedRulesJson, groupByCountry, autoSelect, customRulesJson, mutationToken];
         statements.push(...templateInvalidationStatements(db, id, {
             clearCaches: options.clearCaches === true, now, guard, guardParams,
         }));
@@ -373,6 +377,25 @@ export async function updateTemplate(
 export async function deleteTemplate(db: D1DatabaseLike, id: number): Promise<boolean> {
     const row = await db.prepare('DELETE FROM policy_templates WHERE id = ? RETURNING id').bind(id).first<Row>();
     return Boolean(row);
+}
+
+export async function deleteTemplateIfUnreferenced(
+    db: D1DatabaseLike,
+    id: number,
+): Promise<'deleted' | 'referenced' | 'missing'> {
+    const row = await db.prepare(
+        `DELETE FROM policy_templates
+         WHERE id = ? AND NOT EXISTS (SELECT 1 FROM outputs WHERE policy_template_id = ? AND format != 'v2ray')
+         RETURNING id`
+    ).bind(id, id).first<Row>();
+    if (!row) {
+        return (await getTemplate(db, id)) ? 'referenced' : 'missing';
+    }
+    // Clear a dangling settings default pointing at the deleted template.
+    try {
+        await db.prepare("DELETE FROM app_settings WHERE key = 'default_template_id' AND value = ?").bind(String(id)).run();
+    } catch { /* app_settings may not exist on pre-0011 databases */ }
+    return 'deleted';
 }
 
 export async function templateReferenceCount(db: D1DatabaseLike, id: number): Promise<number> {
@@ -412,16 +435,22 @@ export interface OutputCreateInput {
 
 export async function createOutput(db: D1DatabaseLike, tokenHash: string, tokenHint: string, input: OutputCreateInput): Promise<Row> {
     const now = nowSeconds();
+    // Conditional insert: the referenced template must still exist at
+    // insert time, closing the check-then-insert race with template
+    // deletion (single statement, no separate existence read).
     const row = await db.prepare(
         `INSERT INTO outputs (name, token_hash, token_hint, format, selection_json, policy_template_id, enabled, quota_mode, quota_period,
          quota_limit, quota_limit_bytes, userinfo_mode, userinfo_source_id, cache_state, version, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, 'dirty', 1, ?, ?) RETURNING *`
+         SELECT ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, 'dirty', 1, ?, ?
+         WHERE ? IS NULL OR EXISTS (SELECT 1 FROM policy_templates WHERE id = ?)
+         RETURNING *`
     ).bind(
         input.name, tokenHash, tokenHint, input.format, JSON.stringify(input.selection), input.policyTemplateId,
         input.quotaMode, input.quotaPeriod, input.quotaLimit, input.quotaLimitBytes,
-        input.userinfoMode, input.userinfoSourceId, now, now
+        input.userinfoMode, input.userinfoSourceId, now, now,
+        input.policyTemplateId, input.policyTemplateId,
     ).first<Row>();
-    if (!row) throw new Error('Failed to create output');
+    if (!row) throw new Error(input.policyTemplateId ? 'Policy template not found' : 'Failed to create output');
     return row;
 }
 
@@ -490,8 +519,12 @@ export async function updateOutputCas(
     const entries = Object.entries(fields);
     if (entries.length === 0) return getOutputById(db, id);
     const assignments = entries.map(([key]) => `${key} = ?`).join(', ');
-    const statement = db.prepare(`UPDATE outputs SET ${assignments}, updated_at = ? WHERE id = ? AND version = ? RETURNING *`)
-        .bind(...entries.map(([, value]) => value), nowSeconds(), id, expectedVersion);
+    const bindTemplateId = Object.prototype.hasOwnProperty.call(fields, 'policy_template_id') && fields.policy_template_id !== null && fields.policy_template_id !== undefined
+        ? Number(fields.policy_template_id) : null;
+    const templateGuardSql = bindTemplateId !== null && Number.isFinite(bindTemplateId)
+        ? ' AND EXISTS (SELECT 1 FROM policy_templates WHERE id = ?)' : '';
+    const statement = db.prepare(`UPDATE outputs SET ${assignments}, updated_at = ? WHERE id = ? AND version = ?${templateGuardSql} RETURNING *`)
+        .bind(...entries.map(([, value]) => value), nowSeconds(), id, expectedVersion, ...(templateGuardSql ? [bindTemplateId] : []));
     if (!clearPrevCache) return statement.first<Row>();
     const resultingVersion = fields.version !== undefined ? Number(fields.version) : expectedVersion;
     const results = await db.batch([

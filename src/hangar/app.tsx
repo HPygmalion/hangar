@@ -19,7 +19,7 @@ import { getRuleCatalog, isKnownPreset, parseSelectedRules } from '../config/rul
 import { HANGAR_LIMITS } from '../config/hangarLimits.js';
 import {
     applyMigrations, cleanupPulls, createOutput, createSourceRow, createTemplate, deleteOutput, deleteTemplate,
-    deleteSourceAndInvalidateOutputs, ensureSeedTemplates, getOutputById, getPrevCache, getSource, getTemplate, listOutputs, listPulls, listSources, listTemplates,
+    deleteSourceAndInvalidateOutputs, deleteTemplateIfUnreferenced, ensureSeedTemplates, getOutputById, getPrevCache, getSource, getTemplate, listOutputs, listPulls, listSources, listTemplates,
     getAppSettings, nowSeconds, periodKeyFor, quotaCount, recordRotatedTokenHistory, reserveLoginAttempt, resetLoginFailures, setAppSettings,
     saveSourceOperatorsAndClaim, templateReferenceCount, updateSource, updateTemplate, type Row,
     updateOutputCas, updateOutputPinMetaCas, updateSourceAndInvalidateOutputs,
@@ -884,9 +884,11 @@ export function createHangarApp(deps: { fetchText?: typeof safeFetchText } = {})
     app.delete('/admin/api/templates/:id', async (c) => {
         const db = (c.env as HangarEnv).DB!;
         const id = Number(c.req.param('id'));
-        const refs = await templateReferenceCount(db, id);
-        if (refs > 0) return jsonError(c, 409, `Template is used by ${refs} output(s)`, { references: refs });
-        await deleteTemplate(db, id);
+        const result = await deleteTemplateIfUnreferenced(db, id);
+        if (result === 'referenced') {
+            const refs = await templateReferenceCount(db, id);
+            return jsonError(c, 409, `Template is used by ${refs} output(s)`, { references: refs });
+        }
         return c.json({ ok: true });
     });
 
@@ -1174,15 +1176,29 @@ export function createHangarApp(deps: { fetchText?: typeof safeFetchText } = {})
         }
         const token = randomToken('hgr_');
         const tokenHash = await sha256Hex(token);
+        const expiresAt = nowSeconds() + 7 * 24 * 3600;
+        // Record history BEFORE the CAS rotation (current token plus any
+        // still-valid legacy prev): a lost write must abort the rotation
+        // rather than silently shorten the 410 window. Rows left behind
+        // by a failed CAS are harmless — the current token always wins.
+        try {
+            await recordRotatedTokenHistory(db, id, String(existing.token_hash), expiresAt);
+            const prevHash = existing.prev_token_hash ? String(existing.prev_token_hash) : '';
+            const prevExpiresAt = Number(existing.prev_token_expires_at ?? 0);
+            if (prevHash && prevExpiresAt > nowSeconds()) {
+                await recordRotatedTokenHistory(db, id, prevHash, prevExpiresAt);
+            }
+        } catch {
+            return jsonError(c, 500, 'Failed to record token history; rotation aborted');
+        }
         const updated = await updateOutputCas(db, id, {
             prev_token_hash: String(existing.token_hash),
-            prev_token_expires_at: nowSeconds() + 7 * 24 * 3600,
+            prev_token_expires_at: expiresAt,
             token_hash: tokenHash,
             token_hint: token.slice(-4),
             version: Number(existing.version) + 1,
         }, Number(body.version));
         if (!updated) return jsonError(c, 409, 'Output changed elsewhere, reload before rotating');
-        await recordRotatedTokenHistory(db, id, String(existing.token_hash), nowSeconds() + 7 * 24 * 3600).catch(() => {});
         c.header('Cache-Control', 'no-store');
         return c.json({ token, url: `/sub/${token}`, version: Number(updated.version ?? Number(body.version) + 1) });
     });
@@ -1287,29 +1303,46 @@ export function createHangarApp(deps: { fetchText?: typeof safeFetchText } = {})
             });
         }
         // Dry run: actually render in the output's format (no quota, no pull
-        // record, no cache write) so format incompatibility and render
-        // failures surface here instead of on the client's first pull.
+        // record, no cache write) so format incompatibility, size-limit and
+        // render failures surface here instead of on the client's first
+        // pull. A dry-run failure only blocks the headline status when the
+        // delivery path actually needs a fresh render; serving the current
+        // cache or the previous cache stays a 200 with render.ok=false.
         const format = String(output.format) as OutputFormat;
+        const dummyTemplate: TemplateSpec = { base_preset: 'minimal', selected_rules_json: null, group_by_country: false, auto_select: false, custom_rules_json: '[]' };
         let render: Record<string, unknown> = { ok: false, error: 'render_unavailable' };
+        let cacheDelivery = 'hit';
         try {
             const preflight = await preflightOutput(db, output);
-            if (preflight.kind === 'ready' && preflight.template) {
-                const stats = await renderWithStats(preflight.nodes, preflight.template, format);
-                render = {
-                    ok: true,
-                    bytes: new TextEncoder().encode(stats.text).byteLength,
-                    exported: stats.exported,
-                    dropped: stats.dropped.slice(0, 20),
-                    droppedCount: stats.dropped.length,
-                };
+            if (preflight.kind === 'ready') {
+                const prevRow = await getPrevCache(db, Number(output.id));
+                cacheDelivery = assessOutputCache(output, preflight.cacheKey!, nowSeconds(), prevRow).delivery;
+                const stats = await renderWithStats(preflight.nodes, preflight.template ?? dummyTemplate, format);
+                const bytes = new TextEncoder().encode(stats.text).byteLength;
+                render = bytes > HANGAR_LIMITS.maxRenderedCacheBytes
+                    ? { ok: false, error: 'Rendered output exceeds the size limit', bytes, exported: stats.exported, dropped: stats.dropped.slice(0, 20), droppedCount: stats.dropped.length }
+                    : {
+                        ok: true,
+                        bytes,
+                        exported: stats.exported,
+                        dropped: stats.dropped.slice(0, 20),
+                        droppedCount: stats.dropped.length,
+                    };
             }
         } catch (error) {
             render = { ok: false, error: error instanceof Error ? error.message : 'render_failed' };
         }
+        const renderBlocks = render.ok !== true && cacheDelivery === 'render';
         return c.json({
-            status: render.ok ? 200 : 503, reason: render.ok ? 'ok' : 'render_failed', nodeCount: derived.nodeCount,
-            cacheState: String(output.cache_state ?? ''), detail: derived.detail, alerts: derived.alerts,
-            render, lastRealPull,
+            status: renderBlocks ? 503 : 200,
+            reason: renderBlocks ? 'render_failed' : derived.reason,
+            nodeCount: derived.nodeCount,
+            cacheState: String(output.cache_state ?? ''),
+            detail: derived.detail,
+            alerts: derived.alerts,
+            render,
+            cacheDelivery,
+            lastRealPull,
         });
     });
 
@@ -1337,7 +1370,14 @@ export function createHangarApp(deps: { fetchText?: typeof safeFetchText } = {})
         if (nodes.length > HANGAR_LIMITS.maxOutputNodes) return jsonError(c, 400, `Selection exceeds the ${HANGAR_LIMITS.maxOutputNodes}-node limit`, { count: nodes.length });
         try {
             const stats = await renderWithStats(nodes, template, format);
-            return c.json({ format, nodeCount: nodes.length, exported: stats.exported, dropped: stats.dropped.slice(0, 50), droppedCount: stats.dropped.length, bytes: new TextEncoder().encode(stats.text).byteLength });
+            const bytes = new TextEncoder().encode(stats.text).byteLength;
+            if (bytes > HANGAR_LIMITS.maxRenderedCacheBytes) {
+                return jsonError(c, 413, 'Rendered output exceeds the size limit', {
+                    format, nodeCount: nodes.length, exported: stats.exported,
+                    dropped: stats.dropped.slice(0, 50), droppedCount: stats.dropped.length, bytes,
+                });
+            }
+            return c.json({ format, nodeCount: nodes.length, exported: stats.exported, dropped: stats.dropped.slice(0, 50), droppedCount: stats.dropped.length, bytes });
         } catch (error) {
             return jsonError(c, 400, error instanceof Error ? error.message : 'Render failed');
         }

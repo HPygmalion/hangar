@@ -172,7 +172,7 @@ async function loadPreview(mode){
   try{
     const j=await api('/admin/api/outputs/'+outId+'/preview',{method:'POST',body:JSON.stringify({fresh:mode==='fresh'})});
     const d=j.diagnosis||{};
-    const droppedTxt=j.dropped&&j.dropped.length?(' · 跳过 '+j.dropped.length+' 个不兼容节点（'+j.dropped.slice(0,3).map(x=>x.name).join('、')+(j.dropped.length>3?'…':'')+'）'):'';
+    const droppedTxt=j.dropped&&j.dropped.length?(' · 跳过 '+Number(j.dropped.length)+' 个不兼容节点（'+j.dropped.slice(0,3).map(x=>esc(x.name)).join('、')+(j.dropped.length>3?'…':'')+'）'):'';
     if(mode==='fresh'){
       meta.innerHTML='当前重新渲染结果 · '+esc(j.format)+' · '+Number(j.bytes||0)+' 字节 · 导出 '+(j.exportedNodeCount!==null&&j.exportedNodeCount!==undefined?j.exportedNodeCount:'?')+' / '+Number(j.nodeCount||0)+' 个节点'+droppedTxt+'<br>诊断状态 HTTP '+esc(String(d.httpStatus??''))+' '+esc(d.reason||'')+(d.detail?' · '+esc(d.detail):'');
       pre.textContent=j.text;
@@ -236,7 +236,7 @@ document.getElementById('toggleEnabledBtn').onclick=async e=>{
   try{
     const j=await api('/admin/api/outputs/'+outId,{method:'PUT',body:JSON.stringify({version:Number(document.getElementById('outVersion').value||1),enabled:!enabled})});
     document.getElementById('outVersion').value=String(j.output.version);document.getElementById('outEnabledVal').value=enabled?'0':'1';
-    btn.textContent=enabled?'启用出口':'停用出口';toast(enabled?'已停用，下次拉取将被拦截':'已启用');
+    btn.textContent=enabled?'启用出口':'停用出口';toast(enabled?'已停用，下次拉取将被拦截':'已启用');location.reload();
   }catch(err){toast(err.message)}
 };
 document.getElementById('regenBtn').onclick=async()=>{

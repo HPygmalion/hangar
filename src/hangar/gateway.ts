@@ -1,7 +1,7 @@
 import { HANGAR_LIMITS } from '../config/hangarLimits.js';
 import { sha256Hex } from './crypto.js';
 import {
-    assessOutputCache, backoffSeconds, MAX_PULL_ATTEMPTS, preflightOutput,
+    assessOutputCache, backoffSeconds, isSourceContentCurrent, MAX_PULL_ATTEMPTS, preflightOutput,
 } from './delivery.js';
 import { renderFromNodesAndTemplate } from './render.js';
 import {
@@ -52,7 +52,7 @@ export async function userinfoHeader(db: D1DatabaseLike, output: Record<string, 
         // Never publish stale/unverifiable usage to clients: same freshness
         // rule as the upstream soft limit (stale flag or failed refresh).
         if (source.traffic_stale_at || String(source.last_status ?? '') === 'error') continue;
-        if (Number(source.enabled) !== 1) continue;
+        if (Number(source.enabled) !== 1 || !isSourceContentCurrent(source)) continue;
         const parsed = JSON.parse(String(source.traffic_json)) as TrafficInfo;
         if (parsed.upload !== undefined || parsed.download !== undefined || parsed.total !== undefined) return format(parsed);
     }

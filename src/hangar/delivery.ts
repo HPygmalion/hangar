@@ -70,8 +70,11 @@ export function filterNodesForSelection<T extends Pick<NormalizedNode, 'name' | 
         const pins = new Set(selection.pins);
         selected = selected.filter(node => pins.has(node.nodeKey));
     } else if (selection.mode === 'filter') {
-        if (selection.keyword) selected = selected.filter(node => node.name.includes(selection.keyword!));
-        if (selection.excludeKeyword) selected = selected.filter(node => !node.name.includes(selection.excludeKeyword!));
+        const terms = (v?: string) => String(v ?? '').split(/[,，]/).map(x => x.trim()).filter(Boolean);
+        const include = terms(selection.keyword);
+        const exclude = terms(selection.excludeKeyword);
+        if (include.length > 0) selected = selected.filter(node => include.some(term => node.name.includes(term)));
+        if (exclude.length > 0) selected = selected.filter(node => !exclude.some(term => node.name.includes(term)));
     }
     return selected;
 }

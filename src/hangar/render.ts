@@ -64,11 +64,30 @@ export interface RenderStats {
     dropped: Array<{ name: string; proto: string }>;
 }
 
-function droppedFrom(input: Array<Record<string, unknown>>, exportedNames: string[]): Array<{ name: string; proto: string }> {
+function droppedFrom(
+    input: Array<Record<string, unknown>>,
+    exportedNames: string[],
+    nameOf: (proxy: Record<string, unknown>) => string = proxy => String(proxy.tag ?? ''),
+): Array<{ name: string; proto: string }> {
     const kept = new Set(exportedNames);
     return input
-        .filter(proxy => !kept.has(String(proxy.tag ?? '')))
+        .filter(proxy => !kept.has(nameOf(proxy)))
         .map(proxy => ({ name: String(proxy.tag ?? ''), proto: String(proxy.type ?? '') }));
+}
+
+// Types each client format can actually load. Builders pass unknown types
+// through (Clash) or keep them in outbounds (Sing-box), which would make
+// stats claim success for configs the client rejects wholesale.
+const CLASH_SUPPORTED = new Set(['shadowsocks', 'ssr', 'vmess', 'vless', 'trojan', 'anytls', 'hysteria', 'hysteria2', 'tuic', 'socks5', 'socks', 'http', 'https', 'snell', 'ssh']);
+const SINGBOX_SUPPORTED = new Set(['shadowsocks', 'vmess', 'vless', 'trojan', 'anytls', 'hysteria', 'hysteria2', 'tuic', 'socks', 'http', 'shadowtls']);
+
+function supportedExportedNames(
+    input: Array<Record<string, unknown>>,
+    exportedNames: string[],
+    supported: Set<string>,
+): string[] {
+    const typeByName = new Map(input.map(p => [String(p.tag ?? ''), String(p.type ?? '')]));
+    return exportedNames.filter(name => supported.has(typeByName.get(name) ?? ''));
 }
 
 /**
@@ -110,7 +129,7 @@ export async function renderWithStats(
         builder.config.proxies = proxies.map(proxy => builder.convertProxy(proxy)).filter(Boolean);
         builder.setCountryByName(prepared.countryByName);
         builder.addSelectors();
-        const exportedNames = (builder.config.proxies as Array<Record<string, unknown>>).map(p => String(p.name ?? p.tag ?? ''));
+        const exportedNames = supportedExportedNames(proxies, (builder.config.proxies as Array<Record<string, unknown>>).map(p => String(p.name ?? p.tag ?? '')), CLASH_SUPPORTED);
         return { text: builder.renderConfig(), exported: exportedNames.length, exportedNames, dropped: droppedFrom(proxies, exportedNames) };
     }
 
@@ -127,7 +146,7 @@ export async function renderWithStats(
         const config = builder.renderConfig() as SingboxConfig;
         delete (config as Record<string, unknown>)['outbound_providers'];
         for (const outbound of config.outbounds ?? []) delete (outbound as Record<string, unknown>)['providers'];
-        const exportedNames = converted.map(o => String((o as Record<string, unknown>).tag ?? ''));
+        const exportedNames = supportedExportedNames(proxies, converted.map(o => String((o as Record<string, unknown>).tag ?? '')), SINGBOX_SUPPORTED);
         return { text: JSON.stringify(config), exported: exportedNames.length, exportedNames, dropped: droppedFrom(proxies, exportedNames) };
     }
 
@@ -145,7 +164,10 @@ export async function renderWithStats(
     builder.setSubscriptionUrl(null);
     const valid = builder.getValidProxies();
     const exportedNames = valid.map(line => line.split('=')[0].trim());
-    return { text: builder.renderConfig(), exported: exportedNames.length, exportedNames, dropped: droppedFrom(proxies, exportedNames) };
+    // Surge branch sanitizes tags (commas/equals become spaces) before
+    // conversion, so compare against sanitized input names.
+    const surgeName = (proxy: Record<string, unknown>) => String(proxy.tag ?? '').replace(/[\r\n,=]/g, ' ').trim();
+    return { text: builder.renderConfig(), exported: exportedNames.length, exportedNames, dropped: droppedFrom(proxies, exportedNames, surgeName) };
 }
 
 export async function renderFromNodesAndTemplate(

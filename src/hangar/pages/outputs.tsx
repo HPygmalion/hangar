@@ -71,7 +71,7 @@ export function renderOutputsPage(data: OutputListData) {
                                 <div class="grow">
                                     <h2 class="entity-name">{String(o.name)}</h2>{' '}
                                     <span class={`tag ${st.tone}`}>{st.label}</span>
-                                    <div class="entity-meta">{formatLabel} · {tpl} · {d?.nodeCount ?? 0} 个节点</div>
+                                    <div class="entity-meta">{formatLabel} · {tpl} · {d?.status === 'quota_exceeded' ? '节点数未计算（配额已耗尽）' : `${d?.nodeCount ?? 0} 个节点`}</div>
                                 </div>
                                 <div class="entity-actions">
                                     <a class="btn small" href={`/admin/outputs/${id}`}>查看详情</a>

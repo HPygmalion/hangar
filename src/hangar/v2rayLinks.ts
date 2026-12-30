@@ -56,15 +56,30 @@ function b64url(text: string): string {
     return encodeBase64(text).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 
+// SIP003 reserves these as separators inside the options string.
+function escapeSip003(value: unknown): string {
+    return String(value).replace(/[\\=;]/g, '\\$&');
+}
+
 function pluginParam(node: AnyNode): string | undefined {
     const plugin = typeof node.plugin === 'string' ? node.plugin : '';
     if (!plugin) return undefined;
-    const opts = node.plugin_opts && typeof node.plugin_opts === 'object'
-        ? Object.entries(node.plugin_opts as Record<string, unknown>)
-            .filter(([, v]) => v !== undefined && v !== null && v !== '')
-            .map(([k, v]) => `${k}=${String(v).trim()}`)
-            .join(';')
-        : '';
+    const raw = node.plugin_opts && typeof node.plugin_opts === 'object' && !Array.isArray(node.plugin_opts)
+        ? node.plugin_opts as Record<string, unknown> : {};
+    const entries = Object.entries(raw).filter(([, v]) => v !== undefined && v !== null && v !== '');
+    // Parsers normalize simple-obfs/obfs-local to Clash name `obfs` with opts
+    // {mode, host, path}; SIP002 clients expect the SIP003 spelling back.
+    if (plugin === 'obfs' || plugin === 'obfs-local' || plugin === 'simple-obfs') {
+        const parts = ['obfs-local'];
+        const mode = raw.mode ?? raw.obfs;
+        const host = raw.host ?? raw['obfs-host'];
+        const uri = raw.path ?? raw['obfs-uri'];
+        if (mode) parts.push(`obfs=${escapeSip003(mode)}`);
+        if (host) parts.push(`obfs-host=${escapeSip003(host)}`);
+        if (uri) parts.push(`obfs-uri=${escapeSip003(uri)}`);
+        return parts.join(';');
+    }
+    const opts = entries.map(([k, v]) => (v === true ? k : `${k}=${escapeSip003(v)}`)).join(';');
     return opts ? `${plugin};${opts}` : plugin;
 }
 
